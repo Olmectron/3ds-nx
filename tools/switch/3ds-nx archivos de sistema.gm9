@@ -1,0 +1,8 @@
+# 3ds-nx: copia los archivos de sistema que algunos juegos cargan de la consola
+# (la fuente compartida, los datos de Mii, la lista de palabras) de la memoria del 3DS a la SD.
+# Solo lee de la NAND: no cambia nada del sistema.
+set PREVIEW_MODE "3ds-nx\n \nCopia 1:/title/0004009b y 000400db\na 0:/gm9/out/3ds-nx"
+ask "Copiar los archivos de sistema del 3DS a la SD (0:/gm9/out/3ds-nx)?"
+cp -w 1:/title/0004009b 0:/gm9/out/3ds-nx/0004009b
+cp -w -o 1:/title/000400db 0:/gm9/out/3ds-nx/000400db
+echo "Listo.\n \nEstan en 0:/gm9/out/3ds-nx\nPasa la SD a la PC."

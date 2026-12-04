@@ -1,0 +1,3841 @@
+// The PICA200's rasterization and fragment pipeline on the Switch's GPU, through OpenGL (Mesa's nouveau driver, switch-mesa).
+//
+// This is the runtime's "metal_*" backend interface (gpu/pica.h), the one upstream's Metal renderer implements: the CPU still runs the
+// vertex programs (vertex.cpp, with NEON) and hands over batches of shaded triangles (MBatch), and the GPU clips, rasterizes, textures,
+// combines (TEV), lights, fogs, tests and blends them. That last part was most of a core's work in the software rasterizer.
+//
+// Fragment shaders are port/wiiu/shadergen.cpp's GLSL, one per fragment state, compiled by Mesa the first time a state is met. The vertex
+// shader is its pass-through one. Three things differ from GX2 and are changed in the text: GL's window has y up, as the PICA's has (GX2's
+// goes down, so the Wii U's vertex shader negates y); GL's clip depth is -w..w, not 0..w; and GL's uniform block bindings are shared by
+// the stages, so the fragment shader's block moves to binding 1.
+//
+// Render targets live in GL textures. Guest memory and the texture are kept in step the way metal.mm does it: a target is "synced" when
+// the texture holds what guest memory holds, or newer ("gpu_newer"); the runtime asks for a write-back before the CPU reads memory a
+// target covers (metal_guest_read: display transfers, render-to-texture, cache invalidations) and says when the CPU wrote it
+// (metal_guest_written), definitely (a fill, a transfer) or maybe (a cache flush: counted only if the bytes changed, by their hash).
+//
+// Everything here runs on the GPU thread (gsp_process_gx), which owns the GL context; it is made when the first batch comes.
+#include <switch.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <glad/glad.h>
+
+#include <pthread.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <unordered_set>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "gpu/pica.h"
+#include "gpu/texpack.h"
+#include "loader.h"
+#include "services/services.h"
+#include "shadergen.h"
+#include "shader_text.h"
+#include "share_switch.h"
+#include "vertex_arrays.h"
+
+bool switch_gl_enabled();  // frontend_switch.cpp: renderer = gl (the default) or soft in switch.txt
+bool switch_async_shaders();  // async_shaders = 1 (the default): a draw whose program is being made is left out, not waited for
+int switch_uber_mode();   // uber = 1: a fragment state with no shader yet draws with the uber shader (0: its own is compiled on the spot)
+int switch_preload_mode(); // preload = 1: the last sessions' shaders are made while the game already runs (0: before it starts, behind a bar)
+int switch_vsync();        // vsync = 1: eglSwapBuffers waits for the display (0: it doesn't; presenting is paced by the VBlank timer either way)
+int switch_gpu_vs_mode();  // gpu_vs = 0: vertex programs on the CPU, 1: on the GPU, 2: on the GPU, each checked against the CPU once
+
+namespace prof {
+void register_current(const char *name);  // prof_switch.cpp
+}
+// the texture pack's thread (runtime/gpu/texpack.cpp: walking its folder, decoding PNGs): the lowest priority, on the cores of VBlank and the
+// game's code, so it only takes what they leave
+void texpack_thread_started() {
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, 3);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3F);
+}
+bool switch_profiling();  // frontend_switch.cpp: profile = 1
+namespace gpu {
+static bool pipe_valid;  // bind_pipeline's record is what GL has
+bool raster_batch_nonempty();  // raster.cpp: triangles or vertex jobs wait in the batch
+u64 shipped_set_id;  // (shadergen.h; the Wii U's compiled shader set: none here)
+
+namespace {
+bool active;     // the backend takes the batches (metal_init)
+bool gl_ready;   // the context is made (on the GPU thread)
+bool gl_failed;  // it couldn't be: draws are dropped, and the log says why
+EGLDisplay egl_display = EGL_NO_DISPLAY;
+EGLContext egl_context = EGL_NO_CONTEXT;
+EGLSurface egl_surface = EGL_NO_SURFACE;
+EGLConfig egl_cfg;
+EGLint egl_ctx_attr[12];
+bool gl45;  // GL 4.5 or later: the shaders' #version 450 stands
+
+GLuint vao, vbo, ibo, ubo;
+GLint ubo_align = 256;
+
+// ---------------------------------------------------------------- context
+// gpu_vs = 2: Mesa's own words for every GL error (KHR_debug, a debug context), to the log
+void APIENTRY gl_debug(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei, const GLchar *message, const void *) {
+    static u32 n;
+    if (severity == GL_DEBUG_SEVERITY_NOTIFICATION || ++n > 80) return;
+    LOG("[gl debug] type %x severity %x id %u: %s\n", type, severity, id, message);
+}
+
+void ring_init();  // below
+
+bool make_context() {
+    mkdir("sdmc:/3ds-nx/mesa_cache", 0777);  // Mesa's own shader cache, if this build of it has one
+    setenv("MESA_SHADER_CACHE_DIR", "sdmc:/3ds-nx/mesa_cache", 0);
+    setenv("MESA_GLSL_CACHE_DIR", "sdmc:/3ds-nx/mesa_cache", 0);
+    // (--backend zink: OpenGL over NXVK's Vulkan driver, which refuses its device without this; nothing to switch-mesa's nouveau)
+    setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
+    egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (egl_display == EGL_NO_DISPLAY || !eglInitialize(egl_display, nullptr, nullptr)) {
+        LOG("[gl] no EGL display (%x)\n", eglGetError());
+        return false;
+    }
+    if (!eglBindAPI(EGL_OPENGL_API)) {
+        LOG("[gl] no desktop OpenGL (%x)\n", eglGetError());
+        return false;
+    }
+    LOG("[gl] EGL %s; extensions: %s\n", eglQueryString(egl_display, EGL_VERSION), eglQueryString(egl_display, EGL_EXTENSIONS));
+    // A window configuration that renders desktop GL (asking for EGL_PBUFFER_BIT found none at all on a console, 2026-11-21)
+    static const EGLint cfg_attr[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                      EGL_BLUE_SIZE, 8, EGL_NONE};
+    EGLConfig cfg;
+    EGLint n = 0;
+    if (!eglChooseConfig(egl_display, cfg_attr, &cfg, 1, &n) || n < 1) {
+        LOG("[gl] no EGL config (%x, %d found)\n", eglGetError(), n);
+        return false;
+    }
+    // 4.3 core at least: explicit bindings and std140 blocks in the shaders
+    const bool debug = switch_gpu_vs_mode() == 2;
+    const EGLint ctx_attr[] = {EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR, EGL_CONTEXT_MAJOR_VERSION_KHR, 4,
+                               EGL_CONTEXT_MINOR_VERSION_KHR, 3, EGL_CONTEXT_FLAGS_KHR, debug ? EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR : 0, EGL_NONE};
+    egl_cfg = cfg;
+    memcpy(egl_ctx_attr, ctx_attr, sizeof ctx_attr);
+    egl_context = eglCreateContext(egl_display, cfg, EGL_NO_CONTEXT, ctx_attr);
+    if (egl_context == EGL_NO_CONTEXT) {
+        LOG("[gl] no GL 4.3 core context (%x)\n", eglGetError());
+        return false;
+    }
+    // The window is this context's: the screens are drawn from the GPU's own images (gl_present), with no copy back to guest memory. With
+    // the software renderer the frontend has the window instead, through libnx's framebuffer.
+    egl_surface = eglCreateWindowSurface(egl_display, cfg, (EGLNativeWindowType)nwindowGetDefault(), nullptr);
+    if (egl_surface == EGL_NO_SURFACE) {
+        LOG("[gl] no window surface (%x)\n", eglGetError());
+        return false;
+    }
+    if (!eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
+        LOG("[gl] can't make the context current (%x)\n", eglGetError());
+        return false;
+    }
+    // No waiting for the display in eglSwapBuffers (unless vsync = 1 in switch.txt): the frontend presents once a VBlank of the 3DS's at
+    // most, by its own timer, and while this thread waited here it drew nothing. game K game K, a 60 fps game: 1.1 s of every 10
+    // in that wait, at 15-20 fps (log, 2026-11-22). Horizon's compositor shows whole buffers, so there's no tearing to trade for it.
+    eglSwapInterval(egl_display, switch_vsync() ? 1 : 0);
+    if (!gladLoadGL()) {
+        LOG("[gl] glad couldn't load GL\n");
+        return false;
+    }
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    gl45 = major > 4 || (major == 4 && minor >= 5);
+    if (debug && glDebugMessageCallback) {
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);  // in the call that caused it, so the log's order is the calls'
+        glDebugMessageCallback(gl_debug, nullptr);
+        LOG("[gl] debug output on (gpu_vs = 2)\n");
+    }
+    LOG("[gl] %s, %s, GL %d.%d\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION), major, minor);
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ubo_align);
+    if (ubo_align < 16) ubo_align = 16;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glGenBuffers(1, &ibo);
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    // OutVertex (pica.h): position, quaternion, colour, tc0, tc1 | tc2 at 22, view at 18, tc0.w at 16, as the pass-through shader reads them
+    static const u32 offs[7] = {0, 4 * 4, 8 * 4, 12 * 4, 22 * 4, 18 * 4, 16 * 4};
+    for (u32 i = 0; i < 7; i++) {
+        glEnableVertexAttribArray(i);
+        glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, sizeof(OutVertex), (const void *)(uintptr_t)offs[i]);
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    ring_init();
+    return true;
+}
+
+// The context is made at start-up (metal_init, on the main thread), so a GPU that can't start leaves the software renderer in charge
+// instead of a black screen; the GPU thread takes it over at its first batch.
+void precompile_from_card();  // below: the stages the last sessions made, at the GPU thread's first GL work
+void make_uber_shaders();
+void async_start();
+u32 init_scale();             // below: the internal resolution, for handheld or docked play
+bool ensure_gl() {
+    if (gl_ready) return true;
+    if (gl_failed) return false;
+    if (!eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
+        gl_failed = true;
+        LOG("[gl] the GPU thread can't take the context (%x): nothing will be drawn. Put  renderer = soft  in sdmc:/3ds-nx/switch.txt\n", eglGetError());
+        return false;
+    }
+    gl_ready = true;
+    if (switch_profiling()) prof::register_current("gpu");
+    LOG("[gl] the GPU thread has the context\n");
+    const u32 s0 = init_scale();
+    LOG("[gl] internal resolution %ux (%s)\n", s0, appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
+    precompile_from_card();
+    make_uber_shaders();
+    async_start();
+    return true;
+}
+
+// ---------------------------------------------------------------- the stream ring
+// Vertices, indices and uniform blocks go into one persistently mapped, coherent buffer (ARB_buffer_storage), a memcpy each, and the
+// draws point into it, instead of a glBufferData a buffer a draw: on this same Mesa, SwitchWakerHD (a Wii U recompilation) measured that
+// as one of its largest costs per draw (docs/switch-port.md there). Four segments with a fence each: the GPU is done with a segment before
+// it's written again. Without the extension, or for something bigger than a segment, each upload is a glBufferData as before.
+typedef void(APIENTRYP PFN_glBufferStorage)(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags);
+constexpr GLbitfield k_MAP_PERSISTENT = 0x0040, k_MAP_COHERENT = 0x0080;
+struct StreamRing {
+    GLuint buf = 0;
+    u8 *ptr = nullptr;
+    u32 at = 0, seg = 0;
+    GLsync fence[4] = {};
+    static constexpr u32 SEG = 8u << 20, SIZE = 4 * SEG;
+} ring;
+u32 ring_epoch;  // segments begun: an upload's bytes stay where they are until the ring comes round to its segment again
+u32 ring_waits;  // for the log: times the GPU wasn't done with a segment yet
+u64 ring_wait_ns;  // and how long it waited
+
+void ring_init() {
+    const char *ext = nullptr;
+    GLint n = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; i++)
+        if (!strcmp((const char *)glGetStringi(GL_EXTENSIONS, i), "GL_ARB_buffer_storage")) ext = "yes";
+    auto storage = (PFN_glBufferStorage)eglGetProcAddress("glBufferStorage");
+    if (!ext || !storage) {
+        LOG("[gl] no ARB_buffer_storage: uploads stay glBufferData\n");
+        return;
+    }
+    glGenBuffers(1, &ring.buf);
+    glBindBuffer(GL_ARRAY_BUFFER, ring.buf);
+    storage(GL_ARRAY_BUFFER, StreamRing::SIZE, nullptr, GL_MAP_WRITE_BIT | k_MAP_PERSISTENT | k_MAP_COHERENT);
+    ring.ptr = (u8 *)glMapBufferRange(GL_ARRAY_BUFFER, 0, StreamRing::SIZE, GL_MAP_WRITE_BIT | k_MAP_PERSISTENT | k_MAP_COHERENT);
+    if (!ring.ptr) {
+        LOG("[gl] the stream ring couldn't be mapped: uploads stay glBufferData\n");
+        glDeleteBuffers(1, &ring.buf);
+        ring.buf = 0;
+        return;
+    }
+    LOG("[gl] stream ring: %u MB, persistently mapped\n", StreamRing::SIZE >> 20);
+}
+
+// room for bytes in the ring, aligned; ~0u if there's no ring or it doesn't fit a segment
+u32 ring_alloc(u32 bytes, u32 align) {
+    if (!ring.ptr || bytes > StreamRing::SEG) return ~0u;
+    u32 at = (ring.at + align - 1) / align * align;
+    if (at + bytes > (ring.seg + 1) * StreamRing::SEG) {  // on to the next segment, once the GPU is done with it
+        ring.fence[ring.seg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        ring.seg = (ring.seg + 1) % 4;
+        ring_epoch++;
+        if (GLsync f = ring.fence[ring.seg]) {
+            if (glClientWaitSync(f, 0, 0) == GL_TIMEOUT_EXPIRED) {
+                ring_waits++;
+                const u64 w0 = armTicksToNs(armGetSystemTick());
+                glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                ring_wait_ns += armTicksToNs(armGetSystemTick()) - w0;
+            }
+            glDeleteSync(f);
+            ring.fence[ring.seg] = nullptr;
+        }
+        at = ring.seg * StreamRing::SEG;
+    }
+    ring.at = at + bytes;
+    return at;
+}
+
+struct Upload {
+    GLuint buf;
+    u32 off;
+};
+// data into the ring, or into `fallback` with glBufferData; bound to target either way
+Upload stream(GLenum target, const void *data, u32 bytes, u32 align, GLuint fallback) {
+    const u32 at = ring_alloc(bytes, align);
+    if (at != ~0u) {
+        memcpy(ring.ptr + at, data, bytes);
+        glBindBuffer(target, ring.buf);
+        return {ring.buf, at};
+    }
+    glBindBuffer(target, fallback);
+    glBufferData(target, std::max<u32>(bytes, 4), data, GL_STREAM_DRAW);
+    return {fallback, 0};
+}
+
+// gl_draw's two uniform blocks: one the same as the last draw's, still in the ring where it was put, is left bound as it is, neither
+// copied nor bound again (each glBindBufferRange makes Mesa send the block to the GPU again before the next draw)
+struct UboSlot {
+    u32 epoch = ~0u, off = 0, bytes = 0;
+    GLuint buf = 0;
+    std::vector<u8> last;
+} ubo_slots[2];
+u64 ubo_reused, ubo_sent;  // for the log
+void hw_ubo_bind(u32 slot, const u8 *data, u32 bytes, GLuint fallback) {
+    UboSlot &s = ubo_slots[slot];
+    if (s.epoch == ring_epoch && s.bytes == bytes && s.buf == ring.buf && ring.buf && !memcmp(s.last.data(), data, bytes)) {
+        ubo_reused++;
+        return;
+    }
+    const Upload u = stream(GL_UNIFORM_BUFFER, data, bytes, (u32)ubo_align, fallback);
+    glBindBufferRange(GL_UNIFORM_BUFFER, slot, u.buf, u.off, bytes);
+    ubo_sent++;
+    s.epoch = u.buf == ring.buf ? ring_epoch : ~0u, s.off = u.off, s.bytes = bytes, s.buf = u.buf;
+    s.last.assign(data, data + bytes);
+}
+void check_gl(const char *where) {
+    static u32 reported;
+    if (reported > 20) return;
+    for (GLenum e; (e = glGetError()) != GL_NO_ERROR;) {
+        LOG("[gl] error %x after %s\n", e, where);
+        reported++;
+    }
+}
+
+// ---------------------------------------------------------------- shaders
+GLuint compile(GLenum type, const std::string &src, const char *what) {
+    static u32 n;
+    LOG("[gl] compiling %s shader %u\n", what, ++n);
+    GLuint s = glCreateShader(type);
+    const char *p = src.c_str();
+    glShaderSource(s, 1, &p, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetShaderInfoLog(s, sizeof log, nullptr, log);
+        LOG("[gl] the %s shader didn't compile: %s\n", what, log);
+        static u32 dumped;
+        if (dumped++ < 3) LOG("[gl] its text:\n%s\n", src.c_str());
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+// the GLSL shadergen writes for GX2, as GL wants it
+std::string for_gl(std::string s, bool fragment) { return shader_text::for_gl(std::move(s), fragment, gl45); }
+
+std::string passthrough_vs() {
+    std::string s = for_gl(gen_passthrough_vs(), false);
+    if (!shader_text::passthrough_position(s))
+        LOG("[gl] shadergen's pass-through shader has changed: its position line isn't the one this file rewrites\n");
+    return s;
+}
+
+// ---------------------------------------------------------------- programs: a stage apiece, joined by pipelines, remembered
+// Linking a vertex and fragment shader together took Mesa 100 to 500 ms here, and a session met 110 such pairs: 26 s of the GPU thread
+// standing still (console log, 2026-11-21). Compiling them on a thread of their own, with a second context, doesn't work with this Mesa:
+// the programs it made weren't names in the GPU thread's context (GL_INVALID_VALUE at every glUseProgram, a black screen with stray
+// sprites), and there's no shader cache either (no program binary formats). So:
+// - each stage is a separable program of its own (glCreateShaderProgramv), compiled once whatever it's paired with, and a pipeline object
+//   joins a vertex and a fragment stage at no cost: about half the compiling of linking every pair;
+// - each stage a session compiles is written down (sdmc:/3ds-nx/cache/<title>/stages.txt and the GLSL beside it), and the next start
+//   compiles all of them before the first frame, on the GPU thread: a longer black screen at the start, then no stutter where the game
+//   has been before.
+// Keys: a fragment state's (fs_key_words), a vertex program's (vs_variant_key; 0 the pass-through shader), and the pair's from the two.
+u32 compiled, compile_fails;
+u64 compile_ns;  // time in glCreateShaderProgramv, for the log
+// The last sessions' shaders still to make while the game runs (preload_step), and how far that is, for the frontend's notice
+std::deque<std::pair<char, u64>> preload;
+std::atomic<u32> preload_done{0}, preload_total{0};
+u64 preload_t0;
+
+u64 fs_key_of(const DrawState &ds) {
+    u32 w[FS_KEY_WORDS];
+    const u32 n = fs_key_words(ds, w);
+    return fnv64(w, n * 4);
+}
+inline u64 pair_key(u64 vkey, u64 fk) { return vkey ? vkey * 0x100000001b3ull ^ fk : fk ^ 0x9e3779b97f4a7c15ull; }
+
+std::unordered_map<u64, GLuint> vs_progs, fs_progs;  // separable stage programs by key (0: it failed)
+std::unordered_map<u64, GLuint> pipes;               // pipelines by pair
+std::unordered_map<u64, std::string> fs_sources;     // the GLSL of each fragment state met
+std::unordered_set<u64> on_card_vs, on_card_fs;      // stages in the card's list
+std::string cache_dir;                               // sdmc:/3ds-nx/cache/<title id>
+u32 skipped_draws, start_listed, start_done;         // for the log
+u64 start_ms;
+
+std::string read_text(const std::string &path) {
+    std::string s;
+    if (FILE *f = fopen(path.c_str(), "rb")) {
+        char buf[16384];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+        fclose(f);
+    }
+    return s;
+}
+void write_text(const std::string &path, const std::string &text) {
+    if (FILE *f = fopen(path.c_str(), "wb")) {
+        fwrite(text.data(), 1, text.size(), f);
+        fclose(f);
+    }
+}
+// The card's list is written by a thread of its own: a file made and closed, and stages.txt opened and closed, for each new stage was a
+// third of the GPU thread's time while game K met dozens of them at once (profile, 2026-12-03: fsFileWrite, fsFsCreateFile and the
+// closes, 92 s in, a frame in 2 s). The GPU thread only hands over the text.
+struct CardWrite {
+    std::string path, text;
+    bool append;
+};
+std::mutex cw_mu;
+std::condition_variable cw_cv;
+std::deque<CardWrite> cw_q;
+bool cw_started;
+void *card_writer(void *) {
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3F);
+    std::unordered_map<std::string, FILE *> open_files;  // the lists appended to, kept open
+    for (;;) {
+        std::deque<CardWrite> q;
+        {
+            std::unique_lock<std::mutex> lk(cw_mu);
+            cw_cv.wait(lk, [] { return !cw_q.empty(); });
+            q.swap(cw_q);
+        }
+        std::unordered_set<FILE *> touched;
+        for (CardWrite &w : q) {
+            if (!w.append) {
+                if (FILE *f = fopen(w.path.c_str(), "wb")) {
+                    fwrite(w.text.data(), 1, w.text.size(), f);
+                    fclose(f);
+                }
+                continue;
+            }
+            FILE *&f = open_files[w.path];
+            if (!f) f = fopen(w.path.c_str(), "ab");
+            if (!f) continue;
+            fwrite(w.text.data(), 1, w.text.size(), f);
+            touched.insert(f);
+        }
+        for (FILE *f : touched) fflush(f);
+    }
+}
+void card_put(std::string path, std::string text, bool append) {
+    {
+        std::lock_guard<std::mutex> lk(cw_mu);
+        if (!cw_started) {
+            cw_started = true;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 64 << 10);
+            pthread_t t;
+            if (pthread_create(&t, &attr, card_writer, nullptr) == 0) pthread_detach(t);
+            else cw_started = false;
+            pthread_attr_destroy(&attr);
+        }
+        if (cw_started) {
+            cw_q.push_back({std::move(path), std::move(text), append});
+            cw_cv.notify_one();
+            return;
+        }
+    }
+    if (FILE *f = fopen(path.c_str(), append ? "ab" : "wb")) {  // (no thread: here, as before)
+        fwrite(text.data(), 1, text.size(), f);
+        fclose(f);
+    }
+}
+void card_list_add(char kind, u64 key) {
+    char line[24];
+    snprintf(line, sizeof line, "%c %016llx\n", kind, (unsigned long long)key);
+    card_put(cache_dir + "/stages.txt", line, true);
+}
+
+std::string stage_path(char kind, u64 k) {
+    char b[48];
+    snprintf(b, sizeof b, "/%cs_%016llx.glsl", kind, (unsigned long long)k);
+    return cache_dir + b;
+}
+
+// a vertex stage as a separable program: GL wants gl_PerVertex declared for that
+std::string separable_vs(std::string s) { return shader_text::separable_vs(std::move(s)); }
+
+GLuint stage(GLenum type, const std::string &src, const char *what, u64 key) {
+    LOG("[gl] compiling %s %016llx\n", what, (unsigned long long)key);
+    const u64 t0 = armTicksToNs(armGetSystemTick());
+    const char *p = src.c_str();
+    GLuint prog = glCreateShaderProgramv(type, 1, &p);
+    GLint ok = 0;
+    if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = "";
+        if (prog) glGetProgramInfoLog(prog, sizeof log, nullptr, log);
+        LOG("[gl] the %s %016llx didn't compile: %s\n", what, (unsigned long long)key, log);
+        static u32 dumped;
+        if (dumped++ < 3) LOG("[gl] its text:\n%s\n", src.c_str());
+        if (prog) glDeleteProgram(prog);
+        compile_fails++;
+        return 0;
+    }
+    compiled++;
+    compile_ns += armTicksToNs(armGetSystemTick()) - t0;
+    const u64 ms = (armTicksToNs(armGetSystemTick()) - t0) / 1000000;
+    if (compiled <= 3 || ms >= 300) LOG("[gl] %s %016llx: made in %llu ms\n", what, (unsigned long long)key, (unsigned long long)ms);
+    return prog;
+}
+
+#ifdef DKGL
+// With deko3d a stage is a file compiled on the PC, named by its text's hash (dkgl.cpp). Each stage's name by its key here, kept on the
+// card (dkmap.txt): the next start asks for it by that name and doesn't read the text from the card at all.
+extern "C" {
+extern unsigned long long dkgl_last_hash;
+extern char dkgl_game_pack[96];
+extern int dkgl_unroll_loops;
+extern int dkgl_test, dkgl_single_blend, dkgl_cpu_floats;
+extern int dkgl_compile_inline;  // (dkgl.cpp) 1: a shader the card doesn't have is compiled on this thread, there and then
+extern unsigned dkgl_compiled_gen;  // (dkgl.cpp) grows when the console has compiled a shader
+void dkgl_wait(void);
+}
+#define DK_TEXT_LOG LOG
+#define DK_TEXT_UNROLL dkgl_unroll_loops
+#include "dk_vertex_text.h"
+std::unordered_map<u64, u64> dk_names[2];  // vertex, fragment
+const int k_dk_vshape = 3;  // the form of vertex programs' GLSL (vp_shader): another, and the card's vertex shaders are made again
+std::unordered_set<u64> dk_loop_keys;      // vertex programs the start doesn't make (dk_names_read)
+FILE *dk_names_file;
+void dk_names_read() {
+    const std::string list = read_text(cache_dir + "/dkmap.txt");
+    for (size_t at = 0; at < list.size();) {
+        const size_t end = list.find('\n', at);
+        const std::string line = list.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? list.size() : end + 1;
+        char kind;
+        unsigned long long key, name;
+        int shape = 0;
+        // (a vertex stage: "V<shape> key name", kept only from a build that shapes the GLSL as this one does, k_dk_vshape. The old
+        // "v" lines named vertex shaders from before vp_shader's dk_shape, loops and tests as they were: game K's particles drew from
+        // those through every fix of them, console, 2026-12-04. Those programs are made again when a draw asks, gl_draw)
+        if (line[0] == 'V') {
+            if (sscanf(line.c_str(), "V%d %llx %llx", &shape, &key, &name) == 3 && shape == k_dk_vshape) dk_names[0][key] = name;
+            continue;
+        }
+        if (sscanf(line.c_str(), "%c %llx %llx", &kind, &key, &name) != 3 || kind == 'v') continue;
+        dk_names[1][key] = name;
+    }
+}
+// a stage the card's dkmap.txt names: asked for by that name (the pack has its bytes), its text never read from the card
+bool made_by_dk_name(char kind, u64 key) {
+    const auto it = dk_names[kind == 'v' ? 0 : 1].find(key);
+    if (it == dk_names[kind == 'v' ? 0 : 1].end()) return false;
+    char name[32];
+    snprintf(name, sizeof name, "#dksh %016llx", (unsigned long long)it->second);
+    const char *np = name;
+    const GLuint prog = glCreateShaderProgramv(kind == 'v' ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, 1, &np);
+    GLint ok = 0;
+    if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        if (prog) glDeleteProgram(prog);
+        return false;
+    }
+    (kind == 'v' ? vs_progs : fs_progs)[key] = prog;
+    return true;
+}
+void dk_names_add(char kind, u64 key, u64 name) {
+    if (!dk_names[kind == 'v' ? 0 : 1].emplace(key, name).second || cache_dir.empty()) return;
+    if (!dk_names_file) dk_names_file = fopen((cache_dir + "/dkmap.txt").c_str(), "a");
+    if (!dk_names_file) return;
+    if (kind == 'v') fprintf(dk_names_file, "V%d %016llx %016llx\n", k_dk_vshape, (unsigned long long)key, (unsigned long long)name);
+    else fprintf(dk_names_file, "%c %016llx %016llx\n", kind, (unsigned long long)key, (unsigned long long)name);
+    fflush(dk_names_file);
+}
+#endif
+
+// a stage, made once; one the card's list doesn't have yet goes into it, for the next start
+void remember_on_card(char kind, u64 key, const std::string &src);  // below
+GLuint stage_for(char kind, u64 key, const std::string &src) {
+    std::unordered_map<u64, GLuint> &m = kind == 'v' ? vs_progs : fs_progs;
+    if (auto it = m.find(key); it != m.end()) return it->second;
+    const bool vertex = kind == 'v';
+    const GLuint p = stage(vertex ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, vertex ? separable_vs(src) : src,
+                           vertex ? (key ? "vertex program" : "pass-through vertex shader") : "fragment shader", key);
+    m[key] = p;
+#ifdef DKGL
+    if (p && key) dk_names_add(kind, key, dkgl_last_hash);
+#endif
+    if (p) remember_on_card(kind, key, src);
+    return p;
+}
+
+// a stage made: into the card's list, if it isn't there yet, for the next start
+void remember_on_card(char kind, u64 key, const std::string &src) {
+    std::unordered_set<u64> &card = kind == 'v' ? on_card_vs : on_card_fs;
+    if (key && !cache_dir.empty() && !card.count(key)) {
+        card.insert(key);
+        card_put(stage_path(kind, key), src, false);
+        card_list_add(kind, key);
+    }
+}
+
+// The pipeline for a pair: both stages, made on the spot if they haven't been. 0: a stage failed (the draw goes another way).
+GLuint program(u64 pkey, u64 vkey, const std::string *vs, u64 fk, const std::string &fs) {
+    if (auto it = pipes.find(pkey); it != pipes.end()) return it->second;
+    static const std::string pass_vs = passthrough_vs();
+    const GLuint v = stage_for('v', vkey, vkey ? *vs : pass_vs);
+    const GLuint f = stage_for('f', fk, fs);
+    GLuint pipe = 0;
+    if (v && f) {
+        glGenProgramPipelines(1, &pipe);
+        glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, v);
+        glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, f);
+    }
+    return pipes[pkey] = pipe;
+}
+// (only when it changes: both calls make Mesa validate its shaders, constants and samplers again. pipe_valid goes with state_valid:
+// whatever drops set_state's record may have put a program in use or bound another pipeline)
+void bind_pipeline(GLuint pipe) {
+    static GLuint bound;
+    if (pipe_valid && pipe == bound) return;
+    glUseProgram(0);  // a program in use (presenting's, the check's) would win over the pipeline
+    glBindProgramPipeline(pipe);
+    bound = pipe;
+    pipe_valid = true;
+}
+
+// Each fragment state met, as its key (fs_key_words), in the card's fs_keys.bin: records as the Wii U port's fs_log.bin has them (a
+// length, the key). tools/switch/dk_shaders.py pregen takes it to the PC, where tools/tev_to_log.py and tools/fs_variants.py make the
+// states the game's files say it will ask for and no run has reached yet, and their shaders are compiled before the console asks.
+void fs_key_log(const DrawState &ds, u64 fk) {
+    static std::unordered_set<u64> logged;
+    static bool opened;
+    if (cache_dir.empty()) return;
+    if (!opened) {
+        opened = true;
+        const std::string path = cache_dir + "/fs_keys.bin", old = read_text(path);
+        for (size_t p = 0; p + 4 <= old.size();) {
+            u32 n;
+            memcpy(&n, old.data() + p, 4);
+            if (n > FS_KEY_WORDS * 4 || p + 4 + n > old.size()) break;
+            logged.insert(fnv64(old.data() + p + 4, n));
+            p += 4 + n;
+        }
+    }
+    if (!logged.insert(fk).second) return;
+    u32 w[FS_KEY_WORDS];
+    const u32 n = fs_key_words(ds, w) * 4;
+    std::string rec((const char *)&n, 4);
+    rec.append((const char *)w, n);
+    card_put(cache_dir + "/fs_keys.bin", std::move(rec), true);
+}
+
+const std::string &fs_source(const DrawState &ds, u64 fk) {
+    auto it = fs_sources.find(fk);
+    if (it != fs_sources.end()) return it->second;
+    fs_key_log(ds, fk);
+    // from the state without what the shader never reads (fs_normal: operands a combiner's operation ignores, wrap modes with no
+    // border): states that differ only in those have one text, and with deko3d, where a shader is found by its text, one shader.
+    // game K asked for 251 new ones in a session, most of them such twins (console, 2026-11-23).
+    return fs_sources[fk] = for_gl(gen_fs_glsl(fs_normal(ds)), true);
+}
+
+// The uber fragment shaders (shadergen's gen_uber_fs): every combiner setting read from uniforms, as gx2_backend uses them for a state
+// with no shader. Each new state's own shader took Mesa some 80 ms here (log, 2026-11-21: 73 in 5.9 s at start, and 217 compiled during
+// one game Z3 session, each one a stutter of 2 to 5 frames). Now a state met for the first time draws with the uber shader at once; its own
+// is written to the card's list, made at the next start, or now while the menu (R3) is open. Cube and shadow maps, the procedural
+// texture, more than 4 lights, the w-buffer and the inverted scissor aren't in the uber shader: those still compile on the spot.
+// The uber shader in lighter forms (2026-11-27): one that runs 6 stages, samples 3 textures and has fog costs every draw that, while
+// most of the states met for the first time (2D, particles, effects) have a stage or two and one texture. Each draw takes the
+// lightest that serves it (uber_variant). The full ones last, unlit then lit, as before.
+struct UberForm {
+    bool lit;
+    u8 stages, units;
+    bool fog;
+};
+constexpr UberForm k_uber_forms[] = {
+    {false, 2, 1, false}, {false, 2, 1, true}, {false, 2, 3, false}, {false, 2, 3, true}, {false, 6, 1, false},
+    {false, 6, 1, true},  {false, 6, 3, false}, {true, 2, 3, true},  {false, 6, 3, true}, {true, 6, 3, true},
+};
+constexpr u32 N_UBER = sizeof k_uber_forms / sizeof k_uber_forms[0];
+GLuint uber_fs[N_UBER];         // (0: not made)
+#ifdef DKGL
+// (the test) a fragment stage to draw a check with, any made one: its points are outside the screen
+GLuint fragment_for_check() {
+    for (GLuint f : uber_fs)
+        if (f) return f;
+    for (auto &kv : fs_progs)
+        if (kv.second) return kv.second;
+    return 0;
+}
+#endif
+u64 uber_form_draws[N_UBER];    // for the log
+std::vector<u64> fs_pending;    // states drawn with them, their own shader still to make (compile_pending)
+std::unordered_set<u64> fs_pending_set;
+std::vector<std::pair<u64, std::string>> vs_pending;  // vertex programs the CPU shades for until they're made
+std::unordered_set<u64> vs_pending_set;
+u64 uber_draws;                 // for the log
+
+
+// the lightest made form of the uber shader that serves a state, N_UBER if none
+u32 uber_variant(const DrawState &ds) {
+    u32 units = 0;
+    for (u32 k = 0; k < 3; k++)
+        if (ds.need_tex[k]) units = k + 1;
+    for (u32 i = 0; i < N_UBER; i++) {
+        const UberForm &f = k_uber_forms[i];
+        if (uber_fs[i] && f.lit == ds.lighting && f.stages >= ds.tev_count && f.units >= units && (f.fog || !ds.fog)) return i;
+    }
+    return N_UBER;
+}
+
+bool uber_fits(const DrawState &ds) {
+    if (!ds.need_shade || uses_proctex(ds) || ds.wbuffer || ds.scissor_mode == 1) return false;
+    if (ds.need_tex[0] && !ds.tex[0].null_tex && (ds.tex[0].type == 1 || ds.tex[0].type == 2 || ds.tex[0].type == 4)) return false;
+    return !ds.lighting || ds.light.num_lights <= 4;
+}
+
+// a state's key, and whether it draws with the uber shader this time
+u64 fs_choice(const DrawState &ds, bool *uber) {
+    const u64 fk = fs_key_of(ds);
+    *uber = false;
+    // (its own shader that couldn't be made, 0, is the uber shader's too: with deko3d that's one the PC hasn't compiled yet)
+    const auto own = fs_progs.find(fk);
+    if ((own != fs_progs.end() && own->second) || uber_variant(ds) == N_UBER || !uber_fits(ds)) return fk;
+    *uber = true;
+    if (own == fs_progs.end() && fs_pending_set.insert(fk).second) {
+        fs_pending.push_back(fk);
+        // (its text, for compile_pending: a state from the card's list had none, and was never made in that session. With deko3d, the
+        // 2341 the console compiled while game K ran stayed on the uber shader, about 4 fps at 4x, 2026-12-03)
+        if (!fs_sources.count(fk)) fs_source(ds, fk);
+        if (!cache_dir.empty() && on_card_fs.insert(fk).second) {  // in the card's list now: the next start makes its own shader
+            card_put(stage_path('f', fk), fs_source(ds, fk), false);
+            card_list_add('f', fk);
+        }
+    }
+    return fk;
+}
+
+GLuint uber_pipeline(u64 vkey, const std::string *vs, u32 form) {
+    if (form >= N_UBER) return 0;
+    uber_form_draws[form]++;
+    const u64 pk = pair_key(vkey, 0x7562657220ull + form);
+    if (auto it = pipes.find(pk); it != pipes.end()) return it->second;
+    static const std::string pass_vs = passthrough_vs();
+    const GLuint v = stage_for('v', vkey, vkey ? *vs : pass_vs);
+    GLuint pipe = 0;
+    if (v && uber_fs[form]) {
+        glGenProgramPipelines(1, &pipe);
+        glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, v);
+        glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, uber_fs[form]);
+    }
+    return pipes[pk] = pipe;
+}
+
+// ---------------------------------------------------------------- stages made on a thread of their own (async_shaders = 1)
+// Each stage the uber shader or the CPU stands in for was made on the GPU thread, one a frame, 75 to 850 ms each: a frame that long
+// (game K: 30 two-second spans under 25 fps on a first start, 2026-12-03). Now a thread of its own makes them, with a context that
+// shares this one's objects, and the GPU thread only takes in what it finished. A first attempt (2026-11-21) found the programs such a
+// context made weren't names in the GPU thread's; so the thread's first program is a test, and if the GPU thread can't see it, stages
+// are made here as before.
+struct AsyncJob {
+    char kind;
+    u64 key;
+    std::string src;  // (empty for one from the list: the thread reads its text from the card itself)
+    bool bg;  // from the last sessions' list (preload_step), after what the game draws now
+};
+struct AsyncDone {
+    char kind;
+    u64 key;
+    std::string src;
+    GLuint prog;
+    u64 ns;
+    bool bg;
+};
+std::mutex aq_mu;
+std::condition_variable aq_cv;
+std::deque<AsyncJob> aq_now, aq_bg;
+std::vector<AsyncDone> aq_done;
+std::atomic<int> async_state{0};  // 0: off, 1: the test is out, 2: working, -1: failed (stages made here)
+EGLContext async_ctx = EGL_NO_CONTEXT;
+std::unordered_set<u64> async_queued[2];  // vertex, fragment: given to the thread and not back yet (the GPU thread's)
+u32 async_bg_out;                         // of those, from the list
+
+void *async_main(void *) {
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3E);  // below the game's threads (0x3B) and the GPU thread
+    eglBindAPI(EGL_OPENGL_API);
+    if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, async_ctx)) {
+        LOG("[gl] the compile thread can't take its context (%x): stages are made on the GPU thread\n", eglGetError());
+        async_state = -1;
+        return nullptr;
+    }
+    for (;;) {
+        AsyncJob j;
+        {
+            std::unique_lock<std::mutex> lk(aq_mu);
+            aq_cv.wait(lk, [] { return !aq_now.empty() || !aq_bg.empty(); });
+            std::deque<AsyncJob> &q = aq_now.empty() ? aq_bg : aq_now;
+            j = std::move(q.front());
+            q.pop_front();
+        }
+        if (j.src.empty()) j.src = read_text(stage_path(j.kind, j.key));
+        if (j.src.empty()) {  // (no text on the card after all: given back as not tried)
+            std::lock_guard<std::mutex> lk(aq_mu);
+            aq_done.push_back({j.kind, j.key, std::string(), 0, ~0ull, j.bg});
+            continue;
+        }
+        const u64 t0 = armTicksToNs(armGetSystemTick());
+        const std::string text = j.kind == 'v' ? separable_vs(j.src) : j.src;
+        const char *p = text.c_str();
+        GLuint prog = glCreateShaderProgramv(j.kind == 'v' ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, 1, &p);
+        GLint ok = 0;
+        if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[1024] = "";
+            if (prog) glGetProgramInfoLog(prog, sizeof log, nullptr, log);
+            LOG("[gl] the compile thread's %c stage %016llx didn't compile: %s\n", j.kind, (unsigned long long)j.key, log);
+            if (prog) glDeleteProgram(prog);
+            prog = 0;
+        }
+        // (no glFinish: Mesa compiles and links on the CPU, done when the call returns, and a finish here touched the screen's fences,
+        // which nouveau shares between contexts without a lock: game K closed with an error 30 s in, 2026-12-03)
+        const u64 ns = armTicksToNs(armGetSystemTick()) - t0;
+        std::lock_guard<std::mutex> lk(aq_mu);
+        aq_done.push_back({j.kind, j.key, std::move(j.src), prog, ns, j.bg});
+    }
+}
+
+extern bool state_valid;  // (below: set_state's record)
+std::deque<AsyncDone> warm_q;  // back from the thread, not drawn with yet (async_step)
+u64 warm_ns, warm_n;           // for the log
+
+// one draw with a stage, into a 1x1 target, so Mesa makes its GPU code now (the state's records dropped: gl_draw sets all again)
+void async_warm(char kind, GLuint prog) {
+    static GLuint fbo, tex, wvao;
+    const GLuint other = kind == 'v' ? uber_fs[0] : (vs_progs.count(0) ? vs_progs[0] : 0);
+    if (!other) return;
+    if (!fbo) {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glGenVertexArrays(1, &wvao);
+    }
+    const u64 t0 = armTicksToNs(armGetSystemTick());
+    GLuint pipe = 0;
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, kind == 'v' ? prog : other);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, kind == 'v' ? other : prog);
+    glUseProgram(0);
+    glBindProgramPipeline(pipe);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glBindVertexArray(wvao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(vao);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    state_valid = pipe_valid = false;
+    const u64 ns = armTicksToNs(armGetSystemTick()) - t0;
+    warm_ns += ns;
+    if (++warm_n <= 3 || ns >= 100000000ull)
+        LOG("[gl] a %c stage drawn with first, %llu ms (%llu so far, %.1f ms each)\n", kind, (unsigned long long)(ns / 1000000),
+            (unsigned long long)warm_n, warm_ns / 1e6 / warm_n);
+}
+
+// one back from the thread: drawn with once, then the draws' own
+void async_publish(AsyncDone &d) {
+    async_queued[d.kind == 'v' ? 0 : 1].erase(d.key);
+    if (d.bg) async_bg_out--;
+    if (d.ns == ~0ull) return;  // (not tried: no text on the card)
+    std::unordered_map<u64, GLuint> &m = d.kind == 'v' ? vs_progs : fs_progs;
+    if (m.count(d.key)) {  // made here meanwhile (a draw that couldn't wait)
+        if (d.prog && m[d.key] != d.prog) glDeleteProgram(d.prog);
+        return;
+    }
+    if (d.prog) async_warm(d.kind, d.prog);
+    m[d.key] = d.prog;
+    if (!d.prog) {
+        compile_fails++;
+        return;
+    }
+    compiled++;
+    compile_ns += d.ns;
+    if (d.bg) start_done++;
+    if (d.ns >= 300000000ull) LOG("[gl] %c stage %016llx: made on the compile thread in %llu ms\n", d.kind, (unsigned long long)d.key, (unsigned long long)(d.ns / 1000000));
+    remember_on_card(d.kind, d.key, d.src);
+}
+
+void async_push(char kind, u64 key, std::string src, bool bg) {
+    if (!async_queued[kind == 'v' ? 0 : 1].insert(key).second) return;
+    if (bg) async_bg_out++;
+    {
+        std::lock_guard<std::mutex> lk(aq_mu);
+        (bg ? aq_bg : aq_now).push_back({kind, key, std::move(src), bg});
+    }
+    aq_cv.notify_one();
+}
+
+// at the GPU thread's first GL work: the second context, the thread, and its test (the pass-through vertex shader)
+void async_start() {
+#ifdef DKGL
+    return;  // (deko3d's stages are loaded, not compiled: dkgl.cpp has its own thread for those it must compile)
+#endif
+    if (!switch_async_shaders()) return;
+    eglBindAPI(EGL_OPENGL_API);  // (per thread: this one's was still OpenGL ES, and the desktop attributes were refused, 0x3004)
+    async_ctx = eglCreateContext(egl_display, egl_cfg, egl_context, egl_ctx_attr);
+    if (async_ctx == EGL_NO_CONTEXT) {
+        LOG("[gl] no shared context for a compile thread (%x): stages are made on the GPU thread\n", eglGetError());
+        return;
+    }
+    async_state = 1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4 << 20);  // Mesa's compiler goes deep
+    pthread_t t;
+    if (pthread_create(&t, &attr, async_main, nullptr)) {
+        LOG("[gl] no compile thread: stages are made on the GPU thread\n");
+        async_state = -1;
+    } else {
+        pthread_detach(t);
+        // the test: a program with a uniform only it has, looked up by name on this side (a program of this context's own with the same
+        // number passed a test that only asked whether the number was a program: 2026-12-03)
+        std::lock_guard<std::mutex> lk(aq_mu);
+        aq_now.push_back({'t', 0, "#version 430 core\nuniform vec4 async_probe_5a3c;\nlayout(location = 0) out vec4 o;\nvoid main() { o = async_probe_5a3c; }\n", false});
+        aq_cv.notify_one();
+    }
+    pthread_attr_destroy(&attr);
+}
+
+void loading_screen(u32 done, u32 total);  // (below)
+
+// The uber shader's forms, before the game draws anything: about 20 s with a black screen (game Z3, 2026-12-03), every start, as
+// this Mesa can't keep programs on the card. A progress bar shows meanwhile. (Made on the compile thread as well, they took longer: both
+// threads ran on one core, and that thread's programs weren't names in this context at all, 2026-12-03.)
+void make_uber_shaders() {
+    if (!switch_uber_mode()) return;
+    const u64 t0 = armTicksToNs(armGetSystemTick());
+    eglSwapInterval(egl_display, 0);  // the loading screen doesn't wait for the display
+    for (u32 i = 0; i < N_UBER; i++) {
+        loading_screen(i, N_UBER);
+        const UberForm &f = k_uber_forms[i];
+        uber_fs[i] = stage(GL_FRAGMENT_SHADER, for_gl(gen_uber_fs(f.lit, f.stages, f.units, f.fog), true),
+                           f.lit ? "lit uber fragment shader" : "uber fragment shader", (u64)f.lit | (u64)f.stages << 8 | (u64)f.units << 16 | (u64)f.fog << 24);
+    }
+    loading_screen(N_UBER, N_UBER);
+    eglSwapInterval(egl_display, switch_vsync() ? 1 : 0);
+    LOG("[gl] the uber shader's %u forms made in %llu ms\n", N_UBER, (unsigned long long)((armTicksToNs(armGetSystemTick()) - t0) / 1000000));
+}
+
+// each frame: what the thread finished goes into the maps, and what's waiting goes to it. false: stages are made here (as before)
+bool async_step() {
+    const int st = async_state.load();
+    if (st <= 0) return false;
+    std::vector<AsyncDone> done;
+    {
+        std::lock_guard<std::mutex> lk(aq_mu);
+        done.swap(aq_done);
+    }
+    for (AsyncDone &d : done) {
+        if (d.kind == 't') {  // the test
+            while (glGetError() != GL_NO_ERROR) {}
+            GLint ok = 0;
+            if (d.prog && glIsProgram(d.prog)) glGetProgramiv(d.prog, GL_LINK_STATUS, &ok);
+            if (ok && glGetUniformLocation(d.prog, "async_probe_5a3c") >= 0 && glGetError() == GL_NO_ERROR) {
+                async_state = 2;
+                LOG("[gl] the compile thread's programs are this context's too: stages are made there, %llu ms for the first\n",
+                    (unsigned long long)(d.ns / 1000000));
+            } else {
+                async_state = -1;
+                LOG("[gl] the compile thread's programs aren't this context's (program %u): stages are made on the GPU thread\n", d.prog);
+                return false;
+            }
+            continue;
+        }
+        warm_q.push_back(std::move(d));
+    }
+    // Mesa 20 makes the GPU's code for a program on the context that draws with it, at its first draw (some 30 ms): 64 new ones at once
+    // were 2 s with one frame shown in game K (2026-12-03). So each is drawn once into a 1x1 target first, as many as fit 4 ms a frame (one
+    // at least), and only then used; the uber shader and the CPU stand in until then.
+    const u64 w0 = armTicksToNs(armGetSystemTick());
+    for (bool first = true; !warm_q.empty(); first = false) {
+        if (!first && armTicksToNs(armGetSystemTick()) - w0 > 4000000) break;
+        AsyncDone d = std::move(warm_q.front());
+        warm_q.pop_front();
+        async_publish(d);
+    }
+    if (async_state.load() != 2) return true;  // (the test isn't back: what's waiting waits)
+    for (auto &[key, src] : vs_pending)
+        if (!vs_progs.count(key)) async_push('v', key, std::move(src), false);
+    vs_pending.clear();
+    vs_pending_set.clear();
+    for (const u64 fk : fs_pending) {
+        if (fs_progs.count(fk)) continue;
+        const auto src = fs_sources.find(fk);
+        if (src != fs_sources.end()) async_push('f', fk, src->second, false);
+    }
+    fs_pending.clear();
+    return true;
+}
+
+// A state the uber shader can't stand in for (cube and shadow maps, the procedural texture, more than 4 lights...), its own shader not made
+// yet: with the compile thread working, it goes there and the draw is left out until it's back, a moment's glitch instead of a frame of
+// half a second (game K: 460 and 537 ms, two in a row, 2026-12-03). true: leave the draw out.
+bool fs_deferred(const DrawState &ds, u64 fk) {
+    if (async_state.load() != 2 || fs_progs.count(fk)) return false;
+    async_push('f', fk, fs_source(ds, fk), false);
+    skipped_draws++;
+    return true;
+}
+
+// one of the states the uber shader stands in for gets its own (gl_present, each frame)
+bool compile_pending() {  // true: it made one
+    if (async_step()) return false;  // (the compile thread makes them: the list's go to it too, preload_step)
+#ifdef DKGL
+    // A shader the console compiled (dkgl.cpp's compile thread) is on the card now: what failed for want of one is tried again, the
+    // fragment states through the list below, the vertex programs as their draws come (gl_draw), the pipelines as they're asked for.
+    static unsigned gen_seen;
+    if (const unsigned gen = __atomic_load_n(&dkgl_compiled_gen, __ATOMIC_ACQUIRE); gen != gen_seen) {
+        gen_seen = gen;
+        for (auto it = vs_progs.begin(); it != vs_progs.end();) it = it->second ? std::next(it) : vs_progs.erase(it);
+        for (auto it = fs_progs.begin(); it != fs_progs.end();) {
+            if (it->second) {
+                ++it;
+                continue;
+            }
+            fs_pending.push_back(it->first);
+            it = fs_progs.erase(it);
+        }
+        for (auto it = pipes.begin(); it != pipes.end();) it = it->second ? std::next(it) : pipes.erase(it);
+    }
+#endif
+    while (!vs_pending.empty()) {  // vertex programs first: their draws are shaded on the CPU meanwhile, the slower stand-in
+        auto [key, src] = std::move(vs_pending.back());
+        vs_pending.pop_back();
+        vs_pending_set.erase(key);
+        if (vs_progs.count(key)) continue;
+        stage_for('v', key, src);
+        return true;
+    }
+    while (!fs_pending.empty()) {
+        const u64 fk = fs_pending.back();
+        fs_pending.pop_back();
+        if (fs_progs.count(fk)) continue;
+        const auto src = fs_sources.find(fk);
+        if (src == fs_sources.end()) continue;
+        stage_for('f', fk, src->second);
+        return true;
+    }
+    return false;
+}
+
+// The last sessions' shaders, one a frame, while the game already runs (preload = 1), as Dusklight's pipeline cache has it on the Switch
+// (github.com/HayatoG/dusklight: known pipelines compiled in the background, a notice with the count, what isn't ready drawn later):
+// the half minute the bar took is spent in the title screen instead. There a worker thread compiles; this Mesa compiles on the thread
+// that has the context only, so each is a long frame (some 75 ms) while it lasts. What the game draws now goes first (compile_pending,
+// its stand-ins the uber shader and the CPU's vertex shading); this fills in the rest of the list.
+void preload_step() {
+    const u64 t0 = armTicksToNs(armGetSystemTick());
+    const int ast = async_state.load();
+    if (ast == 1) return;  // (until the compile thread's test is back)
+    while (!preload.empty()) {
+        if (ast == 2 && async_bg_out >= 4) break;  // (a few at a time: what the game asks for meanwhile goes first)
+        const auto [kind, key] = preload.front();
+        preload.pop_front();
+        preload_done++;
+        if ((kind == 'v' ? vs_progs : fs_progs).count(key)) continue;  // made meanwhile, for a draw
+#ifdef DKGL
+        if (kind == 'v' && dk_loop_keys.count(key)) continue;
+        if (made_by_dk_name(kind, key)) {  // by its name: no text read
+            compiled++, start_done++;
+            if (armTicksToNs(armGetSystemTick()) - t0 > 3000000) break;
+            continue;
+        }
+        if (kind == 'v') continue;  // (its text on the card may be of an older form: made when a draw asks, vp_shader)
+#endif
+        if (ast == 2) {  // (the compile thread reads the text: no card reads on this thread)
+            async_push(kind, key, std::string(), true);
+            continue;
+        }
+        const std::string src = read_text(stage_path(kind, key));
+        if (src.empty()) continue;
+#ifdef DKGL
+        if (kind == 'v' && src.find("for (int it") != std::string::npos) continue;  // (as dk_names_read: made when a draw asks)
+#endif
+        if (stage_for(kind, key, src)) start_done++;
+        // (one that Mesa compiles takes far longer than this, so it's one a frame; ones only loaded, with deko3d, go several a frame)
+        if (armTicksToNs(armGetSystemTick()) - t0 > 3000000) break;
+    }
+    if (preload.empty() && !async_bg_out && preload_total && preload_t0) {
+        start_ms = (armTicksToNs(armGetSystemTick()) - preload_t0) / 1000000;
+        preload_t0 = 0;
+        preload_done = preload_total.load();
+        LOG("[gl] the last sessions' %u shaders are all made, %llu ms after the game started (%llu ms of it compiling, %.0f ms a shader)\n",
+            start_listed, (unsigned long long)start_ms, (unsigned long long)(compile_ns / 1000000), compiled ? compile_ns / 1e6 / compiled : 0.0);
+    }
+}
+
+// for triangles the CPU shaded: the pass-through vertex shader
+GLuint program_for(const DrawState &ds) {
+    const u64 fk = fs_key_of(ds), pk = pair_key(0, fk);
+    if (auto it = pipes.find(pk); it != pipes.end()) return it->second;
+    return program(pk, 0, nullptr, fk, fs_source(ds, fk));
+}
+
+// at start (metal_init): where the card's list is
+void prepare_cache() {
+    char dir[64];
+    snprintf(dir, sizeof dir, "sdmc:/3ds-nx/cache/%016llx", (unsigned long long)g_game.program_id);
+    mkdir("sdmc:/3ds-nx/cache", 0777);
+    mkdir(dir, 0777);
+    cache_dir = dir;
+#ifdef DKGL
+    snprintf(dkgl_game_pack, sizeof dkgl_game_pack, "%s", dir);  // (dkgl.cpp: the game's own shader pack, there)
+#endif
+}
+
+// A progress bar while the card's shaders are made (half a minute of black screen otherwise): a bar and "made / all" in seven-segment
+// digits, all of it scissored glClears (no shader to compile first), shown at most 4 times a second and without waiting for the screen's
+// refresh, so the cost is a few ms a second.
+void loading_screen(u32 done, u32 total) {
+    static u64 last;
+    const u64 t = armTicksToNs(armGetSystemTick());
+    if (done && done < total && t - last < 250000000ull) return;
+    last = t;
+    auto rect = [](int x, int y, int w, int h, float r, float g, float b) {  // y from the top
+        glScissor(x, 720 - y - h, w, h);
+        glClearColor(r, g, b, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+    };
+    static const u8 k_seg[10] = {0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};  // a b c d e f g
+    auto digit = [&](int x, int y, int d) {  // 24 x 44
+        const u8 m = k_seg[d];
+        const float c = 0.85f;
+        if (m & 0x01) rect(x + 4, y, 16, 4, c, c, c);
+        if (m & 0x02) rect(x + 20, y + 4, 4, 16, c, c, c);
+        if (m & 0x04) rect(x + 20, y + 24, 4, 16, c, c, c);
+        if (m & 0x08) rect(x + 4, y + 40, 16, 4, c, c, c);
+        if (m & 0x10) rect(x, y + 24, 4, 16, c, c, c);
+        if (m & 0x20) rect(x, y + 4, 4, 16, c, c, c);
+        if (m & 0x40) rect(x + 4, y + 20, 16, 4, c, c, c);
+    };
+    auto number = [&](int x, int y, u32 v) {  // right-aligned at x
+        do {
+            x -= 32;
+            digit(x, y, v % 10);
+            v /= 10;
+        } while (v);
+    };
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 1280, 720);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    const int bw = 600, bx = (1280 - bw) / 2, by = 400;
+    rect(bx - 3, by - 3, bw + 6, 30, 0.45f, 0.45f, 0.45f);
+    rect(bx, by, bw, 24, 0.08f, 0.08f, 0.08f);
+    if (total) rect(bx, by, (int)((u64)bw * done / total), 24, 0.25f, 0.75f, 0.35f);
+    number(632, by - 70, done);  // "done / total" above the bar
+    for (int k = 0; k < 6; k++) rect(642 + k * 3, by - 30 - k * 7, 4, 8, 0.85f, 0.85f, 0.85f);
+    number(704 + 32 * (total >= 10) + 32 * (total >= 100) + 32 * (total >= 1000), by - 70, total);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 1);
+    eglSwapBuffers(egl_display, egl_surface);
+}
+
+// the GPU thread's first GL work: every stage the last sessions compiled, before the game draws anything
+void precompile_from_card() {
+    const std::string list = read_text(cache_dir + "/stages.txt");
+#ifdef DKGL
+    dk_names_read();
+#endif
+    std::vector<std::pair<char, u64>> todo;
+    size_t at = 0;
+    while (at < list.size()) {
+        const size_t end = list.find('\n', at);
+        const std::string line = list.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? list.size() : end + 1;
+        char kind;
+        unsigned long long key;
+        if (sscanf(line.c_str(), "%c %llx", &kind, &key) != 2 || (kind != 'v' && kind != 'f')) continue;
+        std::unordered_set<u64> &card = kind == 'v' ? on_card_vs : on_card_fs;
+        if (card.insert(key).second) todo.push_back({kind, key});
+    }
+    // the list of pairs an earlier build kept (programs.txt: pair, vertex, fragment), its shaders' files named as these are
+    const std::string pairs = read_text(cache_dir + "/programs.txt");
+    for (size_t at = 0; at < pairs.size();) {
+        const size_t end = pairs.find('\n', at);
+        const std::string line = pairs.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? pairs.size() : end + 1;
+        unsigned long long pk, v, f;
+        if (sscanf(line.c_str(), "%llx %llx %llx", &pk, &v, &f) != 3) continue;
+        if (v && on_card_vs.insert(v).second) todo.push_back({'v', v});
+        if (on_card_fs.insert(f).second) todo.push_back({'f', f});
+    }
+    start_listed = (u32)todo.size();
+    {  // whether this driver can hand a linked program back as bytes (glGetProgramBinary): kept on the card, they'd spare the compiling
+        GLint formats = 0;
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        LOG("[gl] program binary formats: %d%s\n", formats, formats ? "" : " (none: every start compiles its shaders again)");
+    }
+    if (todo.empty()) return;
+    if (switch_preload_mode()) {
+        preload.assign(todo.begin(), todo.end());
+        preload_total = start_listed;
+        preload_t0 = armTicksToNs(armGetSystemTick());
+        LOG("[gl] %u shaders from the last sessions: made while the game runs, one a frame\n", start_listed);
+        return;
+    }
+    LOG("[gl] making %u shaders from the last sessions before the game starts\n", start_listed);
+    const u64 t0 = armTicksToNs(armGetSystemTick());
+    eglSwapInterval(egl_display, 0);  // the loading screen doesn't wait for the display
+#ifdef DKGL
+    dkgl_compile_inline = 1;  // (the bar waits for each: compiled here, not on the compile thread while the game runs, 2-4 fps meanwhile)
+#endif
+    u32 i = 0, reshaped = 0;
+    for (const auto &[kind, key] : todo) {
+        loading_screen(i++, start_listed);
+#ifdef DKGL
+        // (by name: game K's 1797 shaders came from the pack in 42 ms, and reading their texts from the card took this loop 20 s more,
+        // console, 2026-12-03)
+        if (kind == 'v' && dk_loop_keys.count(key)) continue;
+        if (made_by_dk_name(kind, key)) {
+            start_done++;
+            continue;
+        }
+        if (kind == 'v') {  // its text as an older build kept it, shaped as this one does (a text kept already shaped: made when a draw asks)
+            std::string src = read_text(stage_path('v', key));
+            if (src.empty() || src.find("{ bool fl") != std::string::npos || src.find("bool far") != std::string::npos ||
+                src.find("vs_negi") != std::string::npos)
+                continue;
+            std::vector<u8> ints;
+            src = dk_vertex_glsl(src, ints, nullptr, 0, key);
+            if (!src.empty() && stage_for('v', key, src)) start_done++, reshaped++;
+            continue;
+        }
+#endif
+        const std::string src = read_text(stage_path(kind, key));
+#ifdef DKGL
+        if (kind == 'v' && src.find("for (int it") != std::string::npos) continue;
+#endif
+        if (!src.empty() && stage_for(kind, key, src)) start_done++;
+    }
+#ifdef DKGL
+    dkgl_compile_inline = 0;
+#endif
+    loading_screen(start_listed, start_listed);
+    eglSwapInterval(egl_display, switch_vsync() ? 1 : 0);
+    start_ms = (armTicksToNs(armGetSystemTick()) - t0) / 1000000;
+    LOG("[gl] %u of %u shaders from the last sessions made, in %llu ms (%u vertex programs shaped again from their texts)\n", start_done, start_listed,
+        (unsigned long long)start_ms, reshaped);
+}
+
+// ---------------------------------------------------------------- render targets
+u32 color_bpp(u32 cf) { return cf == 0 ? 4 : cf == 1 ? 3 : 2; }
+u32 depth_bpp(u32 df) { return df == 0 ? 2 : df == 2 ? 3 : 4; }
+
+// Internal resolution: every render target is drawn at `res_scale` times the 3DS's size (1 to 5), set by the frontend for handheld and docked
+// play (gl_set_scale). Guest memory always holds the 3DS's own size: uploads are scaled up and write-backs down on the GPU (blits).
+u32 res_scale = 1;
+// the GPU's own way for pictures the game makes into textures (transfer_to_target, padded_texture); off: memory and the CPU, as before
+// them (gl_set_effects: the menu's "GPU effects", to compare when something looks wrong)
+bool effects_on = true;
+bool state_valid;  // set_state's record is what GL has (blits, clears and presenting drop it)
+u32 want_handheld = 3, want_docked = 4;  // (gl_set_scale)
+u32 wanted_scale() { return appletGetOperationMode() == AppletOperationMode_Console ? want_docked : want_handheld; }
+u32 init_scale() { return res_scale = wanted_scale(); }
+
+struct Target {
+    u32 addr, fmt, w, h, bytes;  // (w, h: the 3DS's size; the texture is res_scale times that)
+    bool depth;
+    GLuint tex;
+    bool synced = false;     // the texture holds what guest memory holds, or newer
+    bool gpu_newer = false;  // the texture is newer than guest memory
+    u64 hash = 0;            // of guest memory when last synced
+    u64 seq = 0;             // when the GPU last wrote it (write-backs go oldest first, so the newest is what memory keeps)
+    u64 last_use = 0;
+    u64 version = 0;         // any change of what the texture holds (padded_texture's copy follows it)
+    GLuint pad_tex = 0;      // the target as a taller texture (padded_texture)
+    u32 pad_h = 0, pad_scale = 0;
+    u64 pad_version = ~0ull;
+    GLuint dcol_tex = 0;     // a depth target as the RGBA8 texture its memory reads as (depth_colour_update)
+    u32 dcol_scale = 0;
+    u64 dcol_version = ~0ull;
+};
+u64 write_seq, target_uses;
+std::vector<std::unique_ptr<Target>> targets;
+std::unordered_map<u64, GLuint> fbos;  // by (colour target, depth target)
+std::vector<u32> pixels;               // staging for uploads and write-backs
+
+bool overlaps(u32 a, u32 an, u32 b, u32 bn) { return a < b + bn && b < a + an; }
+
+u32 writebacks, uploads, fills_on_gpu;  // for the log
+// time on the GPU thread, for the log: batches handed to GL, texture uploads, presenting, and the wait in eglSwapBuffers
+u64 flush_ns, tex_upload_ns, present_ns, swap_ns;
+u64 draw_sub_ns[3];   // and its third part's: the pipeline, the state, the textures
+u64 draw_part_ns[4];  // gl_draw's time by part: vertices and target, uniforms, pipeline with state and textures, the draw call
+u64 hw_draws, hw_verts, hw_fallbacks;
+u32 wb_reads, wb_prewrites, up_definite, up_maybe, gpu_copies;  // write-backs because the CPU reads / partly overwrites; targets the CPU wrote  // draws with the vertex program on the GPU (gl_draw), and ones it left to the CPU
+size_t vp_count;                       // vertex shaders made
+inline u64 now_ns() { return armTicksToNs(armGetSystemTick()); }
+
+// a texture of the 3DS's size, for a scaled one's trips to and from guest memory: kept by kind and size
+GLuint native_tex(bool depth, u32 w, u32 h) {
+    static std::unordered_map<u64, GLuint> cache;
+    const u64 key = (u64)depth << 63 | (u64)w << 32 | h;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    GLuint t;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    if (depth) glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+    else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    return cache[key] = t;
+}
+
+// a blit from one texture to another, of colour or of depth and stencil (which only goes nearest)
+void blit_tex(GLuint from, u32 fw, u32 fh, GLuint to, u32 tw, u32 th, bool depth, bool linear) {
+    state_valid = pipe_valid = false;
+    static GLuint rf, df;
+    if (!rf) glGenFramebuffers(1, &rf), glGenFramebuffers(1, &df);
+    const GLenum at = depth ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0, other = depth ? GL_COLOR_ATTACHMENT0 : GL_DEPTH_STENCIL_ATTACHMENT;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, rf);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, other, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, at, GL_TEXTURE_2D, from, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, df);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, other, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, at, GL_TEXTURE_2D, to, 0);
+    if (!depth) {
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    } else {
+        glReadBuffer(GL_NONE);
+        glDrawBuffer(GL_NONE);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xff);
+    glBlitFramebuffer(0, 0, fw, fh, 0, 0, tw, th, depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
+                      depth || !linear ? GL_NEAREST : GL_LINEAR);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+}
+
+void upload(Target &t) {
+    u8 *mem = pptr(t.addr);
+    if (!mem) return;
+    pixels.resize((size_t)t.w * t.h);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    if (!t.depth) {
+        const u32 pf = cbuf_to_pixfmt(t.fmt), bpp = color_bpp(t.fmt);
+        if (t.fmt == 0) {  // RGBA8, the usual one: A, B, G, R in memory, a byte swap of GL's R, G, B, A
+            for (u32 y = 0; y < t.h; y++)
+                for (u32 x = 0; x < t.w; x++) {
+                    u32 v;
+                    memcpy(&v, mem + tiled_offset(x, t.h - 1 - y, t.w, 4), 4);
+                    pixels[y * t.w + x] = __builtin_bswap32(v);
+                }
+        } else {
+            for (u32 y = 0; y < t.h; y++)
+                for (u32 x = 0; x < t.w; x++) pixels[y * t.w + x] = decode_pixel(pf, mem + tiled_offset(x, t.h - 1 - y, t.w, bpp));
+        }
+        if (res_scale > 1) glBindTexture(GL_TEXTURE_2D, native_tex(false, t.w, t.h));
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t.w, t.h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        if (res_scale > 1) blit_tex(native_tex(false, t.w, t.h), t.w, t.h, t.tex, t.w * res_scale, t.h * res_scale, false, false);
+    } else {
+        const u32 bpp = depth_bpp(t.fmt);
+        for (u32 y = 0; y < t.h; y++)
+            for (u32 x = 0; x < t.w; x++) {
+                const u8 *p = mem + tiled_offset(x, t.h - 1 - y, t.w, bpp);
+                u32 d24, s = 0;
+                if (t.fmt == 0) {
+                    const u32 d16 = p[0] | p[1] << 8;
+                    d24 = d16 << 8 | d16 >> 8;
+                } else {
+                    d24 = p[0] | p[1] << 8 | p[2] << 16;
+                    if (t.fmt == 3) s = p[3];
+                }
+                pixels[y * t.w + x] = d24 << 8 | s;
+            }
+        if (res_scale > 1) glBindTexture(GL_TEXTURE_2D, native_tex(true, t.w, t.h));
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t.w, t.h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, pixels.data());
+        if (res_scale > 1) blit_tex(native_tex(true, t.w, t.h), t.w, t.h, t.tex, t.w * res_scale, t.h * res_scale, true, false);
+    }
+    t.synced = true;
+    t.gpu_newer = false;
+    t.hash = hash_bytes(mem, t.bytes);
+    t.version++;
+    uploads++;
+}
+
+void write_back(Target &t) {
+    u8 *mem = pptr(t.addr);
+    if (!mem || !gl_ready) return;
+    pixels.resize((size_t)t.w * t.h);
+    // at the 3DS's size first, when the target is drawn larger: a sample a pixel, as the 3DS's own pixel centres
+    GLuint src = t.tex;
+    if (res_scale > 1) {
+        src = native_tex(t.depth, t.w, t.h);
+        blit_tex(t.tex, t.w * res_scale, t.h * res_scale, src, t.w, t.h, t.depth, false);
+    }
+    // read through an FBO of its own
+    static GLuint rfbo;
+    if (!rfbo) glGenFramebuffers(1, &rfbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, rfbo);
+    if (!t.depth) {
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, t.w, t.h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        const u32 pf = cbuf_to_pixfmt(t.fmt), bpp = color_bpp(t.fmt);
+        if (t.fmt == 0) {
+            for (u32 y = 0; y < t.h; y++)
+                for (u32 x = 0; x < t.w; x++) {
+                    const u32 v = __builtin_bswap32(pixels[y * t.w + x]);
+                    memcpy(mem + tiled_offset(x, t.h - 1 - y, t.w, 4), &v, 4);
+                }
+        } else {
+            for (u32 y = 0; y < t.h; y++)
+                for (u32 x = 0; x < t.w; x++) encode_pixel(pf, pixels[y * t.w + x], mem + tiled_offset(x, t.h - 1 - y, t.w, bpp));
+        }
+    } else {
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, src, 0);
+        glReadBuffer(GL_NONE);
+        glReadPixels(0, 0, t.w, t.h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, pixels.data());
+        const u32 bpp = depth_bpp(t.fmt);
+        for (u32 y = 0; y < t.h; y++)
+            for (u32 x = 0; x < t.w; x++) {
+                const u32 v = pixels[y * t.w + x], d24 = v >> 8, s = v & 255;
+                u8 *p = mem + tiled_offset(x, t.h - 1 - y, t.w, bpp);
+                if (t.fmt == 0) {
+                    const u32 d16 = d24 >> 8;
+                    p[0] = (u8)d16, p[1] = (u8)(d16 >> 8);
+                } else {
+                    p[0] = (u8)d24, p[1] = (u8)(d24 >> 8), p[2] = (u8)(d24 >> 16);
+                    if (t.fmt == 3) p[3] = (u8)s;
+                }
+            }
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    t.gpu_newer = false;
+    t.hash = hash_bytes(mem, t.bytes);
+    writebacks++;
+}
+
+// Targets over the same memory at other sizes or formats ("aliases": game Z3 draws one depth buffer at four sizes a frame, a blur's steps) are
+// kept side by side. Each change of size was a write-back (glReadPixels, the GPU drained), a new texture and an upload (log, 2026-11-21:
+// 250 write-backs and 500 uploads in 10 s, the GL thread 74% busy at 8 fps), and the game clears each one before it draws anyway. Now
+// memory is brought up to date only when something needs it, from every target over it that's newer than memory, the one the GPU wrote
+// longest ago first, so what the newest holds is what memory keeps. A target drawn to makes its aliases out of date (synced false),
+// and they come back from memory, after that write-back, if they're drawn to again.
+bool same_memory(const Target &a, const Target &b) { return &a != &b && a.depth == b.depth && overlaps(a.addr, a.bytes, b.addr, b.bytes); }
+
+u32 write_back_overlapping(u32 addr, u32 bytes) {
+    std::vector<Target *> group;
+    for (auto &t : targets)
+        if (t->gpu_newer && overlaps(t->addr, t->bytes, addr, bytes)) group.push_back(t.get());
+    if (group.empty()) return 0;
+    for (size_t i = 0; i < group.size(); i++)  // and what's newer over those (written back after them, as it was drawn after them)
+        for (auto &t : targets)
+            if (t->gpu_newer && same_memory(*t, *group[i]) && std::find(group.begin(), group.end(), t.get()) == group.end()) group.push_back(t.get());
+    std::sort(group.begin(), group.end(), [](const Target *a, const Target *b) { return a->seq < b->seq; });
+    for (Target *t : group) write_back(*t);
+    return (u32)group.size();
+}
+
+// the GPU wrote t: newer than memory, and its aliases out of date
+void mark_drawn(Target *t) {
+    t->version++;
+    t->gpu_newer = true;
+    t->seq = ++write_seq;
+    for (auto &o : targets)
+        if (same_memory(*o, *t)) o->synced = false;
+}
+
+// t holding what memory holds, before it's drawn to
+u64 sync_wb_ns, sync_up_ns, sync_count, prep_depth_ns;  // (the "vertices and target" part, split: game B's menus, 627 us a draw, 2026-12-03)
+void ensure_synced(Target *t) {
+    if (t->synced) return;
+    const u64 s0 = now_ns();
+    {
+        static u32 told;
+        if (told < 16)
+            for (auto &o : targets)
+                if (o->gpu_newer && overlaps(o->addr, o->bytes, t->addr, t->bytes) && told < 16) {
+                    told++;
+                    LOG("[gl] before %08x %ux%u is drawn: %s target %08x %ux%u format %u written back\n", t->addr, t->w, t->h, o->depth ? "depth" : "colour",
+                        o->addr, o->w, o->h, o->fmt);
+                }
+    }
+    const u32 n = write_back_overlapping(t->addr, t->bytes);  // its aliases' newer pixels (and its own), in memory first
+    const u64 s1 = now_ns();
+    upload(*t);
+    sync_wb_ns += s1 - s0, sync_up_ns += now_ns() - s1, sync_count++;
+    static std::vector<u64> seen;
+    const u64 key = (u64)t->addr << 32 | t->w << 20 | t->h << 8 | t->fmt << 1 | t->depth;
+    if (seen.size() < 16 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+        seen.push_back(key);
+        LOG("[gl] %s target %08x %ux%u format %u from memory, after %u write-backs\n", t->depth ? "depth" : "colour", t->addr, t->w, t->h, t->fmt, n);
+    }
+}
+
+void drop_target(size_t i) {
+    Target &o = *targets[i];
+    for (auto it = fbos.begin(); it != fbos.end();) {
+        const u32 c = (u32)(it->first >> 32), d = (u32)it->first;
+        if (c == (u32)(uintptr_t)&o || d == (u32)(uintptr_t)&o) {
+            glDeleteFramebuffers(1, &it->second);
+            it = fbos.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    glDeleteTextures(1, &o.tex);
+    if (o.pad_tex) glDeleteTextures(1, &o.pad_tex);
+    if (o.dcol_tex) glDeleteTextures(1, &o.dcol_tex);
+    targets.erase(targets.begin() + i);
+}
+
+Target *get_target(u32 addr, u32 w, u32 h, u32 fmt, bool depth) {
+    for (auto &t : targets)
+        if (t->addr == addr && t->w == w && t->h == h && t->fmt == fmt && t->depth == depth) {
+            t->last_use = ++target_uses;
+            return t.get();
+        }
+    const u32 bytes = w * h * (depth ? depth_bpp(fmt) : color_bpp(fmt));
+    // a new alias: at most 8 over the same memory, the one used longest ago dropped (to memory first if it's newer)
+    for (;;) {
+        size_t n = 0, lru = SIZE_MAX;
+        for (size_t i = 0; i < targets.size(); i++) {
+            const Target &o = *targets[i];
+            if (o.depth != depth || !overlaps(o.addr, o.bytes, addr, bytes)) continue;
+            n++;
+            if (lru == SIZE_MAX || o.last_use < targets[lru]->last_use) lru = i;
+        }
+        if (n < 8) break;
+        if (targets[lru]->gpu_newer) write_back_overlapping(targets[lru]->addr, targets[lru]->bytes);
+        drop_target(lru);
+    }
+    auto t = std::make_unique<Target>();
+    t->last_use = ++target_uses;
+    t->addr = addr, t->w = w, t->h = h, t->fmt = fmt, t->depth = depth, t->bytes = bytes;
+    glGenTextures(1, &t->tex);
+    glBindTexture(GL_TEXTURE_2D, t->tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    if (depth) glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w * res_scale, h * res_scale, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+    else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w * res_scale, h * res_scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    LOG("[gl] %s target %08x %ux%u format %u, at %ux\n", depth ? "depth" : "colour", addr, w, h, fmt, res_scale);
+    targets.push_back(std::move(t));
+    return targets.back().get();
+}
+
+GLuint fbo_for(Target *c, Target *d) {
+    const u64 key = (u64)(u32)(uintptr_t)c << 32 | (u32)(uintptr_t)d;
+    auto it = fbos.find(key);
+    if (it != fbos.end()) return it->second;
+    GLuint f;
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->tex, 0);
+    if (d) glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, d->tex, 0);
+    const GLenum st = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) LOG("[gl] framebuffer %08x/%08x incomplete: %x\n", c->addr, d ? d->addr : 0, st);
+    fbos[key] = f;
+    return f;
+}
+
+// ---------------------------------------------------------------- textures
+struct Tex {
+    GLuint id = 0;
+    u64 hash = 0;
+    u32 w = 0, h = 0, levels = 0;
+    u64 last_use = 0;
+    const TexRepl *repl = nullptr;  // the texture pack's picture it holds (runtime/gpu/texpack.h), or null: the game's own
+};
+std::unordered_map<const TexEntry *, Tex> textures;
+u64 use_counter;
+u64 tex_frame;      // frames presented, for the textures' last use (trim_textures)
+u32 tex_trimmed;    // for the log
+GLuint black_tex;
+u64 repl_upload_bytes;  // texture packs' pictures uploaded this frame (texture_for; trim_textures starts the count again)
+
+// A texture pack's picture is shown in the game's texture's place once its thread has decoded it (the game's own until then): of its own
+// size, which only the sampling coordinates' 0..1 see. levels: how many the GL texture has, for its sampler.
+GLuint texture_for(const TexEntry *e, u32 *levels_out = nullptr) {
+    if (levels_out) *levels_out = e ? (u32)e->lv.size() : 0;
+    if (!e || e->lv.empty() || !e->lv[0].w) return black_tex;
+    Tex &t = textures[e];
+    t.last_use = tex_frame;
+    if (levels_out && t.id) *levels_out = t.levels;
+    if (e->repl && t.id && t.repl == e->repl && t.hash == e->hash) return t.id;  // (the picture, uploaded: its pixels needn't be kept)
+    const TexRepl *r = e->repl ? texpack_acquire(e->repl) : nullptr;
+    if (r && repl_upload_bytes > (48u << 20)) r = nullptr;  // (a frame's uploads of pictures kept to 48 MB: the rest at the next frames)
+    if (r) repl_upload_bytes += r->bytes;
+    const u32 w = r ? r->lv[0].w : e->lv[0].w, h = r ? r->lv[0].h : e->lv[0].h;
+    const u32 levels = r ? (u32)r->lv.size() : (u32)e->lv.size();
+    if (levels_out) *levels_out = levels;
+    if (t.id && t.hash == e->hash && t.repl == r && t.w == w && t.h == h && t.levels == levels) return t.id;
+    if (!t.id || t.w != w || t.h != h || t.levels != levels) {
+        if (t.id) glDeleteTextures(1, &t.id);
+        glGenTextures(1, &t.id);
+        glBindTexture(GL_TEXTURE_2D, t.id);
+        glTexStorage2D(GL_TEXTURE_2D, levels, GL_RGBA8, w, h);
+        t.w = w, t.h = h, t.levels = levels;
+    } else {
+        glBindTexture(GL_TEXTURE_2D, t.id);
+    }
+    const u64 t0 = now_ns();
+    if (r) {
+        for (u32 l = 0; l < levels; l++)
+            glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, r->lv[l].w, r->lv[l].h, GL_RGBA, GL_UNSIGNED_BYTE, r->lv[l].data.data());
+    } else {
+        for (u32 l = 0; l < levels; l++)
+            if (e->lv[l].w && !e->lv[l].data.empty())
+                glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, e->lv[l].w, e->lv[l].h, GL_RGBA, GL_UNSIGNED_BYTE, e->lv[l].data.data());
+    }
+    tex_upload_ns += now_ns() - t0;
+    t.hash = e->hash;
+    t.repl = r;
+    return t.id;
+}
+
+// Textures no draw has used for about 10 s, deleted: once a second from gl_present. It ran only for the CPU-shaded batches (metal_flush), so
+// with the vertex programs on the GPU none was ever deleted: game Z3 held 1000+ after 15 minutes and every draw cost twice what it did at
+// first, until the game was closed (2026-11-22).
+void trim_textures() {
+    repl_upload_bytes = 0;
+    if (++tex_frame % 60 || textures.size() < 256) return;
+    for (auto it = textures.begin(); it != textures.end();)
+        if (it->second.last_use + 600 < tex_frame) {
+            glDeleteTextures(1, &it->second.id);
+            it = textures.erase(it);
+            tex_trimmed++;
+        } else {
+            ++it;
+        }
+}
+
+// wrap as GX2 does: the border is the shader's
+GLint wrap_mode(u32 w) {
+    switch (w) {
+    case 2: case 6: return GL_REPEAT;
+    case 3: case 7: return GL_MIRRORED_REPEAT;
+    default: return GL_CLAMP_TO_EDGE;
+    }
+}
+std::unordered_map<u32, GLuint> samplers;
+GLuint sampler_for(const TexUnitState &t, u32 levels) {
+    const s32 bias = levels > 1 ? (s32)(t.bias * 16) : 0;
+    const u32 key = t.wrap_s | t.wrap_t << 3 | t.mag_linear << 6 | t.min_linear << 7 | t.mip_linear << 8 | std::min<u32>(levels, 15) << 9 |
+                    (u32)(bias & 0xffff) << 13;
+    auto it = samplers.find(key);
+    if (it != samplers.end()) return it->second;
+    GLuint s;
+    glGenSamplers(1, &s);
+    glSamplerParameteri(s, GL_TEXTURE_WRAP_S, wrap_mode(t.wrap_s));
+    glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wrap_mode(t.wrap_t));
+    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, t.mag_linear ? GL_LINEAR : GL_NEAREST);
+    GLint minf = t.min_linear ? GL_LINEAR : GL_NEAREST;
+    if (levels > 1) minf = t.min_linear ? (t.mip_linear ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST)
+                                        : (t.mip_linear ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
+    glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, minf);
+    glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, 0.0f);
+    glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, (float)(levels - 1));
+    glSamplerParameterf(s, GL_TEXTURE_LOD_BIAS, levels > 1 ? t.bias : 0.0f);
+    samplers[key] = s;
+    return s;
+}
+GLuint lut_sampler;
+
+// lighting, fog and procedural texture tables: 16-bit value and difference in RGBA8, the bytes in the order shadergen's lut_entry reads
+inline u32 lut_texel(float val, float diff) {
+    const u32 v = (u32)(std::clamp(val, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    const u32 d = (u32)((std::clamp(diff, -1.0f, 1.0f) + 1.0f) * 0.5f * 65535.0f + 0.5f);
+    return (v >> 8) | (v & 255) << 8 | (d >> 8) << 16 | (d & 255) << 24;
+}
+template <class Luts>
+struct LutCache {
+    std::shared_ptr<const Luts> held;  // held, so no other table turns up at its address
+    GLuint id = 0;
+};
+LutCache<LightLuts> light_cache;
+LutCache<FogLut> fog_cache;
+LutCache<ProcTexLuts> pt_cache;
+std::vector<u32> lut_pixels;
+
+GLuint lut_texture(GLuint &id, u32 w, u32 h) {
+    if (!id) {
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+    } else {
+        glBindTexture(GL_TEXTURE_2D, id);
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, lut_pixels.data());
+    return id;
+}
+// 64 lighting tables kept as textures (raster.cpp gives back the same snapshot for the same values). game K's levels write a few hundred
+// different ones a second, a handful a frame: a slot is written again only after 63 others, by when the draws that read it are done (writing
+// a texture the GPU may still read cost 0.64 ms a table), and only the rows that differ from what the slot held (2026-12-03).
+LutCache<LightLuts> light_caches[64];
+u32 light_cache_next;
+u64 light_lut_uploads, light_lut_rows, light_lut_ns, light_lut_up_ns;  // for the log
+GLuint light_lut(const std::shared_ptr<const LightLuts> &l) {
+    if (!l) return black_tex;
+    if (light_cache.held == l) return light_cache.id;
+    for (auto &c : light_caches)
+        if (c.held == l) {
+            light_cache = c;  // (the last one used, checked first)
+            return c.id;
+        }
+    const u64 t0 = now_ns();
+    LutCache<LightLuts> &c = light_caches[light_cache_next++ % 64];
+    const std::shared_ptr<const LightLuts> old = c.held;
+    c.held = l;
+    if (!c.id) {
+        glGenTextures(1, &c.id);
+        glBindTexture(GL_TEXTURE_2D, c.id);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 24);
+    } else {
+        glBindTexture(GL_TEXTURE_2D, c.id);
+    }
+    lut_pixels.resize(256);
+    u64 up = 0;
+    for (u32 y = 0; y < 24; y++) {
+        if (old && !memcmp(old->val[y], l->val[y], sizeof l->val[y]) && !memcmp(old->diff[y], l->diff[y], sizeof l->diff[y])) continue;
+        for (u32 x = 0; x < 256; x++) lut_pixels[x] = lut_texel(l->val[y][x], l->diff[y][x]);
+        const u64 u0 = now_ns();
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)y, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, lut_pixels.data());
+        up += now_ns() - u0;
+        light_lut_rows++;
+    }
+    light_cache = c;
+    light_lut_uploads++;
+    light_lut_ns += now_ns() - t0;
+    light_lut_up_ns += up;
+    return c.id;
+}
+GLuint fog_lut(const std::shared_ptr<const FogLut> &f) {
+    if (!f) return black_tex;
+    if (fog_cache.held == f) return fog_cache.id;
+    fog_cache.held = f;
+    lut_pixels.resize(128);
+    for (u32 x = 0; x < 128; x++) lut_pixels[x] = lut_texel(f->val[x], f->diff[x]);
+    return lut_texture(fog_cache.id, 128, 1);
+}
+GLuint proctex_lut(const std::shared_ptr<const ProcTexLuts> &p) {
+    if (!p) return black_tex;
+    if (pt_cache.held == p) return pt_cache.id;
+    pt_cache.held = p;
+    lut_pixels.assign(256 * 5, 0);
+    for (u32 x = 0; x < 128; x++) {
+        lut_pixels[x] = lut_texel(p->noise_v[x], p->noise_d[x]);
+        lut_pixels[256 + x] = lut_texel(p->cmap_v[x], p->cmap_d[x]);
+        lut_pixels[512 + x] = lut_texel(p->amap_v[x], p->amap_d[x]);
+    }
+    for (u32 x = 0; x < 256; x++) {
+        lut_pixels[768 + x] = p->color[x];  // r | g << 8 | b << 16 | a << 24: GL's byte order already
+        u32 diff = 0;
+        for (u32 k = 0; k < 4; k++) diff |= (u32)(p->cdiff[x][k] / 2 + 128) << (8 * k);
+        lut_pixels[1024 + x] = diff;
+    }
+    return lut_texture(pt_cache.id, 256, 5);
+}
+GLuint proctex_rand_tex() {
+    static GLuint id;
+    if (id) return id;
+    lut_pixels.resize(144 * 144);
+    for (u32 y = 0; y < 144; y++)
+        for (u32 x = 0; x < 144; x++) lut_pixels[y * 144 + x] = (u32)((proctex_rand(x, y) + 1.0f) * 127.5f + 0.5f);  // in r
+    return lut_texture(id, 144, 144);
+}
+
+// ---------------------------------------------------------------- uniforms (shadergen's blocks, std140)
+struct PsUni {
+    float depth[4];
+    s32 scissor[4];
+    float konst[6][4];
+    float tevinit[3][4];
+    float fog[4];
+    float border[3][4];
+    float shadow[4];
+    float lscale0[4], lscale1[4], ambient[4];
+    struct { float spec0[4], spec1[4], diffuse[4], ambient[4], pos[4], spot[4], att[4]; } lights[8];
+};
+struct PsProctex {
+    float v[5][4];
+};
+// what gen_uber_fs() reads after PsUni, in place of a compiled-in state (gx2_backend's PsUber)
+struct PsUber {
+    s32 csrc[6][4], cmod[6][4], asrc[6][4], amod[6][4], stage[6][4];
+    float tex_coord[3][4], tex_add[3][4];
+    s32 wrap[3][4];
+    s32 uber[4];
+    s32 lit[4], lit2[4], lit3[4], lit4[4], sel[7][4], light[4][4], light2[4][4];  // only the lit one reads these
+};
+constexpr u32 PS_EXTRA = sizeof(PsUber) > sizeof(PsProctex) ? sizeof(PsUber) : sizeof(PsProctex);
+struct VsUni {
+    float f[96][4];
+    float draw[4];
+};
+
+inline void put_rgba(float *d, u32 c) {
+    for (u32 k = 0; k < 4; k++) d[k] = ((c >> (8 * k)) & 255) / 255.0f;
+}
+inline void put3(float *d, const float *v, float w = 0) { d[0] = v[0], d[1] = v[1], d[2] = v[2], d[3] = w; }
+
+// a draw's fragment block, as gx2_backend's set_fragment fills it (without the byte swaps)
+u32 fragment_uniforms(const DrawState &ds, u8 *out, bool uber) {
+    const u32 lights = ds.lighting ? std::min<u32>(ds.light.num_lights, 8) : 0;
+    const bool proctex = !uber && ds.need_shade && uses_proctex(ds);
+    auto *u = (PsUni *)out;
+    memset(u, 0, sizeof(PsUni) + PS_EXTRA);
+    u->depth[0] = ds.depth_scale;
+    u->depth[1] = ds.depth_offset;
+    u->depth[2] = (float)ds.alpha_ref;
+    u->depth[3] = (float)res_scale;  // the render target's res_scale (the scissor's test in window pixels divides by it)
+    u->scissor[0] = ds.sc_x1, u->scissor[1] = ds.sc_y1, u->scissor[2] = ds.sc_x2, u->scissor[3] = ds.sc_y2;
+    for (u32 k = 0; k < 6; k++) put_rgba(u->konst[k], ds.tev[k].konst);
+    put_rgba(u->tevinit[0], ds.tev_init_out);
+    put_rgba(u->tevinit[1], ds.tev_init_buf);
+    put_rgba(u->tevinit[2], ds.tev_init_next);
+    put_rgba(u->fog, ds.fog_color | 0xff000000u);
+    for (u32 k = 0; k < 3; k++) put_rgba(u->border[k], ds.tex[k].border);
+    u->shadow[0] = ds.tex[0].shadow_bias / 16777215.0f * 2;
+    if (lights) {
+        const LightingState &l = ds.light;
+        const LutSel *sels[7] = {&l.d0, &l.d1, &l.sp, &l.fr, &l.rb, &l.rg, &l.rr};
+        for (u32 k = 0; k < 4; k++) u->lscale0[k] = sels[k]->scale;
+        for (u32 k = 0; k < 3; k++) u->lscale1[k] = sels[k + 4]->scale;
+        put3(u->ambient, l.global_ambient);
+        for (u32 k = 0; k < lights; k++) {
+            const LightState &s = l.lights[k];
+            auto &d = u->lights[k];
+            put3(d.spec0, s.spec0);
+            put3(d.spec1, s.spec1);
+            put3(d.diffuse, s.diffuse);
+            put3(d.ambient, s.ambient);
+            put3(d.pos, s.pos);
+            put3(d.spot, s.spot);
+            d.att[0] = s.da_scale;
+            d.att[1] = s.da_bias;
+        }
+    }
+    if (uber) {
+        uber_draws++;
+        auto *b = (PsUber *)(u + 1);
+        auto put_i = [](s32 *d, u32 x, u32 y, u32 z, u32 w) { d[0] = (s32)x, d[1] = (s32)y, d[2] = (s32)z, d[3] = (s32)w; };
+        for (u32 i = 0; i < ds.tev_count; i++) {
+            const TevStageState &t = ds.tev[ds.tev_list[i]];
+            put_i(b->csrc[i], t.csrc[0], t.csrc[1], t.csrc[2], t.cop);
+            put_i(b->cmod[i], t.cmod[0], t.cmod[1], t.cmod[2], t.cmul);
+            put_i(b->asrc[i], t.asrc[0], t.asrc[1], t.asrc[2], t.aop);
+            put_i(b->amod[i], t.amod[0], t.amod[1], t.amod[2], t.amul);
+            put_i(b->stage[i], ds.tev_list[i], t.upd_rgb, t.upd_a, 0);
+        }
+        for (u32 k = 0; k < 3; k++) {
+            const TexUnitState &t = ds.tex[k];
+            const bool on = ds.need_tex[k] && !t.null_tex;
+            const float use[4] = {t.coord == 0 ? 1.0f : 0.0f, t.coord == 1 ? 1.0f : 0.0f, t.coord >= 2 ? 1.0f : 0.0f, on ? 1.0f : 0.0f};
+            memcpy(b->tex_coord[k], use, sizeof use);
+            put_rgba(b->tex_add[k], ds.need_tex[k] && t.null_tex ? 0xff000000u : 0);
+            put_i(b->wrap[k], on ? t.wrap_s : 0, on ? t.wrap_t : 0, 0, 0);
+        }
+        put_i(b->uber, ds.tev_count, ds.alpha_test ? ds.alpha_func : ~0u, ds.fog ? (ds.fog_flip ? 2 : 1) : 0,
+              ds.need_tex[0] && !ds.tex[0].null_tex && ds.tex[0].type == 3);
+        if (ds.lighting) {
+            const LightingState &l = ds.light;
+            const u32 n = std::min<u32>(l.num_lights, 4);
+            put_i(b->lit, n, l.bump_mode, l.bump_sel & 3, l.bump_renorm);
+            put_i(b->lit2, l.config == 8, l.shadow_enable ? l.shadow_sel & 3 : ~0u, l.shadow_invert, l.shadow_alpha);
+            put_i(b->lit3, l.primary_alpha, l.secondary_alpha, l.clamp_highlights, 0);
+            put_i(b->lit4, l.shadow_primary, l.shadow_secondary, 0, 0);
+            const LutSel *sels[7] = {&l.d0, &l.d1, &l.sp, &l.fr, &l.rb, &l.rg, &l.rr};
+            for (u32 k = 0; k < 7; k++) put_i(b->sel[k], sels[k]->enabled, sels[k]->abs, sels[k]->input, 0);
+            for (u32 k = 0; k < n; k++) {
+                const LightState &s = l.lights[k];
+                put_i(b->light[k], s.num, s.directional, s.two_sided, s.shadow);
+                put_i(b->light2[k], s.geo0, s.geo1, s.dist_atten, s.spot_atten);
+            }
+        }
+        return sizeof(PsUni) + sizeof(PsUber);
+    }
+    if (proctex) {
+        const ProcTexState &p = ds.proctex;
+        const bool on = ds.need_tex[3], noise = on && p.noise;
+        auto *pt = (PsProctex *)(u + 1);
+        const float v[5][4] = {
+            {noise ? p.noise_amp_u : 0, noise ? p.noise_amp_v : 0, p.noise_phase_u, p.noise_phase_v},
+            {9 * p.noise_freq_u, 9 * p.noise_freq_v, (float)p.lut_offset, (float)p.lut_width - 1},
+            {p.coord == 0 ? 1.0f : 0.0f, p.coord == 1 ? 1.0f : 0.0f, p.coord >= 2 ? 1.0f : 0.0f, on ? 1.0f : 0.0f},
+            {(float)p.u_clamp, (float)p.v_clamp, (float)p.u_shift, (float)p.v_shift},
+            {(float)p.color_comb, (float)p.alpha_comb, p.separate_alpha ? 1.0f : 0.0f, p.filter == 1 || p.filter == 3 || p.filter == 5 ? 1.0f : 0.0f},
+        };
+        memcpy(pt->v, v, sizeof v);
+        return sizeof(PsUni) + sizeof(PsProctex);
+    }
+    return sizeof(PsUni);
+}
+
+// ---------------------------------------------------------------- render state
+// what set_state sent last: a draw with the same sends nothing (a run of sprites or tiles repeats it draw after draw). Whatever else sets
+// GL state (blits, clears, presenting) drops it (state_valid = pipe_valid = false).
+struct StateKey {
+    float vp[4];
+    s32 sc[4];
+    u32 scissor_mode, cull, color_mask, blend_color, st[3], scale;
+    u8 color_write, blend, logic_op, f[6], depth_test, depth_write, depth_func, stencil, st_ops[4], has_depth;
+};
+StateKey state_sent;
+
+void set_state(const DrawState &ds, bool has_depth) {
+    StateKey k;
+    memset(&k, 0, sizeof k);  // the padding too: compared as bytes
+    k.vp[0] = ds.vp_x, k.vp[1] = ds.vp_y, k.vp[2] = ds.vp_hw, k.vp[3] = ds.vp_hh;
+    k.scissor_mode = ds.scissor_mode;
+    if (ds.scissor_mode == 3) k.sc[0] = ds.sc_x1, k.sc[1] = ds.sc_y1, k.sc[2] = ds.sc_x2, k.sc[3] = ds.sc_y2;
+    k.cull = ds.cull, k.color_mask = ds.color_write ? ds.color_mask : 0, k.color_write = ds.color_write, k.blend = ds.blend;
+    k.logic_op = (u8)ds.logic_op, k.scale = res_scale, k.has_depth = has_depth;
+    if (ds.blend) {
+        k.f[0] = (u8)ds.sf_rgb, k.f[1] = (u8)ds.df_rgb, k.f[2] = (u8)ds.eq_rgb, k.f[3] = (u8)ds.sf_a, k.f[4] = (u8)ds.df_a, k.f[5] = (u8)ds.eq_a;
+        k.blend_color = ds.blend_color;
+    }
+    k.depth_test = ds.depth_test, k.depth_write = ds.depth_write, k.depth_func = (u8)ds.depth_func, k.stencil = ds.stencil;
+    if (ds.stencil) {
+        k.st_ops[0] = (u8)ds.st_func, k.st_ops[1] = (u8)ds.st_zpass, k.st_ops[2] = (u8)ds.st_zfail, k.st_ops[3] = (u8)ds.st_fail;
+        k.st[0] = ds.st_mask_in, k.st[1] = ds.st_mask_w, k.st[2] = ds.st_ref;
+    }
+    if (state_valid && !memcmp(&k, &state_sent, sizeof k)) return;
+    state_sent = k;
+    state_valid = true;
+    const float S = (float)res_scale;
+    {  // each viewport a target is drawn with, once: for the log (which part of a shared target a screen's draws go to)
+        static std::vector<u64> seen;
+        const u64 key = (u64)ds.rt.color_addr << 32 ^ (u64)(u32)(s32)ds.vp_x << 48 ^ (u64)(u32)(s32)ds.vp_y << 36 ^ (u64)(u32)(ds.vp_hw * 2) << 12 ^ (u32)(ds.vp_hh * 2) ^
+                        (u64)ds.scissor_mode << 60;
+        if (seen.size() < 24 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+            seen.push_back(key);
+            LOG("[gl] viewport %g %g %gx%g in target %08x %ux%u; scissor mode %u (%d %d to %d %d); depth test %d func %u write %d, stencil %d\n",
+                (double)ds.vp_x, (double)ds.vp_y, (double)(2 * ds.vp_hw), (double)(2 * ds.vp_hh), ds.rt.color_addr, ds.rt.w, ds.rt.h, (unsigned)ds.scissor_mode,
+                (int)ds.sc_x1, (int)ds.sc_y1, (int)ds.sc_x2, (int)ds.sc_y2, (int)ds.depth_test, (unsigned)ds.depth_func, (int)ds.depth_write, (int)ds.stencil);
+        }
+    }
+    glViewport((GLint)(ds.vp_x * S), (GLint)(ds.vp_y * S), (GLsizei)(2 * ds.vp_hw * S), (GLsizei)(2 * ds.vp_hh * S));
+    if (ds.scissor_mode == 3) {
+        glEnable(GL_SCISSOR_TEST);
+        const s32 w = ds.rt.w, h = ds.rt.h;
+        const s32 x1 = std::clamp<s32>(ds.sc_x1, 0, w), x2 = std::clamp<s32>(ds.sc_x2, 0, w);
+        const s32 y1 = std::clamp<s32>(ds.sc_y1, 0, h), y2 = std::clamp<s32>(ds.sc_y2, 0, h);
+        glScissor(x1 * (s32)res_scale, y1 * (s32)res_scale, std::max(0, x2 - x1) * (s32)res_scale, std::max(0, y2 - y1) * (s32)res_scale);
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
+    // PICA culling by winding in window coordinates, y up: 1 keeps clockwise triangles, 2 counter-clockwise ones
+    if (ds.cull == 1 || ds.cull == 2) {
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glFrontFace(ds.cull == 1 ? GL_CW : GL_CCW);
+    } else {
+        glDisable(GL_CULL_FACE);
+    }
+    const u32 m = ds.color_write ? ds.color_mask : 0;
+    glColorMask((m & 0xff) != 0, (m & 0xff00) != 0, (m & 0xff0000) != 0, (m & 0xff000000u) != 0);
+    static const GLenum k_rop[16] = {GL_CLEAR, GL_AND, GL_AND_REVERSE, GL_COPY, GL_SET, GL_COPY_INVERTED, GL_NOOP, GL_INVERT,
+                                     GL_NAND, GL_OR, GL_NOR, GL_XOR, GL_EQUIV, GL_AND_INVERTED, GL_OR_REVERSE, GL_OR_INVERTED};
+    if (ds.blend) {
+        glDisable(GL_COLOR_LOGIC_OP);
+        glEnable(GL_BLEND);
+        static const GLenum k_factor[15] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA,
+                                            GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR,
+                                            GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA, GL_SRC_ALPHA_SATURATE};
+        static const GLenum k_eq[5] = {GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
+        glBlendFuncSeparate(k_factor[std::min<u32>(ds.sf_rgb, 14)], k_factor[std::min<u32>(ds.df_rgb, 14)], k_factor[std::min<u32>(ds.sf_a, 14)],
+                            k_factor[std::min<u32>(ds.df_a, 14)]);
+        glBlendEquationSeparate(k_eq[std::min<u32>(ds.eq_rgb, 4)], k_eq[std::min<u32>(ds.eq_a, 4)]);
+        const u32 bc = ds.blend_color;
+        glBlendColor((bc & 255) / 255.0f, ((bc >> 8) & 255) / 255.0f, ((bc >> 16) & 255) / 255.0f, (bc >> 24) / 255.0f);
+    } else {
+        glDisable(GL_BLEND);
+        const GLenum op = k_rop[ds.logic_op & 15];
+        if (op == GL_COPY) {
+            glDisable(GL_COLOR_LOGIC_OP);
+        } else {
+            glEnable(GL_COLOR_LOGIC_OP);
+            glLogicOp(op);
+        }
+    }
+    static const GLenum k_cmp[8] = {GL_NEVER, GL_ALWAYS, GL_EQUAL, GL_NOTEQUAL, GL_LESS, GL_LEQUAL, GL_GREATER, GL_GEQUAL};
+    // the PICA writes depth with its test off; GL doesn't without the test, so it stays on and always passes
+    if (has_depth && (ds.depth_test || ds.depth_write)) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(ds.depth_test ? k_cmp[ds.depth_func & 7] : GL_ALWAYS);
+        glDepthMask(ds.depth_write ? GL_TRUE : GL_FALSE);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+    }
+    if (has_depth && ds.stencil) {
+        static const GLenum k_sop[8] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(k_cmp[ds.st_func & 7], ds.st_ref, ds.st_mask_in);
+        glStencilMask(ds.st_mask_w);
+        glStencilOp(k_sop[ds.st_fail & 7], k_sop[ds.st_zfail & 7], k_sop[ds.st_zpass & 7]);
+    } else {
+        glDisable(GL_STENCIL_TEST);
+    }
+}
+
+// a colour target holding what a texture unit reads (render to texture): the address, size and format the same. Texture formats 2 and 3
+// (RGBA5551, RGB565) are the colour buffer's 3 and 2 (cbuf_to_pixfmt's numbering); depth and the 8-bit and smaller formats aren't targets.
+// A texture is a power of two high and a target needn't be: game Z3 draws (and transfers) its effects into 256x200 and samples them as 256x256,
+// its top 200 rows (log, 2026-11-21: each through memory, 240 write-backs in 10 s, 20 fps in the opening scene). Such a target is sampled
+// as a texture of the texture's height made from it (padded_texture), *padded set.
+// A depth buffer read as an RGBA8 texture of its own size (game P game P's outlines read its D24S8 one so, 2026-11-21: each one a
+// write-back, a decode and an upload, 25 a second) is sampled from a colour copy the GPU makes of it (depth_colour_update), *as_colour set.
+Target *target_at(u32 addr, u32 w, u32 h, u32 tex_fmt, bool *padded = nullptr, bool *as_colour = nullptr) {
+    static const s8 k_pix[5] = {0, 1, 3, 2, 4};
+    if (padded) *padded = false;
+    if (as_colour) *as_colour = false;
+    if (tex_fmt > 4) return nullptr;
+    for (auto &t : targets)
+        if (!t->depth && t->addr == addr && t->w == w && t->h == h && t->synced && (s32)cbuf_to_pixfmt(t->fmt) == k_pix[tex_fmt]) return t.get();
+    if (as_colour && effects_on && tex_fmt == 0)
+        for (auto &t : targets)
+            if (t->depth && t->fmt == 3 && t->addr == addr && t->w == w && t->h == h && t->synced) {
+                *as_colour = true;
+                return t.get();
+            }
+    if (!padded || !effects_on || (h & (h - 1)) || h > 1024) return nullptr;
+    for (auto &t : targets)
+        if (!t->depth && t->addr == addr && t->w == w && t->h < h && t->h * 2 > h && t->synced && (s32)cbuf_to_pixfmt(t->fmt) == k_pix[tex_fmt]) {
+            *padded = true;
+            return t.get();
+        }
+    return nullptr;
+}
+
+void depth_colour_update(Target &t);  // below, by the presenting shaders
+
+// before a draw's framebuffer is bound: the depth targets its texture units read as colour, made up to date (a pass of their own)
+void prepare_depth_samples(const DrawState &ds) {
+    if (!ds.need_shade) return;
+    for (u32 k = 0; k < 3; k++) {
+        const TexUnitState &t = ds.tex[k];
+        if (!ds.need_tex[k] || t.null_tex || t.face[0]) continue;
+        bool padded, as_colour;
+        if (Target *rt = target_at(t.face_addr[0], t.w, t.h, t.fmt, &padded, &as_colour); rt && as_colour) depth_colour_update(*rt);
+    }
+}
+
+// The target's pixels as the texture's top rows (GL's highest: memory row y is GL row h - 1 - y in both), copied again when the target
+// changes. glCopyImageSubData leaves the framebuffer, scissor and masks alone (this runs between a draw's state and the draw). The rows
+// under it are the texture's memory past the target, which the game doesn't sample: left clear.
+u64 padded_copies;  // for the log
+GLuint padded_texture(Target &t, u32 th) {
+    const u32 S = res_scale;
+    if (t.pad_tex && t.pad_h == th && t.pad_scale == S && t.pad_version == t.version) return t.pad_tex;
+    if (!t.pad_tex || t.pad_h != th || t.pad_scale != S) {
+        if (t.pad_tex) glDeleteTextures(1, &t.pad_tex);
+        GLint unit;  // bind_textures has a draw's unit active and binds what this returns to it: that unit stays the active one
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+        static std::vector<u32> zeros;
+        zeros.assign((size_t)t.w * S * th * S, 0);
+        glGenTextures(1, &t.pad_tex);
+        glActiveTexture(GL_TEXTURE11);  // (a unit no draw uses: the draw's own bindings stay)
+        glBindTexture(GL_TEXTURE_2D, t.pad_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.w * S, th * S, 0, GL_RGBA, GL_UNSIGNED_BYTE, zeros.data());
+        glActiveTexture((GLenum)unit);
+        t.pad_h = th, t.pad_scale = S;
+    }
+    glCopyImageSubData(t.tex, GL_TEXTURE_2D, 0, 0, 0, 0, t.pad_tex, GL_TEXTURE_2D, 0, 0, (GLint)((th - t.h) * S), 0, (GLsizei)(t.w * S),
+                       (GLsizei)(t.h * S), 1);
+    t.pad_version = t.version;
+    padded_copies++;
+    return t.pad_tex;
+}
+u64 rtt_samples;  // for the log
+
+// a unit's texture: decoded from guest memory, or a render target sampled as it is (face null, raster.cpp's gl_target_as_texture)
+GLuint unit_texture(const TexUnitState &t, u32 f, u32 *levels) {
+    if (const TexEntry *e = t.face[f]) return texture_for(e, levels);
+    *levels = 1;
+    bool padded, as_colour;
+    if (Target *rt = target_at(t.face_addr[f], t.w, t.h, t.fmt, &padded, &as_colour)) {
+        rtt_samples++;
+        if (as_colour) return rt->dcol_tex ? rt->dcol_tex : black_tex;  // (prepare_depth_samples made it)
+        if (padded) {  // which, the first few (the sky after the a cave in game Z3: stripes, 2026-11-21)
+            static std::vector<u64> seen;
+            const u64 key = (u64)t.face_addr[f] << 32 | t.w << 20 | t.h << 8 | t.fmt;
+            if (seen.size() < 8 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+                seen.push_back(key);
+                LOG("[gl] texture %08x %ux%u format %u (wrap %u %u, coord %u, type %u) sampled from target %ux%u, taller\n", t.face_addr[f], t.w, t.h,
+                    t.fmt, t.wrap_s, t.wrap_t, t.coord, t.type, rt->w, rt->h);
+            }
+            return padded_texture(*rt, t.h);
+        }
+        return rt->tex;
+    }
+    return black_tex;
+}
+
+u64 bind_units_ns, bind_luts_ns;  // for the log: bind_textures' time on the three units, and on the tables after them
+void bind_textures(const DrawState &ds) {
+    if (!ds.need_shade) return;
+    const u64 b0 = now_ns();
+    struct Lap {
+        u64 t0;
+        ~Lap() { bind_luts_ns += now_ns() - t0; }
+    };
+    for (u32 k = 0; k < 3; k++) {
+        const TexUnitState &t = ds.tex[k];
+        glActiveTexture(GL_TEXTURE0 + k);
+        if (!ds.need_tex[k] || t.null_tex) {
+            glBindTexture(GL_TEXTURE_2D, black_tex);
+            glBindSampler(k, lut_sampler);
+            continue;
+        }
+        u32 lv;
+        const GLuint id = unit_texture(t, 0, &lv);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glBindSampler(k, sampler_for(t, lv));
+        if (k == 0 && (t.type == 1 || t.type == 4))
+            for (u32 f = 1; f < 6; f++) {
+                u32 flv;
+                const GLuint fid = unit_texture(t, f, &flv);
+                glActiveTexture(GL_TEXTURE0 + 2 + f);
+                glBindTexture(GL_TEXTURE_2D, fid != black_tex ? fid : id);
+                glBindSampler(2 + f, sampler_for(t, fid != black_tex ? flv : lv));
+            }
+    }
+    const u64 b1 = now_ns();
+    bind_units_ns += b1 - b0;
+    Lap lap{b1};
+    if (ds.lighting) {
+        glActiveTexture(GL_TEXTURE8);
+        glBindTexture(GL_TEXTURE_2D, light_lut(ds.light.luts));
+        glBindSampler(8, lut_sampler);
+    }
+    if (ds.fog) {
+        glActiveTexture(GL_TEXTURE9);
+        glBindTexture(GL_TEXTURE_2D, fog_lut(ds.fog_lut));
+        glBindSampler(9, lut_sampler);
+    }
+    if (uses_proctex(ds)) {
+        glActiveTexture(GL_TEXTURE10);
+        glBindTexture(GL_TEXTURE_2D, ds.need_tex[3] ? proctex_lut(ds.proctex.luts) : black_tex);
+        glBindSampler(10, lut_sampler);
+        glActiveTexture(GL_TEXTURE11);
+        glBindTexture(GL_TEXTURE_2D, proctex_rand_tex());
+        glBindSampler(11, lut_sampler);
+    }
+}
+
+void make_fixed_objects() {
+    if (black_tex) return;
+    glGenTextures(1, &black_tex);
+    glBindTexture(GL_TEXTURE_2D, black_tex);
+    const u32 black = 0xff000000u;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &black);
+    glGenSamplers(1, &lut_sampler);
+    glSamplerParameteri(lut_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(lut_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glSamplerParameteri(lut_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(lut_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+// for the log: what the GPU did since the last report
+u64 st_draws, st_tris, st_batches;
+u64 last_report_frame;
+std::vector<u8> ubo_data;
+std::vector<u32> indices;
+}  // namespace
+
+// ---------------------------------------------------------------- the backend interface
+bool metal_init() {
+    if (!switch_gl_enabled()) {
+        LOG("[gl] renderer: software (renderer = soft)\n");
+        return active = false;
+    }
+    prepare_cache();  // (first: dkgl.cpp's first shader opens the game's own pack in that folder)
+    // made here and let go, for the GPU thread to take (ensure_gl): a failure now means the software renderer, not a black screen
+    if (!make_context()) {
+        LOG("[gl] the GPU renderer couldn't start: the software renderer draws instead\n");
+        return active = false;
+    }
+    GLint binary_formats = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_formats);
+    LOG("[gl] program binary formats: %d (0: Mesa has no shader cache here)\n", binary_formats);
+    eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    LOG("[gl] renderer: the GPU, through OpenGL\n");
+    return active = true;
+}
+bool metal_active() { return active; }
+const void *metal_vs_kernel(const ShaderProgram *, u32, const ShaderSetup &) { return nullptr; }  // vertex programs: on the CPU
+void metal_poll() {}
+bool metal_gpu_made(u32, u32) { return false; }
+void metal_note_gpu_output(u32, u32) {}
+void metal_display_transfer(u32, u32, u32, u32, u32) {}
+
+void metal_flush(const RTConfig &rt, const MBatch &mb) {
+    if (!active || mb.segs.empty() || !rt.color_addr || !pptr(rt.color_addr) || (rt.color_fmt & 0x80)) return;
+    if (!ensure_gl()) return;
+    const u64 flush_t0 = now_ns();
+    make_fixed_objects();
+    use_counter++;
+    st_batches++;
+
+    Target *c = get_target(rt.color_addr, rt.w, rt.h, rt.color_fmt & 7, false);
+    // the depth buffer only if a draw tests or writes it, or the stencil (game Z3's blur passes run over its 512x400 depth buffer at 64x128,
+    // 32x64 and 16x32 without either: each pass was a write-back of the big one and an upload of the small; log, 2026-11-21)
+    bool uses_depth = false;
+    for (const MSeg &seg : mb.segs)
+        if (!(seg.ds->skip || seg.ds->shadow_mode || seg.ds->gas) && (seg.ds->depth_test || seg.ds->depth_write || seg.ds->stencil)) uses_depth = true;
+    Target *d = uses_depth && rt.depth_addr && pptr(rt.depth_addr) ? get_target(rt.depth_addr, rt.w, rt.h, rt.depth_fmt, true) : nullptr;
+    ensure_synced(c);
+    if (d) ensure_synced(d);
+    for (const MSeg &seg : mb.segs)
+        if (!(seg.ds->skip || seg.ds->shadow_mode || seg.ds->gas)) prepare_depth_samples(*seg.ds);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_for(c, d));
+
+    // vertices and indices, the whole batch at once
+    glBindVertexArray(vao);
+    const Upload vb = stream(GL_ARRAY_BUFFER, mb.cverts.data(), (u32)(mb.cverts.size() * sizeof(OutVertex)), 16, vbo);
+    static const u32 offs[7] = {0, 4 * 4, 8 * 4, 12 * 4, 22 * 4, 18 * 4, 16 * 4};
+    for (u32 i = 0; i < 7; i++) glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, sizeof(OutVertex), (const void *)(uintptr_t)(vb.off + offs[i]));
+    indices.resize(mb.idx.size());
+    for (size_t i = 0; i < mb.idx.size(); i++) indices[i] = mb.idx[i] & 0x7fffffffu;
+    const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, indices.data(), (u32)(indices.size() * 4), 4, ibo);
+
+    // every segment's uniform blocks in one buffer: the vertex block (depth scale and offset), then the fragment block
+    const u32 align = (u32)ubo_align;
+    auto up = [&](u32 n) { return (n + align - 1) / align * align; };
+    const u32 vs_size = up(sizeof(VsUni)), ps_max = up(sizeof(PsUni) + PS_EXTRA);
+    ubo_data.resize((size_t)mb.segs.size() * (vs_size + ps_max));
+    std::vector<u32> ps_sizes(mb.segs.size());
+    static std::vector<u8> seg_uber;
+    seg_uber.assign(mb.segs.size(), 0);
+    for (size_t i = 0; i < mb.segs.size(); i++) {
+        const DrawState &ds = *mb.segs[i].ds;
+        u8 *base = ubo_data.data() + i * (vs_size + ps_max);
+        auto *vs = (VsUni *)base;
+        memset(vs, 0, sizeof(VsUni));
+        vs->draw[0] = ds.depth_scale;
+        vs->draw[1] = ds.depth_offset;
+        bool uber = false;
+        if (!(ds.skip || ds.shadow_mode || ds.gas)) fs_choice(ds, &uber);
+        seg_uber[i] = uber;
+        ps_sizes[i] = fragment_uniforms(ds, base + vs_size, uber);
+    }
+    const Upload ub = stream(GL_UNIFORM_BUFFER, ubo_data.data(), (u32)ubo_data.size(), (u32)ubo_align, ubo);
+
+    bool drew_color = false, drew_depth = false;
+    GLuint last_prog = ~0u;
+    for (size_t i = 0; i < mb.segs.size(); i++) {
+        const MSeg &seg = mb.segs[i];
+        const DrawState &ds = *seg.ds;
+        if (ds.skip || ds.shadow_mode || ds.gas) continue;  // as on the Wii U: shadow maps and gas aren't drawn yet
+        if (!seg_uber[i] && fs_deferred(ds, fs_key_of(ds))) continue;
+        const GLuint prog = seg_uber[i] ? uber_pipeline(0, nullptr, uber_variant(ds)) : program_for(ds);
+        if (!prog) continue;
+        if (prog != last_prog) {
+            bind_pipeline(prog);
+            last_prog = prog;
+        }
+        set_state(ds, d != nullptr);
+        bind_textures(ds);
+        const u32 off = (u32)(i * (vs_size + ps_max));
+        ubo_slots[0].epoch = ubo_slots[1].epoch = ~0u;  // (gl_draw's blocks no longer bound)
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, ub.buf, ub.off + off, sizeof(VsUni));
+        glBindBufferRange(GL_UNIFORM_BUFFER, 1, ub.buf, ub.off + off + vs_size, ps_sizes[i]);
+        glDrawElements(GL_TRIANGLES, seg.count, GL_UNSIGNED_INT, (const void *)(uintptr_t)(ib.off + seg.first * 4));
+        st_draws++;
+        st_tris += seg.count / 3;
+        if (ds.color_write && ds.color_mask) drew_color = true;
+        if (d && (ds.depth_write || (ds.stencil && ds.st_mask_w))) drew_depth = true;
+    }
+    if (drew_color) mark_drawn(c);
+    if (drew_depth) mark_drawn(d);
+    check_gl("a batch");
+    flush_ns += now_ns() - flush_t0;
+}
+
+// ---------------------------------------------------------------- draws with the vertex program on the GPU
+// A draw's vertex program as a GLSL vertex shader (shadergen's gen_vs_glsl, as on the Wii U), reading the game's vertex arrays as they lie in
+// its memory: each array the draw reads is copied once, over the vertices its indices reach, and GL fetches every attribute from the copy in
+// its own format (bytes, shorts, floats: PICA attributes are integers as they are, not normalized). Running the programs on the CPU was
+// most of the GPU thread's time (log, 2026-11-21: ~5 of every 6 s). A draw that can't go this way (no shader) returns false and the CPU
+// shades it, into the batch metal_flush draws.
+int gl_test_mode();  // below: the test of vertex paths it is running (deko3d), -1 none
+namespace {
+struct VpShader {
+    GLuint sh = 0;
+    u32 inputs = 0;  // the input registers it reads
+    std::string glsl;  // (gpu_vs = 2) for a dump when the check finds a difference
+    bool checked = false;
+    std::vector<u8> loop_ints;  // (deko3d) the integer registers its unrolled loops count to: unroll_loops
+    std::string raw;  // (deko3d) its GLSL before dk_shape: for the test's other forms of it
+};
+
+std::unordered_map<u64, VpShader> vps;
+GLuint hw_vao, hw_vbo, hw_ibo, hw_ubo;
+
+#ifdef DKGL
+extern "C" void *dkgl_vertex_storage(unsigned bytes);
+GLuint fragment_for_check();  // below
+// (the test) What the GPU's vertex shader makes of a draw's first vertices, beside what the CPU's made: the program again, writing its
+// outputs to a storage buffer by gl_VertexID (deko3d has no transform feedback), drawn as points outside the screen. Once a program.
+// one form of the program (dk_shape) drawn as points through dk_ck, its outputs to the storage buffer; how many fields differ from
+// the CPU's (x, y, w, colour, coordinates; z is remapped), -1 not made
+int dk_check_form(const Gx2Draw &d, const VpShader &vp, u64 key, u32 minv, u32 maxv, int form, std::string &diff) {
+    std::string src = dk_shape(vp.raw, form, d.entry, 0);
+    const size_t main_at = src.find("void main() {");
+    if (main_at == std::string::npos) return -1;
+    src.insert(main_at, "layout(std430, binding = 0) buffer DkCheck { vec4 dkck[]; };\n"
+                        "void dk_ck() { int i = gl_VertexID * 4; dkck[i] = gl_Position; dkck[i + 1] = vColor; dkck[i + 2] = vTc01; "
+                        "dkck[i + 3] = vTc2w; gl_Position = vec4(4.0, 4.0, 0.0, 1.0); }\n");
+    for (size_t at = src.find("vs_output();", main_at); at != std::string::npos; at = src.find("vs_output();", at + 20))
+        src.insert(at + 12, " dk_ck();");
+    const char *sp = src.c_str();
+    const int was = dkgl_compile_inline;
+    dkgl_compile_inline = 1;
+    const GLuint vs = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &sp);
+    dkgl_compile_inline = was;
+    GLint ok = 0;
+    if (vs) glGetProgramiv(vs, GL_LINK_STATUS, &ok);
+    const GLuint fs = fragment_for_check();
+    if (!ok || !fs) {
+        if (vs) glDeleteProgram(vs);
+        return -1;
+    }
+    GLuint pipe = 0;
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vs);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fs);
+    glBindProgramPipeline(pipe);
+    pipe_valid = false;
+    const u32 n = maxv - minv + 1;
+    const float *gpu = (const float *)dkgl_vertex_storage(n * 64);
+    u16 idx[4];
+    for (u32 k = 0; k < d.check_n; k++) idx[k] = (u16)(d.check_idx[k] - minv);
+    const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, idx, sizeof idx, 4, hw_ibo);
+    glDrawElementsBaseVertex(GL_POINTS, d.check_n, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)ib.off, 0);
+    dkgl_wait();
+    static const char *k_names[15] = {"x", "y", "w", "r", "g", "b", "a", "s0", "t0", "s1", "t1", "u2", "v2", "w2", "w2b"};
+    static const int k_gpu[15] = {0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14};
+    static const int k_cpu[15] = {0, 1, 3, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 16, 16};
+    int bad = 0;
+    for (u32 k = 0; k < d.check_n; k++) {
+        const float *g4 = gpu + (size_t)idx[k] * 16, *c = (const float *)&d.check_out[k];
+        for (int f = 0; f < 14; f++) {
+            const float cv = c[k_cpu[f]], gv = g4[k_gpu[f]];
+            if (!(fabsf(cv - gv) <= 0.02f * std::max(1.0f, fabsf(cv)))) {
+                if (bad < 6) {
+                    char t[64];
+                    snprintf(t, sizeof t, " v%u.%s %.3f/%.3f", d.check_idx[k], k_names[f], cv, gv);
+                    diff += t;
+                }
+                bad++;
+            }
+        }
+    }
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteProgram(vs);
+    return bad;
+}
+// the test: a draw with floats of a program (its 1st, 16th, 128th and 1024th), what each form of its GLSL makes of the first
+// vertices on the GPU beside what the CPU made: [dk form] key draw N: f<form> ok, or the fields that differ (CPU/GPU)
+void dk_check_outputs(const Gx2Draw &d, const VpShader &vp, u64 key, u32 minv, u32 maxv) {
+    static std::unordered_map<u64, u32> seen;
+    if (vp.raw.empty() || maxv - minv >= 4096) return;
+    if (!seen.count(key) && seen.size() >= 80) return;
+    const u32 nth = ++seen[key];
+    if (nth != 1 && nth != 16 && nth != 128 && nth != 1024) return;
+    static const int k_forms[] = {0, 1, 4, 8, 16, 24, 9};
+    std::string line;
+    bool any_bad = false;
+    for (int form : k_forms) {
+        std::string diff;
+        const int bad = dk_check_form(d, vp, key, minv, maxv, form, diff);
+        char t[32];
+        snprintf(t, sizeof t, " | f%d ", form);
+        line += t;
+        line += bad < 0 ? "not made" : bad == 0 ? "ok" : std::to_string(bad) + diff;
+        any_bad |= bad != 0;
+    }
+    LOG("[dk form] %016llx draw %u (%u vertices):%s\n", (unsigned long long)key, nth, d.count, line.c_str());
+    (void)any_bad;
+}
+#endif
+u32 hw_enabled;  // the attribute arrays enabled on hw_vao
+std::vector<u8> hw_vdata, hw_udata;
+
+const VpShader &vp_shader(const Gx2Draw &d, u64 key) {
+    auto it = vps.find(key);
+    if (it != vps.end()) return it->second;
+    VpShader &v = vps[key];
+    u32 bools = 0;
+    for (u32 i = 0; i < 16; i++)
+        if (g.vs.b[i]) bools |= 1u << i;
+    std::string glsl = gen_vs_glsl(d.prog, d.entry, bools, g.vs.i, d.slot_src, &v.inputs);
+    if (glsl.empty()) {
+        LOG("[gl] no GLSL for vertex program entry %u (%016llx): the CPU shades it\n", d.entry, (unsigned long long)key);
+        return v;
+    }
+    glsl = for_gl(glsl, false);
+    // y as the PICA has it, and clip depth as GL has it (see passthrough_vs)
+    const std::string from = "gl_Position = vec4(p.x, -p.y, p.z * uDraw.x + uDraw.y * p.w, p.w);";
+    const size_t p = glsl.find(from);
+    if (p == std::string::npos) {
+        LOG("[gl] gen_vs_glsl's position line has changed: the CPU shades vertex program entry %u\n", d.entry);
+        return v;
+    }
+    glsl.replace(p, from.size(), "gl_Position = vec4(p.x, p.y, 2.0 * (p.z * uDraw.x + uDraw.y * p.w) - p.w, p.w);");
+#ifdef DKGL
+    remember_on_card('v', key, glsl);  // (as it is before dk_vertex_glsl: the next start shapes it as that build does)
+    glsl = dk_vertex_glsl(glsl, v.loop_ints, &v.raw, d.entry, key);
+    if (glsl.empty()) return v;
+#endif
+    v.glsl = glsl;
+    vp_count = vps.size();
+    if (switch_gpu_vs_mode() == 2) {  // on the card before Mesa sees it: a crash in the compiler leaves the shader it was
+        char path[96];
+        snprintf(path, sizeof path, "sdmc:/3ds-nx/vs_%016llx.glsl", (unsigned long long)key);
+        if (FILE *f = fopen(path, "w")) {
+            fputs(glsl.c_str(), f);
+            fclose(f);
+        }
+        v.sh = compile(GL_VERTEX_SHADER, glsl, "vertex program (for the check)");  // transform feedback's program, in check_vertices
+    }
+    return v;
+}
+
+struct VsHwUni {
+    float f[96][4];
+    float draw[4];
+    s32 ints[4][4];
+};
+
+// gpu_vs = 2: what the GPU makes of a draw's first vertices, beside what the CPU made (d.check_*), through transform feedback: position,
+// colour and the first texture coordinates. A difference logs the attributes and writes the shader's GLSL to the card.
+void check_vertices(const Gx2Draw &d, const DrawState &ds, VpShader &vp, u64 key, u32 minv) {
+    vp.checked = true;
+    GLuint tp = glCreateProgram();
+    glAttachShader(tp, vp.sh);
+    static const char *vars[] = {"gl_Position", "vColor", "vTc01"};
+    glTransformFeedbackVaryings(tp, 3, vars, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(tp);
+    GLint ok = 0;
+    glGetProgramiv(tp, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(tp, sizeof log, nullptr, log);
+        LOG("[gl check] %016llx: no transform feedback program: %s\n", (unsigned long long)key, log);
+        glDeleteProgram(tp);
+        return;
+    }
+    static GLuint tfb, tib;
+    if (!tfb) glGenBuffers(1, &tfb), glGenBuffers(1, &tib);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, tfb);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 4 * 12 * 4, nullptr, GL_STREAM_READ);
+    u16 idx[4];
+    for (u32 k = 0; k < d.check_n; k++) idx[k] = (u16)d.check_idx[k];
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tib);  // (into hw_vao, whose attributes are this draw's)
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STREAM_DRAW);
+    glUseProgram(tp);
+    pipe_valid = false;
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawElementsBaseVertex(GL_POINTS, d.check_n, GL_UNSIGNED_SHORT, nullptr, -(GLint)minv);
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    float out[4][12] = {};
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof out, out);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, hw_ibo);
+    glDeleteProgram(tp);
+    check_gl("a vertex check");
+    // the GPU's position back as the CPU's: y as it is, z from GL's clip depth (gl_draw's rewrite), w as it is
+    const float scale = ds.depth_scale, offset = ds.depth_offset;
+    float worst = 0;
+    for (u32 k = 0; k < d.check_n; k++) {
+        const float *gp = out[k], *cp = (const float *)&d.check_out[k];
+        // depth: GL's clip z from the CPU's position, as gl_draw's rewrite makes it
+        const float cz = 2.0f * (cp[2] * scale + offset * cp[3]) - cp[3];
+        const float gpu[12] = {gp[0], gp[1], gp[2], gp[3], gp[4], gp[5], gp[6], gp[7], gp[8], gp[9], gp[10], gp[11]};
+        const float cpu[12] = {cp[0], cp[1], cz, cp[3], std::min(std::fabs(cp[8]), 1.0f), std::min(std::fabs(cp[9]), 1.0f),
+                               std::min(std::fabs(cp[10]), 1.0f), std::min(std::fabs(cp[11]), 1.0f), cp[12], cp[13], cp[14], cp[15]};
+        for (u32 i = 0; i < 12; i++) worst = std::max(worst, std::fabs(gpu[i] - cpu[i]) / std::max(1.0f, std::fabs(cpu[i])));
+        LOG("[gl check] %016llx v%u: (depth scale %.4f offset %.4f, z as GL's clip z)\n", (unsigned long long)key, d.check_idx[k], scale, offset);
+        LOG("[gl check] %016llx v%u: CPU pos %.3f %.3f %.3f %.3f col %.2f %.2f %.2f %.2f tc %.3f %.3f %.3f %.3f\n", (unsigned long long)key,
+            d.check_idx[k], cpu[0], cpu[1], cpu[2], cpu[3], cpu[4], cpu[5], cpu[6], cpu[7], cpu[8], cpu[9], cpu[10], cpu[11]);
+        LOG("[gl check] %016llx v%u: GPU pos %.3f %.3f %.3f %.3f col %.2f %.2f %.2f %.2f tc %.3f %.3f %.3f %.3f\n", (unsigned long long)key,
+            d.check_idx[k], gpu[0], gpu[1], gpu[2], gpu[3], gpu[4], gpu[5], gpu[6], gpu[7], gpu[8], gpu[9], gpu[10], gpu[11]);
+    }
+    LOG("[gl check] %016llx entry %u: %s (worst %.4f)\n", (unsigned long long)key, d.entry, worst < 0.01f ? "the same" : "DIFFERENT", worst);
+    if (worst < 0.01f) return;
+    // what the draw gave the shader: each input register, its attribute and that attribute's layout, and the CPU's input values
+    for (u32 r = 0; r < 16; r++) {
+        if (!(vp.inputs >> r & 1)) continue;
+        s32 a = -1;
+        for (u32 i = 0; i <= d.in_maxi; i++)
+            if (((d.in_map >> (4 * i)) & 0xf) == r) a = i < d.num_attr ? (s32)i : -1;
+        const V4 &in = d.check_in[0][r < 16 ? (a >= 0 ? a : 0) : 0];
+        if (a < 0) {
+            LOG("[gl check]   v%u: no attribute\n", r);
+            continue;
+        }
+        const Gx2Attr &at = d.attr[a];
+        LOG("[gl check]   v%u: attribute %d fmt %u x%u offset %u stride %u%s, CPU's input %.3f %.3f %.3f %.3f\n", r, a, at.fmt, at.elems, at.offset,
+            at.stride, at.is_default ? " (default)" : "", in.v[0], in.v[1], in.v[2], in.v[3]);
+    }
+    char path[96];
+    snprintf(path, sizeof path, "sdmc:/3ds-nx/vs_%016llx.glsl", (unsigned long long)key);
+    if (FILE *f = fopen(path, "w")) {
+        fputs(vp.glsl.c_str(), f);
+        fclose(f);
+        LOG("[gl check]   its GLSL: %s\n", path);
+    }
+}
+}  // namespace
+
+void gl_set_effects(bool on) { effects_on = on; }
+bool menu_is_open;
+void gl_menu_open(bool open) { menu_is_open = open; }
+void gl_set_scale(u32 handheld, u32 docked) {
+    want_handheld = std::clamp<u32>(handheld, 1, 5);
+    want_docked = std::clamp<u32>(docked, 1, 5);
+}
+u32 gl_res_scale() { return res_scale; }
+
+bool gl_target_as_texture(u32 addr, u32 w, u32 h, u32 tex_fmt) {
+    if (!active || !gl_ready) return false;
+    bool padded, as_colour;
+    if (target_at(addr, w, h, tex_fmt, &padded, &as_colour)) return true;
+    // not one to sample as it is, over a target the GPU drew: written back, decoded and uploaded (raster.cpp). Which, the first few times
+    static int logged;
+    if (logged < 16)
+        for (auto &t : targets)
+            if (t->gpu_newer && overlaps(t->addr, t->bytes, addr, w * h)) {
+                LOG("[gl] texture %08x %ux%u format %u over %s target %08x %ux%u format %u: through memory\n", addr, w, h, tex_fmt,
+                    t->depth ? "depth" : "colour", t->addr, t->w, t->h, t->fmt);
+                logged++;
+                break;
+            }
+    return false;
+}
+
+bool gl_wants_check(const Gx2Draw &d) {
+#ifdef DKGL
+    if (active && dkgl_test) {  // (the test: a draw with floats of each program once, what the CPU read and made beside what the GPU is given)
+        bool floats = false;
+        for (u32 a = 0; a < d.num_attr; a++) floats |= !d.attr[a].is_default && d.attr[a].elems && d.attr[a].stride && (d.attr[a].fmt & 3) == 3;
+        if (!floats) return false;
+        return true;  // (every one: dk_check_outputs picks its draws)
+    }
+#endif
+    if (!active || switch_gpu_vs_mode() != 2) return false;
+    const u64 key = vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src);
+    auto it = vps.find(key);
+    return it == vps.end() || !it->second.checked;
+}
+
+bool gl_draw(const Gx2Draw &d) {
+    if (!active || switch_gpu_vs_mode() == 0) return false;
+    const DrawState &ds0 = *d.ds;
+    if (ds0.skip || ds0.shadow_mode || ds0.gas || !ds0.rt.color_addr || !pptr(ds0.rt.color_addr) || (ds0.rt.color_fmt & 0x80)) return true;
+    if (!ensure_gl()) return false;
+    // usually the same vertex program as the last draw
+    static struct {
+        const ShaderProgram *prog = nullptr;
+        u32 entry = ~0u;
+        bool b[16];
+        s8 slots[24];
+        u64 key;
+    } vk;
+    if (vk.prog != d.prog || vk.entry != d.entry || memcmp(vk.b, g.vs.b, sizeof vk.b) || memcmp(vk.slots, d.slot_src, sizeof vk.slots)) {
+        vk.prog = d.prog;
+        vk.entry = d.entry;
+        memcpy(vk.b, g.vs.b, sizeof vk.b);
+        memcpy(vk.slots, d.slot_src, sizeof vk.slots);
+        vk.key = vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src);
+    }
+    VpShader &vp = const_cast<VpShader &>(vp_shader(d, vk.key));
+    if (vp.glsl.empty()) {
+        hw_fallbacks++;
+        return false;
+    }
+#ifdef DKGL
+    // A test, 10 s of each in turn, its number beside the frame rate: which kind of draw comes out wrong with the GPU's vertex
+    // shaders under deko3d, 10 s each (dkgl.txt: test = 1). 1: draws with an array of floats on the CPU; the rest on the GPU, with
+    // 2: an array for each input given none (no constant attributes), 3: 16-bit indices from 0 for every draw, 4: programs with a
+    // loop on the CPU, 5: nothing else (as without the test).
+    // Draws with an array of floats (game K's 2D and particles) come out wrong at random with the GPU's vertex shaders under deko3d,
+    // and right with the CPU's (console, 2026-11-24): the CPU shades them. dkgl.txt's test = 1 has them go to the GPU with an array
+    // for each input they give none for (2), and that with the programs that have a loop left to the CPU (3); 1 is the CPU's.
+    const int test = gl_test_mode();
+    bool floats = false;
+    for (u32 a = 0; a < d.num_attr; a++) floats |= !d.attr[a].is_default && d.attr[a].elems && d.attr[a].stride && (d.attr[a].fmt & 3) == 3;
+    // That was the library's base vertex (never a vertex offset since: dkgl.cpp), not the floats: with them on the CPU, 81000 of a
+    // level's 86000 draws a second were, and the game stayed at 20 fps where OpenGL kept 30 (console, 2026-12-03). The GPU shades
+    // them now; dkgl.txt's cpu_floats = 1 has the CPU do it again.
+    if ((floats && (test == 1 || (test < 0 && dkgl_cpu_floats))) || (test == 4 && !vp.loop_ints.empty())) {
+        hw_fallbacks++;
+        return false;
+    }
+    if (floats) {  // a float input whose stride or place in the vertex isn't a multiple of 4: the GPU reads it aligned (each kind once)
+        static std::unordered_set<u64> odd_seen;
+        for (u32 a = 0; a < d.num_attr; a++) {
+            const auto &at = d.attr[a];
+            if (at.is_default || !at.elems || !at.stride || (at.fmt & 3) != 3 || (at.stride % 4 == 0 && at.offset % 4 == 0)) continue;
+            if (odd_seen.size() < 40 && odd_seen.insert(vk.key ^ (u64)at.stride << 40 ^ (u64)at.offset << 52).second)
+                LOG("[gl test] floats not aligned to 4: program %016llx, attribute %u, stride %u, offset %u\n", (unsigned long long)vk.key, a,
+                    (unsigned)at.stride, (unsigned)at.offset);
+        }
+    }
+    if (floats) {  // each kind of such draw once, for the log
+        static std::unordered_set<u64> seen;
+        const u64 kind = vk.key ^ (u64)d.topology << 1 ^ (u64)d.indexed << 3 ^ (u64)d.index_u16 << 4 ^ (u64)std::min<u32>(d.count, 4095) << 8;
+        if (seen.size() < 150 && seen.insert(kind).second)
+            LOG("[gl test] a draw with floats: program %016llx, topology %u, %s, %u vertices, first %u, %u attributes\n", (unsigned long long)vk.key,
+                (unsigned)d.topology, !d.indexed ? "no indices" : d.index_u16 ? "16-bit indices" : "8-bit indices", d.count, d.first, d.num_attr);
+    }
+    for (u8 k : vp.loop_ints)  // (a loop written out UNROLL times: one that counts further is the CPU's)
+        if ((s32)g.vs.i[k][0] >= UNROLL) {
+            hw_fallbacks++;
+            return false;
+        }
+#endif
+    // A vertex program not made yet: the CPU shades this draw meanwhile (the path gpu_vs = 0 takes), and it's made at the end of a frame
+    // (compile_pending). One took Mesa 852 ms, a frame of 4.5 fps on entering an area (log, 2026-11-21).
+    if (switch_uber_mode() && !vs_progs.count(vk.key)) {
+        if (vs_pending_set.insert(vk.key).second) vs_pending.push_back({vk.key, vp.glsl});
+        hw_fallbacks++;
+        return false;
+    }
+    bool uber;
+    const u64 fk = fs_choice(ds0, &uber), pk = pair_key(vk.key, fk);
+    if (!uber && fs_deferred(ds0, fk)) return true;
+    const GLuint prog = uber ? uber_pipeline(vk.key, &vp.glsl, uber_variant(ds0)) : program(pk, vk.key, &vp.glsl, fk, fs_source(ds0, fk));
+    if (!prog) {  // a stage failed: the CPU shades this one
+        hw_fallbacks++;
+        return false;
+    }
+    const u8 *ip = nullptr;
+    if (d.indexed && !(ip = pptr(d.index_addr))) return true;
+    // What the CPU shaded before this goes first, as the game drew it. A flush frees the batch's draw states, this draw's among them
+    // (raster_flush: batch.states.clear()), so the draw goes on with a copy. Calling it every time read freed memory: a viewport of
+    // -131308032 and a depth scale of -481511936 in Mesa's error, a garbled screen, crashes (console, 2026-11-21).
+    static DrawState held;
+    const DrawState *dsp = d.ds;
+    if (raster_batch_nonempty()) {
+        held = *d.ds;
+        dsp = &held;
+        raster_flush();
+    }
+    const DrawState &ds = *dsp;
+    const u64 t0 = now_ns();
+    make_fixed_objects();
+    use_counter++;
+
+    // the vertices the draw reaches
+    u32 minv, maxv;
+    if (d.indexed) {
+        minv = 0xffff, maxv = 0;
+        if (d.index_u16)
+            for (u32 i = 0; i < d.count; i++) {
+                u16 v;
+                memcpy(&v, ip + 2 * i, 2);
+                minv = std::min<u32>(minv, v), maxv = std::max<u32>(maxv, v);
+            }
+        else
+            for (u32 i = 0; i < d.count; i++) minv = std::min<u32>(minv, ip[i]), maxv = std::max<u32>(maxv, ip[i]);
+    } else {
+        minv = d.first, maxv = d.first + d.count - 1;
+    }
+    if (!d.count || maxv < minv) return true;
+    const u32 count = maxv - minv + 1;
+
+    // which attribute each input register gets: the last one given it wins, as in load_inputs; past the draw's attributes, none
+    s32 reg_attr[16];
+    for (auto &r : reg_attr) r = -1;
+    for (u32 a = 0; a <= d.in_maxi; a++) reg_attr[(d.in_map >> (4 * a)) & 0xf] = a < d.num_attr ? (s32)a : -1;
+    VertexArray arrays[16];
+    u32 n_arrays = 0, array_off[16];
+    u8 reg_array[16] = {};
+    for (u32 r = 0; r < 16; r++) {
+        if (!(vp.inputs & (1u << r)) || reg_attr[r] < 0) continue;
+        const Gx2Attr &at = d.attr[reg_attr[r]];
+        if (!at.is_default && at.elems && at.stride) reg_array[r] = (u8)join_vertex_array(arrays, n_arrays, at);
+    }
+    hw_vdata.clear();
+    for (u32 k = 0; k < n_arrays; k++) {
+        const VertexArray &x = arrays[k];
+        const u32 bytes = vertex_array_bytes(x, count);
+        const u8 *src = pptr(d.base + x.lo + x.stride * minv);
+        if (!src || !pptr(d.base + x.lo + x.stride * minv + bytes - 1)) return true;
+        array_off[k] = (u32)hw_vdata.size();
+        hw_vdata.insert(hw_vdata.end(), src, src + bytes);
+        hw_vdata.resize((hw_vdata.size() + 3) & ~(size_t)3);
+    }
+#ifdef DKGL
+    // deko3d: an input the draw gives no array for gets an array too, its one value for each vertex. As a constant (dkgl.cpp: a
+    // buffer of the one value, read with no stride) the draws that had them, game K's particles and effects, whose float arrays
+    // leave most of the program's inputs to defaults, came out wrong at random; its models, with an array for every input, right.
+    u32 const_off[16];
+    bool const_array[16] = {};
+    if (test == 2)
+        for (u32 r = 0; r < 16; r++) {
+            if (!(vp.inputs & (1u << r))) continue;
+            const s32 a = reg_attr[r];
+            const Gx2Attr *at = a >= 0 ? &d.attr[a] : nullptr;
+            if (at && !at->is_default && at->elems && at->stride) continue;
+            static const float k_zero[4] = {0, 0, 0, 0}, k_unit[4] = {0, 0, 0, 1};
+            const float *v = !at ? k_zero : at->is_default ? g.default_attr[a].v : k_unit;
+            const_off[r] = (u32)hw_vdata.size(), const_array[r] = true;
+            hw_vdata.resize(hw_vdata.size() + (size_t)count * 16);
+            for (u32 i = 0; i < count; i++) memcpy(hw_vdata.data() + const_off[r] + (size_t)i * 16, v, 16);
+        }
+#endif
+
+#ifdef DKGL
+    // (the test) One draw of each program that has floats: its first vertices as the CPU read them (load_vertex) beside the bytes
+    // this draw gives the GPU for them, what the CPU's shader made of them, and the uniforms: to tell a wrong copy from a wrong shader.
+    if (d.check_n && !vp.checked) {
+        vp.checked = true;
+        static u32 n_checks;
+        if (n_checks++ < 60) {
+            LOG("[dk check] program %016llx entry %u: %s, %u vertices %u..%u, first %u, topology %u, %u attributes, in_map %llx, ints %d %d %d\n",
+                (unsigned long long)vk.key, d.entry, !d.indexed ? "no indices" : d.index_u16 ? "16-bit indices" : "8-bit indices", d.count, minv, maxv,
+                d.first, (unsigned)d.topology, d.num_attr, (unsigned long long)d.in_map, (int)g.vs.i[0][0], (int)g.vs.i[0][1], (int)g.vs.i[0][2]);
+            for (u32 k = 0; k < d.check_n; k++) {
+                const u32 vi = d.check_idx[k];
+                for (u32 r = 0; r < 16; r++) {
+                    if (!(vp.inputs & (1u << r))) continue;
+                    const s32 a = reg_attr[r];
+                    const Gx2Attr *at = a >= 0 ? &d.attr[a] : nullptr;
+                    if (!at || at->is_default || !at->elems || !at->stride) continue;
+                    float gv[4] = {0, 0, 0, 1};
+                    const VertexArray &x = arrays[reg_array[r]];
+                    const size_t at_byte = (size_t)array_off[reg_array[r]] + (at->offset - x.lo) + (size_t)(vi - minv) * at->stride;
+                    static const u32 k_size[4] = {1, 1, 2, 4};
+                    const u32 fmt = at->fmt & 3;
+                    bool inside = vi >= minv && vi <= maxv;
+                    for (u32 e = 0; e < at->elems && e < 4 && inside; e++) {
+                        const size_t b = at_byte + e * k_size[fmt];
+                        if (b + k_size[fmt] > hw_vdata.size()) {
+                            inside = false;
+                            break;
+                        }
+                        if (fmt == 0) gv[e] = (float)(s8)hw_vdata[b];
+                        else if (fmt == 1) gv[e] = (float)hw_vdata[b];
+                        else if (fmt == 2) {
+                            s16 v;
+                            memcpy(&v, &hw_vdata[b], 2);
+                            gv[e] = (float)v;
+                        } else memcpy(&gv[e], &hw_vdata[b], 4);
+                    }
+                    const float *cv = d.check_in[k][a].v;
+                    const bool same = inside && !memcmp(cv, gv, 16);
+                    LOG("[dk check]   vertex %u v%u (attribute %d, format %u x%u, stride %u, offset %u): CPU %g %g %g %g, GPU's bytes %g %g %g %g%s\n", vi, r,
+                        a, fmt, (unsigned)at->elems, at->stride, at->offset, cv[0], cv[1], cv[2], cv[3], gv[0], gv[1], gv[2], gv[3],
+                        same ? "" : inside ? "  DIFFERENT" : "  OUTSIDE the copy");
+                }
+                const float *cp = (const float *)&d.check_out[k];
+                LOG("[dk check]   vertex %u: the CPU's shader made pos %g %g %g %g col %g %g %g %g tc %g %g %g %g\n", vi, cp[0], cp[1], cp[2], cp[3], cp[8],
+                    cp[9], cp[10], cp[11], cp[12], cp[13], cp[14], cp[15]);
+            }
+            u32 bools = 0;
+            for (u32 i = 0; i < 16; i++) bools |= (u32)g.vs.b[i] << i;
+            LOG("[dk check]   bools %04x\n", bools);
+            for (u32 row = 0; row < 12; row++) {
+                char u[8 * 32 + 1];
+                for (u32 i = 0; i < 32; i++) {
+                    u32 w;
+                    memcpy(&w, (const u8 *)g.vs.f + (row * 32 + i) * 4, 4);
+                    snprintf(u + i * 8, 9, "%08x", w);
+                }
+                LOG("[dk check]   f[%u..]: %s\n", row * 8, u);
+            }
+        }
+    }
+#endif
+    // the target, as for a batch
+    Target *c = get_target(ds.rt.color_addr, ds.rt.w, ds.rt.h, ds.rt.color_fmt & 7, false);
+    const bool uses_depth = ds.depth_test || ds.depth_write || ds.stencil;  // (as metal_flush: a draw without them leaves the depth buffer be)
+    Target *dt = uses_depth && ds.rt.depth_addr && pptr(ds.rt.depth_addr) ? get_target(ds.rt.depth_addr, ds.rt.w, ds.rt.h, ds.rt.depth_fmt, true) : nullptr;
+    ensure_synced(c);
+    if (dt) ensure_synced(dt);
+    {
+        const u64 p0 = now_ns();
+        prepare_depth_samples(ds);
+        prep_depth_ns += now_ns() - p0;
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_for(c, dt));
+
+    if (!hw_vao) {
+        glGenVertexArrays(1, &hw_vao);
+        glGenBuffers(1, &hw_vbo);
+        glGenBuffers(1, &hw_ibo);
+        glGenBuffers(1, &hw_ubo);
+    }
+    glBindVertexArray(hw_vao);
+    if (hw_vdata.empty()) hw_vdata.resize(4);
+    const Upload vb = stream(GL_ARRAY_BUFFER, hw_vdata.data(), (u32)hw_vdata.size(), 16, hw_vbo);
+    static const GLenum k_type[4] = {GL_BYTE, GL_UNSIGNED_BYTE, GL_SHORT, GL_FLOAT};
+    u32 enabled = 0;
+    for (u32 r = 0; r < 16; r++) {
+        if (!(vp.inputs & (1u << r))) continue;
+        const s32 a = reg_attr[r];
+        const Gx2Attr *at = a >= 0 ? &d.attr[a] : nullptr;
+#ifdef DKGL
+        if (const_array[r]) {
+            enabled |= 1u << r;
+            glVertexAttribPointer(r, 4, GL_FLOAT, GL_FALSE, 16, (const void *)(uintptr_t)(vb.off + const_off[r]));
+            continue;
+        }
+#endif
+        if (!at || at->is_default || !at->elems || !at->stride) {
+            static const float k_zero[4] = {0, 0, 0, 0}, k_unit[4] = {0, 0, 0, 1};
+            glVertexAttrib4fv(r, !at ? k_zero : at->is_default ? g.default_attr[a].v : k_unit);
+            continue;
+        }
+        const VertexArray &x = arrays[reg_array[r]];
+        enabled |= 1u << r;
+        glVertexAttribPointer(r, at->elems, k_type[at->fmt & 3], GL_FALSE, at->stride,
+                              (const void *)(uintptr_t)(vb.off + array_off[reg_array[r]] + (at->offset - x.lo)));
+    }
+    for (u32 r = 0; r < 16; r++)  // only the changes: most draws read the same registers as the last
+        if ((enabled ^ hw_enabled) >> r & 1) {
+            if (enabled >> r & 1) glEnableVertexAttribArray(r);
+            else glDisableVertexAttribArray(r);
+        }
+    hw_enabled = enabled;
+
+    const u64 t1 = now_ns();
+    // uniforms: the vertex block (f[96], depth, the integers with the bools in uInt[0].w), then the fragment block
+    const u32 align = (u32)ubo_align;
+    const u32 vs_size = (sizeof(VsHwUni) + align - 1) / align * align;
+    hw_udata.resize(vs_size + sizeof(PsUni) + PS_EXTRA);
+    auto *vu = (VsHwUni *)hw_udata.data();
+    memcpy(vu->f, g.vs.f, sizeof vu->f);
+    vu->draw[0] = ds.depth_scale, vu->draw[1] = ds.depth_offset, vu->draw[2] = vu->draw[3] = 0;
+    for (u32 n = 0; n < 4; n++)
+        for (u32 k = 0; k < 4; k++) vu->ints[n][k] = (s32)g.vs.i[n][k];
+    u32 bools = 0;
+    for (u32 i = 0; i < 16; i++) bools |= (u32)g.vs.b[i] << i;
+    vu->ints[0][3] = (s32)bools;
+    const u32 ps_size = fragment_uniforms(ds, hw_udata.data() + vs_size, uber);
+    hw_ubo_bind(0, hw_udata.data(), sizeof(VsHwUni), hw_ubo);
+    hw_ubo_bind(1, hw_udata.data() + vs_size, ps_size, hw_ubo);
+
+    const u64 t2 = now_ns();
+    bind_pipeline(prog);
+    const u64 t2a = now_ns();
+    set_state(ds, dt != nullptr);
+    const u64 t2b = now_ns();
+    bind_textures(ds);
+    const u64 t3 = now_ns();
+    draw_sub_ns[0] += t2a - t2, draw_sub_ns[1] += t2b - t2a, draw_sub_ns[2] += t3 - t2b;
+    // One frame's draws in the log, every minute from the 50th second, four times: what each is drawn with, to find a draw that
+    // doesn't show (game K's lower screen's background and letters of its texts, with deko3d).
+    {
+        static u64 last_dump;
+        static u32 dumps, line, left;
+        if (!left && dumps < 0 && g_frame % 3600 >= 3000 && g_frame % 3600 < 3020 && g_frame > last_dump + 600)
+            last_dump = g_frame, dumps++, line = 0, left = 700;  // (700 draws: a frame or two, whatever the frame counter does meanwhile)
+        if (left) {
+            left--;
+            const TexUnitState &t0 = ds.tex[0];
+            {  // the vertex arrays: each input register's format, elements and stride (c: a constant), then the first vertices' bytes
+                char at[256] = "", hex[200] = "";
+                int n = 0;
+                static const char k_fmt[4] = {'b', 'B', 's', 'f'};
+                for (u32 r = 0; r < 16 && n < 230; r++) {
+                    if (!(vp.inputs & (1u << r))) continue;
+                    const s32 a = reg_attr[r];
+                    const Gx2Attr *x = a >= 0 ? &d.attr[a] : nullptr;
+                    if (!x || x->is_default || !x->elems || !x->stride) n += snprintf(at + n, sizeof at - n, " v%u:c", r);
+                    else n += snprintf(at + n, sizeof at - n, " v%u:%c%u/%u+%u", r, k_fmt[x->fmt & 3], (unsigned)x->elems, x->stride, x->offset);
+                }
+                for (size_t i = 0, m = 0; i < hw_vdata.size() && i < 64; i++) m += snprintf(hex + m, sizeof hex - m, "%02x", hw_vdata[i]);
+                LOG("[draw %u] inputs%s; first %u, vertices %u..%u, %u arrays, %zu bytes: %s; ints %d %d %d\n", line, at, d.first, minv, maxv, n_arrays,
+                    hw_vdata.size(), hex, (int)g.vs.i[0][0], (int)g.vs.i[0][1], (int)g.vs.i[0][2]);
+            }
+            LOG("[draw %u] vp %g %g %gx%g rt %ux%u, %u %s%s, vs %016llx fs %016llx%s, depth %d/%u/%d scale %g offset %g, stencil %d (%u ref %u mask %x/%x ops "
+                "%u %u %u), alpha test %d (%u ref %u), blend %d (%u %u %u, %u %u %u) logic %u mask %08x, cull %u, scissor %u, clip %d, tev %u, lit %d, "
+                "tex0 %d%s type %u %ux%u levels %u fmt %u wrap %u %u\n",
+                line++, (double)ds.vp_x, (double)ds.vp_y, (double)(2 * ds.vp_hw), (double)(2 * ds.vp_hh), ds.rt.w, ds.rt.h, d.count,
+                d.indexed ? (d.index_u16 ? "u16" : "u8") : "arrays", d.topology == 1 ? " strip" : d.topology == 2 ? " fan" : "",
+                (unsigned long long)vk.key, (unsigned long long)fk, uber ? " (uber)" : "", (int)ds.depth_test, (unsigned)ds.depth_func, (int)ds.depth_write,
+                (double)ds.depth_scale, (double)ds.depth_offset, (int)ds.stencil, (unsigned)ds.st_func, (unsigned)ds.st_ref, (unsigned)ds.st_mask_in,
+                (unsigned)ds.st_mask_w, (unsigned)ds.st_fail, (unsigned)ds.st_zfail, (unsigned)ds.st_zpass, (int)ds.alpha_test, (unsigned)ds.alpha_func,
+                (unsigned)ds.alpha_ref, (int)ds.blend, (unsigned)ds.eq_rgb, (unsigned)ds.sf_rgb, (unsigned)ds.df_rgb, (unsigned)ds.eq_a, (unsigned)ds.sf_a,
+                (unsigned)ds.df_a, (unsigned)ds.logic_op, (unsigned)ds.color_mask, (unsigned)ds.cull, (unsigned)ds.scissor_mode, (int)ds.clip_enable,
+                (unsigned)ds.tev_count, (int)ds.lighting, (int)ds.need_tex[0], t0.null_tex ? " null" : "", (unsigned)t0.type, t0.w, t0.h, t0.levels, t0.fmt,
+                (unsigned)t0.wrap_s, (unsigned)t0.wrap_t);
+        }
+    }
+    const GLenum mode = d.topology == 1 ? GL_TRIANGLE_STRIP : d.topology == 2 ? GL_TRIANGLE_FAN : GL_TRIANGLES;
+#ifdef DKGL
+    if (false && floats && mode != GL_TRIANGLES && d.count >= 3) {  // (a test) the strip or fan as the list of its triangles
+        static std::vector<u16> tri;
+        tri.clear();
+        auto vtx = [&](u32 i) -> u16 {
+            if (!d.indexed) return (u16)i;
+            u16 v = ip[i];
+            if (d.index_u16) memcpy(&v, ip + 2 * i, 2);
+            return (u16)(v - minv);
+        };
+        for (u32 i = 2; i < d.count; i++) {
+            if (mode == GL_TRIANGLE_FAN) tri.push_back(vtx(0)), tri.push_back(vtx(i - 1)), tri.push_back(vtx(i));
+            else if (i & 1) tri.push_back(vtx(i - 1)), tri.push_back(vtx(i - 2)), tri.push_back(vtx(i));
+            else tri.push_back(vtx(i - 2)), tri.push_back(vtx(i - 1)), tri.push_back(vtx(i));
+        }
+        const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, tri.data(), (u32)tri.size() * 2, 4, hw_ibo);
+        glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)tri.size(), GL_UNSIGNED_SHORT, (const void *)(uintptr_t)ib.off, 0);
+    } else if (test == 3 && !(d.indexed && d.index_u16) && d.count <= 65536) {
+        // (a test) 16-bit indices for every draw: the draws that came out wrong with the GPU's vertex shaders under deko3d were the
+        // ones with 8-bit indices (game K's particles and effects) and the ones with none (its 2D); its models, with 16-bit ones, right.
+        static std::vector<u16> wide;
+        wide.resize(d.count);
+        for (u32 i = 0; i < d.count; i++) wide[i] = d.indexed ? (u16)(ip[i] - minv) : (u16)i;
+        const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, wide.data(), d.count * 2, 4, hw_ibo);
+        glDrawElementsBaseVertex(mode, d.count, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)ib.off, 0);
+    } else if (d.indexed && minv) {
+        // The indices counted from 0 here, and no base vertex: dkgl.cpp makes a base vertex the arrays' start moved back by base
+        // times the stride, and with a stride not a multiple of 4 that start isn't aligned for the GPU's reads. game K's 2D and
+        // particles (floats beside bytes) lost letters and came out as squares at random, at 60 fps (console, 2026-12-03).
+        static std::vector<u8> rebased;
+        const u32 isz = d.index_u16 ? 2 : 1;
+        rebased.resize((size_t)d.count * isz);
+        if (d.index_u16)
+            for (u32 i = 0; i < d.count; i++) {
+                u16 v;
+                memcpy(&v, ip + 2 * i, 2);
+                v = (u16)(v - minv);
+                memcpy(rebased.data() + 2 * i, &v, 2);
+            }
+        else
+            for (u32 i = 0; i < d.count; i++) rebased[i] = (u8)(ip[i] - minv);
+        const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, rebased.data(), d.count * isz, 4, hw_ibo);
+        glDrawElementsBaseVertex(mode, d.count, d.index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, (const void *)(uintptr_t)ib.off, 0);
+    } else
+#endif
+    if (d.indexed) {
+        const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, ip, d.count * (d.index_u16 ? 2 : 1), 4, hw_ibo);
+        // the copies start at vertex minv: the indices count from 0
+        glDrawElementsBaseVertex(mode, d.count, d.index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, (const void *)(uintptr_t)ib.off, -(GLint)minv);
+    } else {
+        glDrawArrays(mode, 0, d.count);
+    }
+#ifdef DKGL
+    if (false) dkgl_wait();
+    if (d.check_n && dkgl_test) dk_check_outputs(d, vp, vk.key, minv, maxv);
+#endif
+    const u64 t4 = now_ns();
+    draw_part_ns[0] += t1 - t0, draw_part_ns[1] += t2 - t1, draw_part_ns[2] += t3 - t2, draw_part_ns[3] += t4 - t3;
+    if (d.check_n && !vp.checked && vp.sh) check_vertices(d, ds, vp, vk.key, minv);
+    glBindVertexArray(vao);  // metal_flush's, as it expects
+
+    if (ds.color_write && ds.color_mask) {
+        // render to texture: decoded again, after a write-back, when it's sampled. Once for each time the target goes ahead of memory,
+        // not once a draw: texcache_invalidate walks every texture the runtime holds, 1000+ of them after 15 minutes of game Z3, and each
+        // draw cost twice what it did at first (0.11 to 0.24 ms; log and audit, 2026-11-22). A write-back, which is what lets the
+        // texture be decoded, clears gpu_newer, so the next draw invalidates again.
+        const bool was_ahead = c->gpu_newer;
+        mark_drawn(c);
+        if (!was_ahead) texcache_invalidate(c->addr, c->bytes);
+    }
+    if (dt && (ds.depth_write || (ds.stencil && ds.st_mask_w))) mark_drawn(dt);
+    hw_draws++;
+    hw_verts += count;
+    st_draws++;
+    check_gl("a draw with a vertex program");
+    flush_ns += now_ns() - t0;
+    return true;
+}
+
+void materialize_displays(u32 paddr, u32 size);   // below
+void drop_displays_public(u32 paddr, u32 size);
+
+// The menu's "Reset GPU caches": every texture, sampler, table and shader made again from the game's state, as at a fresh start, to tell
+// a stale cache from a wrong translation when something looks wrong (game Z3's striped sky after the a cave, 2026-11-21).
+// Asked from the menu's thread, done on this one at the next present.
+std::atomic<bool> reset_wanted{false};
+// (any thread) how many of the last sessions' shaders are made, of how many: for the frontend's notice
+int gl_test_mode() {
+#ifdef DKGL
+    return dkgl_test ? 1 + (int)(g_frame / 600 % 5) : -1;
+#else
+    return -1;
+#endif
+}
+void gl_preload_progress(u32 *done, u32 *total) { *done = preload_done, *total = preload_total; }
+
+void gl_reset_caches() { reset_wanted = true; }
+void reset_caches() {
+    for (auto &kv : textures) glDeleteTextures(1, &kv.second.id);
+    textures.clear();
+    for (auto &kv : samplers) glDeleteSamplers(1, &kv.second);
+    samplers.clear();
+    light_cache.held.reset();
+    fog_cache.held.reset();
+    pt_cache.held.reset();
+    for (auto &kv : pipes)
+        if (kv.second) glDeleteProgramPipelines(1, &kv.second);
+    pipes.clear();
+    for (auto *m : {&vs_progs, &fs_progs}) {
+        for (auto &kv : *m)
+            if (kv.second) glDeleteProgram(kv.second);
+        m->clear();
+    }
+    vps.clear();
+    fs_sources.clear();
+    vs_pending.clear();
+    vs_pending_set.clear();
+    fs_pending.clear();
+    fs_pending_set.clear();
+    texcache_invalidate(0, 0xffffffffu);
+    state_valid = pipe_valid = false;
+    LOG("[gl] caches reset from the menu: textures, samplers, tables and shaders are made again\n");
+}
+
+void metal_guest_read(u32 paddr, u32 size) {
+    if (!active || !gl_ready) return;
+    if (const u32 n = write_back_overlapping(paddr, size)) {
+        wb_reads += n;
+        // which reads these are, the first few of each (the texture units' are logged with what they asked for: gl_target_as_texture)
+        static std::vector<u64> seen;
+        const u64 key = (u64)paddr << 32 | size;
+        if (seen.size() < 24 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+            seen.push_back(key);
+            for (auto &t : targets)
+                if (overlaps(t->addr, t->bytes, paddr, size))
+                    LOG("[gl] CPU read of %08x+%x: write-back of %s target %08x %ux%u format %u\n", paddr, size, t->depth ? "depth" : "colour",
+                        t->addr, t->w, t->h, t->fmt);
+        }
+    }
+    materialize_displays(paddr, size);  // an LCD buffer read as a texture, say: the deferred transfer, in memory now
+}
+
+void metal_guest_prewrite(u32 paddr, u32 size) {
+    if (!active || !gl_ready) return;
+    drop_displays_public(paddr, size);  // about to be overwritten
+    for (auto &t : targets)  // all of it replaced: nothing to keep
+        if (t->gpu_newer && t->addr >= paddr && t->addr + t->bytes <= paddr + size) t->gpu_newer = false;
+    wb_prewrites += write_back_overlapping(paddr, size);  // the rest, in memory before the CPU writes part of it
+}
+
+void metal_writeback_all() { metal_guest_read(0, 0xffffffffu); }
+
+// A texture copy (GX TextureCopy) of a whole colour target, as on the Wii U (gx2_texture_copy): done by the GPU into a target at the
+// copy's destination, guest memory left as it was there (the destination is then newer than memory, written back if the CPU reads it). In
+// one piece the destination has the source's size; with gaps between rows, each of the source's tile rows starts one of the destination's,
+// as wide as a row and its gap, the copied rows its first in memory (its top ones). game Z3 copied a target through guest memory this way
+// in places, with a write-back and an upload each time: 7.5 fps (console log, 2026-11-21). Anything else is the CPU's (false).
+bool gl_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u32 out_width_gap) {
+    state_valid = pipe_valid = false;
+    if (!active || !gl_ready) return false;
+    Target *src = nullptr;
+    for (auto &t : targets)
+        if (!t->depth && t->synced && t->addr == in_paddr && t->bytes == (size & ~15u)) src = t.get();
+    if (!src) {  // which copies the CPU is left, the first few of each kind, with the targets over the source (game Z3's day change, 2026-11-22)
+        static std::vector<u64> seen;
+        const u64 key = (u64)in_paddr << 32 | size;
+        if (seen.size() < 12 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+            seen.push_back(key);
+            LOG("[gl] texture copy %08x -> %08x, %x bytes (rows %x, %x) left to the CPU: no synced colour target is its source\n", in_paddr,
+                out_paddr, size, in_width_gap, out_width_gap);
+            for (auto &t : targets)
+                if (overlaps(t->addr, t->bytes, in_paddr, size))
+                    LOG("[gl]   over it: %s target %08x %ux%u format %u, %s, %s\n", t->depth ? "depth" : "colour", t->addr, t->w, t->h, t->fmt,
+                        t->synced ? "synced" : "not synced", t->gpu_newer ? "ahead of memory" : "as memory");
+        }
+        return false;
+    }
+    const u32 bpp = color_bpp(src->fmt), tile_row = src->w * 8 * bpp;
+    const u32 in_w = (in_width_gap & 0xffff) * 16, in_gap = (in_width_gap >> 16) * 16;
+    const u32 out_w = (out_width_gap & 0xffff) * 16, out_gap = (out_width_gap >> 16) * 16;
+    u32 w, h = src->h;
+    if (!in_gap && !out_gap) {
+        w = src->w;
+    } else {
+        if ((in_gap && in_w != tile_row) || out_w != tile_row || !out_gap || (out_w + out_gap) % (8 * bpp)) return false;
+        w = (out_w + out_gap) / (8 * bpp);
+        while (h & (h - 1)) h += h & -h;  // a texture's height: the next power of two
+    }
+    if (w > 1024 || h > 1024 || overlaps(src->addr, src->bytes, out_paddr, w * h * bpp)) return false;  // (get_target would drop the source)
+    Target *dst = get_target(out_paddr, w, h, src->fmt, false);
+    if (dst == src) return false;
+    ensure_synced(dst);  // what the copy leaves alone, from memory
+    // the source's rows top to bottom into the destination's top rows: GL rows h - src->h .. h of it, at the internal resolution
+    static GLuint rf, df;
+    if (!rf) glGenFramebuffers(1, &rf), glGenFramebuffers(1, &df);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, rf);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src->tex, 0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, df);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->tex, 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    const GLint S = (GLint)res_scale;
+    glBlitFramebuffer(0, 0, src->w * S, src->h * S, 0, (h - src->h) * S, src->w * S, h * S, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    mark_drawn(dst);
+    gpu_copies++;
+    check_gl("a texture copy");
+    return true;
+}
+
+// A memory fill that covers a render target whole is a clear on the GPU, and guest memory is left as it was: the target is then newer
+// than memory, and anything that reads that memory asks for it (metal_guest_read) as for anything drawn. Games clear their colour and depth
+// targets this way every frame; done by the CPU, each was a fill of guest memory and then a whole upload of the target (log, 2026-11-21:
+// the GPU thread 80-93% busy). A fill whose pixels aren't all the same in the target's format, or that covers a target only in part, is
+// left to the CPU (false).
+void clear_target(Target &tg, const u8 *pat);
+void clear_target_rows(Target &tg, const u8 *pat, u32 row0, u32 row1);
+u32 bands_cleared;  // for the log
+bool gl_memory_fill(u32 start, u32 end, u32 value, u32 control) {
+    state_valid = pipe_valid = false;
+    if (!active || !gl_ready) return false;
+    const u32 len = end - start;
+    // the fill's first 12 bytes: a whole number of pixels of 2, 3 and 4 bytes
+    const u32 width = control & 0x100 ? 3 : control & 0x200 ? 4 : 2;
+    u8 pat[12];
+    for (u32 i = 0; i < 12; i++) pat[i] = (u8)(value >> (8 * (i % width)));
+    // the target the fill is for (its memory exactly, as games clear a target), the one used last if two are; any other target over it must
+    // be the same kind (an alias, gl_backend's get_target)
+    Target *hit = nullptr;
+    for (auto &t : targets)
+        if (t->addr == start && len >= t->bytes && len < t->bytes + 64 && (!hit || t->last_use > hit->last_use)) hit = t.get();
+    auto refused = [&](const char *why) {  // the fills left to the CPU, the first few (game B's menus: one every frame, 2026-12-03)
+        static u32 told;
+        if (told < 12) {
+            told++;
+            LOG("[gl] a fill %08x+%x left to the CPU: %s\n", start, len, why);
+            for (auto &t : targets)
+                if (overlaps(t->addr, t->bytes, start, len))
+                    LOG("[gl]   over %s target %08x %ux%u format %u\n", t->depth ? "depth" : "colour", t->addr, t->w, t->h, t->fmt);
+        }
+        return false;
+    };
+    auto uniform = [&](const Target &t) {
+        const u32 bpp = t.depth ? depth_bpp(t.fmt) : color_bpp(t.fmt);
+        for (u32 i = bpp; i < 12; i++)
+            if (pat[i] != pat[i % bpp]) return false;  // pixels that differ
+        return true;
+    };
+    if (!hit) {
+        // No target of the fill's size, but targets inside it (game B's character select clears 800 KB at 18320c00 every frame, a 256x320
+        // colour target in it: brought back from memory at its next draw, 46 times a second, 2026-12-03): memory filled here, as the CPU
+        // would, and each target the fill covers whole and evenly cleared on the GPU too, so it stays in step instead of an upload
+        std::vector<Target *> in;
+        for (auto &t : targets)
+            if (overlaps(t->addr, t->bytes, start, len)) {
+                if (t->addr < start || t->addr + t->bytes > end || !uniform(*t)) return refused("no target there of its size");
+                in.push_back(t.get());
+            }
+        if (in.empty()) return false;  // (memory only: the CPU's)
+        u8 *s = pptr(start);
+        if (!s) return false;
+        for (Target *t : in) t->gpu_newer = false;  // all of each replaced: nothing of theirs to keep
+        drop_displays_public(start, len);
+        for (u32 i = 0; i + width <= len; i += width) memcpy(s + i, pat, width);
+        for (Target *t : in) {
+            clear_target(*t, pat);
+            t->synced = true;
+            t->hash = hash_bytes(pptr(t->addr), t->bytes);
+        }
+        fills_on_gpu++;
+        return true;
+    }
+    if (!uniform(*hit)) return refused("its pixels differ");
+    // a target of the other kind over the same memory (game B: a 256x320 colour target in a 512x400 depth buffer's memory, the buffer cleared
+    // every frame, so the fill was the CPU's and both targets came back from memory at every draw: 7 fps, 2026-12-03): cleared as well when
+    // the fill covers all of it, its pixels then the fill's bytes as its own format reads them
+    // Over part of it, a band of whole tile rows from where the fill starts is cleared in it (game B's character select clears a 256x320
+    // colour target that is the first 160 rows of a 512x400 depth buffer's memory: refused, both targets came from memory 46 times a second)
+    struct Band { Target *t; u32 r0, r1; };
+    std::vector<Target *> other;
+    std::vector<Band> bands;
+    for (auto &t : targets)
+        if (t.get() != hit && overlaps(t->addr, t->bytes, start, len) && t->depth != hit->depth) {
+            if (!uniform(*t)) return refused("a target of the other kind over it, its pixels different");
+            if (t->addr >= start && t->addr + t->bytes <= end) {
+                other.push_back(t.get());
+                continue;
+            }
+            const u32 bpp = t->depth ? depth_bpp(t->fmt) : color_bpp(t->fmt), row = t->w * 8 * bpp;
+            const u32 b0 = std::max(start, t->addr) - t->addr, b1 = std::min(end, t->addr + t->bytes) - t->addr;
+            if (!t->synced || b0 % row || b1 % row || b1 <= b0) return refused("a target of the other kind over part of it");
+            bands.push_back({t.get(), b0 / row * 8, b1 / row * 8});
+        }
+    for (Target *t : other) {
+        clear_target(*t, pat);
+        t->synced = true;
+        t->gpu_newer = false;  // (memory comes from hit, written back when it's needed)
+    }
+    for (const Band &b : bands) {  // its other rows its own, newer than memory or not as they were
+        clear_target_rows(*b.t, pat, b.r0, b.r1);
+        bands_cleared++;
+    }
+    clear_target(*hit, pat);
+    hit->synced = true;
+    hit->gpu_newer = true;  // (mark_drawn's, its aliases decided here)
+    hit->seq = ++write_seq;
+    for (auto &t : targets) {  // its aliases: the ones inside the fill hold the fill too (memory does once hit is written back)
+        if (!same_memory(*t, *hit)) continue;
+        if (t->addr < start || t->addr + t->bytes > end) {
+            const bool was_synced = t->synced;
+            t->synced = false;  // out of date, its own newer pixels kept; unless:
+            // a larger one the fill covers in whole rows of tiles (game Z3: a depth buffer's 64x128 is the first 16 rows of its 512x400): that
+            // band cleared in it as well, so it stays in step instead of a write-back and an upload when it's drawn to next
+            const u32 bpp = t->depth ? depth_bpp(t->fmt) : color_bpp(t->fmt), row = t->w * 8 * bpp;
+            const u32 b0 = std::max(start, t->addr) - t->addr, b1 = std::min(start + hit->bytes, t->addr + t->bytes) - t->addr;
+            if (was_synced && hit->addr >= t->addr && uniform(*t) && b0 % row == 0 && b1 % row == 0 && b1 > b0) {
+                clear_target_rows(*t, pat, b0 / row * 8, b1 / row * 8);
+                t->synced = true;
+                bands_cleared++;
+            }
+            continue;
+        }
+        t->synced = false;  // (set again below if it's cleared)
+        t->gpu_newer = false;  // all of it replaced
+        if (uniform(*t)) {
+            clear_target(*t, pat);
+            t->synced = true;
+        }
+    }
+    fills_on_gpu++;
+    return true;
+}
+
+// a target cleared to a fill's pixel (gl_memory_fill); its memory rows row0 .. row1 - 1 only, if given
+void clear_target(Target &tg, const u8 *pat) { clear_target_rows(tg, pat, 0, 0); }
+void clear_target_rows(Target &tg, const u8 *pat, u32 row0, u32 row1) {
+    Target *hit = &tg;
+    hit->version++;
+    static GLuint cfbo;
+    if (!cfbo) glGenFramebuffers(1, &cfbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, cfbo);
+    if (row1 > row0) {  // memory rows from the top, GL's from the bottom
+        const GLint S = (GLint)res_scale;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, (GLint)(hit->h - row1) * S, (GLint)hit->w * S, (GLint)(row1 - row0) * S);
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
+    if (!hit->depth) {
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hit->tex, 0);
+        const u32 c = decode_pixel(cbuf_to_pixfmt(hit->fmt), pat);
+        const GLfloat f[4] = {(c & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, ((c >> 16) & 255) / 255.0f, (c >> 24) / 255.0f};
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearBufferfv(GL_COLOR, 0, f);
+    } else {
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, hit->tex, 0);
+        float depth;
+        GLint stencil = 0;
+        if (hit->fmt == 0) {
+            depth = (pat[0] | pat[1] << 8) / 65535.0f;
+        } else {
+            depth = (pat[0] | pat[1] << 8 | pat[2] << 16) / 16777215.0f;
+            if (hit->fmt == 3) stencil = pat[3];
+        }
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xff);
+        glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, stencil);
+    }
+    glDisable(GL_SCISSOR_TEST);
+}
+
+// ---------------------------------------------------------------- display images: the screens, straight from the GPU
+// A display transfer from a render target (the finished frame, to the LCD's framebuffer) isn't done in guest memory: the GPU copies the
+// part it reads, scaled as the transfer scales (game Z1 draws twice the width and averages pairs), into a texture of the LCD buffer's own, and
+// gl_present draws the screens from those. Writing each frame back to guest memory took a wait for the GPU and a read of 768 KB of
+// uncached memory, twice a frame (log, 2026-11-21: 400-600 write-backs every 10 s, the GPU thread 80-93% busy). The copy is needed
+// because the game draws its next frame into the same target before this one is shown.
+namespace {
+struct Display {
+    u32 s = 1;                       // the scale it was made at (its texture is s times out_w x out_h)
+    u32 out_addr = 0, out_size = 0;  // the LCD buffer, physical
+    u32 vaddr = 0;                   // the same, as the LCD registers name it
+    u32 out_w = 0, out_h = 0;        // pixels a line, lines (after scaling)
+    u32 out_fmt = 0;
+    bool flip = false;
+    GLuint tex = 0;                  // out_w x out_h, GL row 0 = the last line in the transfer's input order
+    u64 hash = 0;                    // of guest memory there when it was made: a CPU write changes it
+    bool in_memory = false;          // also written to guest memory (someone read it)
+};
+std::vector<Display> displays;
+GLuint disp_fbo, src_fbo;
+u32 deferred_count, materialized_count;
+
+Display *display_at(u32 vaddr) {
+    for (auto &d : displays)
+        if (d.vaddr == vaddr) return &d;
+    return nullptr;
+}
+
+// the transfer done after all, in guest memory: something reads the LCD buffer
+void materialize(Display &d) {
+    u8 *dst = pptr(d.out_addr);
+    if (!dst || d.in_memory) return;
+    pixels.resize((size_t)d.out_w * d.out_h);
+    GLuint src = d.tex;
+    if (d.s > 1) {
+        src = native_tex(false, d.out_w, d.out_h);
+        blit_tex(d.tex, d.out_w * d.s, d.out_h * d.s, src, d.out_w, d.out_h, false, false);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, disp_fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0, 0, d.out_w, d.out_h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    const u32 obpp = pixel_bytes(d.out_fmt);
+    for (u32 oy = 0; oy < d.out_h; oy++) {
+        const u32 y = d.flip ? d.out_h - 1 - oy : oy;  // the input's line in memory order
+        const u32 *row = pixels.data() + (size_t)(d.out_h - 1 - y) * d.out_w;
+        for (u32 x = 0; x < d.out_w; x++) encode_pixel(d.out_fmt, row[x], dst + (x + oy * d.out_w) * obpp);
+    }
+    d.in_memory = true;
+    d.hash = hash_bytes(dst, d.out_size);
+    materialized_count++;
+}
+
+void drop_displays(u32 paddr, u32 size, bool definite) {
+    for (size_t i = 0; i < displays.size();) {
+        Display &d = displays[i];
+        const bool hit = overlaps(d.out_addr, d.out_size, paddr, size) &&
+                         (definite || hash_bytes(pptr(d.out_addr), d.out_size) != d.hash);
+        if (hit) {
+            glDeleteTextures(1, &d.tex);
+            displays.erase(displays.begin() + i);
+        } else {
+            i++;
+        }
+    }
+}
+
+const char *present_vs = shader_text::present_vs;
+// a display image: screen (sx, sy) is the LCD buffer's line sx, pixel out_w - 1 - sy (the 3DS's LCDs are portrait panels)
+const char *present_fs_gpu = shader_text::present_fs_gpu;
+// a screen the CPU made (guest memory, converted): rows top to bottom
+const char *present_fs_cpu = shader_text::present_fs_cpu;
+GLuint prog_gpu, prog_cpu, cpu_tex[2], present_vao;
+GLuint link(const char *vs, const char *fs);
+u64 depth_colour_passes;  // for the log
+
+// the presenting shaders' block (binding 2): uP and uS
+void present_uniforms(GLint a, GLint b, GLint c, GLint d, GLint scale) {
+    const GLint v[8] = {a, b, c, d, scale, 0, 0, 0};
+    const Upload u = stream(GL_UNIFORM_BUFFER, v, sizeof v, (u32)ubo_align, ubo);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 2, u.buf, u.off, sizeof v);
+}
+
+GLuint link(const char *vs, const char *fs) {
+    GLuint v = compile(GL_VERTEX_SHADER, vs, "present vertex"), f = compile(GL_FRAGMENT_SHADER, fs, "present fragment");
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    return p;
+}
+
+// A D24S8 depth target as the RGBA8 texture its memory reads as: each pixel's bytes are depth bits 0-7, 8-15, 16-23 and the stencil, which
+// an RGBA8 texel decodes as A, B, G and R. Two full-screen passes into a colour texture of the target's size (the depth, then the stencil,
+// through GL_DEPTH_STENCIL_TEXTURE_MODE), again only when the target has changed.
+void depth_colour_update(Target &t) {
+    const u32 S = res_scale;
+    if (t.dcol_tex && t.dcol_scale == S && t.dcol_version == t.version) return;
+    static GLuint fbo, prog_d, prog_s;
+    if (!prog_d) {
+        static const char *fs_d = shader_text::depth_colour_fs, *fs_s = shader_text::stencil_colour_fs;
+        prog_d = link(present_vs, fs_d);
+        prog_s = link(present_vs, fs_s);
+        glGenFramebuffers(1, &fbo);
+    }
+    if (!t.dcol_tex || t.dcol_scale != S) {
+        if (t.dcol_tex) glDeleteTextures(1, &t.dcol_tex);
+        glGenTextures(1, &t.dcol_tex);
+        glBindTexture(GL_TEXTURE_2D, t.dcol_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, t.w * S, t.h * S);
+        t.dcol_scale = S;
+    }
+    GLint vao = 0;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    if (!present_vao) glGenVertexArrays(1, &present_vao);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.dcol_tex, 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0, 0, (GLsizei)(t.w * S), (GLsizei)(t.h * S));
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glDepthMask(GL_FALSE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    glBindSampler(0, 0);
+    glBindVertexArray(present_vao);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+    glColorMask(GL_FALSE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(prog_d);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+    glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glUseProgram(prog_s);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(0);
+    glBindVertexArray((GLuint)vao);
+    state_valid = pipe_valid = false;
+    t.dcol_version = t.version;
+    depth_colour_passes++;
+    check_gl("a depth target made colour");
+}
+
+}  // namespace
+
+void materialize_displays(u32 paddr, u32 size) {
+    for (auto &d : displays)
+        if (!d.in_memory && overlaps(d.out_addr, d.out_size, paddr, size)) materialize(d);
+}
+void drop_displays_public(u32 paddr, u32 size) { drop_displays(paddr, size, true); }
+
+// A display transfer with a tiled output is a picture made into a texture (game Z3's effects: its frame, halved, every frame in places), not
+// a screen. Done by the CPU it was a write-back of the whole frame (the GPU drained), a conversion and a texture upload (log, 2026-11-21: up
+// to 465 write-backs in 10 s, the opening scenes heavy with nothing in them; and the crash, in Mesa's allocator under glReadPixels). The
+// GPU draws it into a colour target at the destination instead, which the texture unit samples where it lies (target_at) and which goes
+// to memory only if the CPU reads it.
+u32 tex_transfers;  // for the log
+bool transfer_to_target(Target &src, u32 row0, u32 out_paddr, u32 out_w0, u32 out_h0, u32 out_fmt, bool flip, u32 scaling, u32 out_size) {
+    const u32 hs = scaling != 0, vs = scaling == 2;
+    const u32 w = out_w0 >> hs, h = out_h0 >> vs;
+    if (!w || !h || (w & 7) || (h & 7) || w > 1024 || h > 1024) return false;
+    const u32 fmt = cbuf_to_pixfmt(out_fmt);  // the transfer's format as a colour buffer's (the map is its own inverse)
+    if (overlaps(src.addr, src.bytes, out_paddr, w * h * color_bpp(fmt))) return false;
+    drop_displays(out_paddr, out_size, true);
+    Target *dst = get_target(out_paddr, w, h, fmt, false);
+    if (dst == &src) return false;
+    for (auto &t : targets)  // all of it replaced: aliases inside it keep nothing of their own
+        if (same_memory(*t, *dst) && t->addr >= dst->addr && t->addr + t->bytes <= dst->addr + dst->bytes) t->gpu_newer = false;
+    dst->gpu_newer = false;
+    if (!src_fbo) glGenFramebuffers(1, &src_fbo);
+    if (!disp_fbo) glGenFramebuffers(1, &disp_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src.tex, 0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, disp_fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->tex, 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    // memory rows row0 .. row0 + out_h0 - 1 of the input into rows 0 .. h - 1 of the output (the other way up with flip); GL's rows count
+    // from the bottom in both
+    const GLint y0 = (GLint)(src.h - row0 - out_h0), S = (GLint)res_scale;
+    glBlitFramebuffer(0, y0 * S, out_w0 * S, (y0 + out_h0) * S, 0, flip ? h * S : 0, w * S, flip ? 0 : h * S, GL_COLOR_BUFFER_BIT,
+                      hs || vs ? GL_LINEAR : GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    dst->synced = true;
+    mark_drawn(dst);
+    texcache_invalidate(out_paddr, out_size);
+    tex_transfers++;
+    check_gl("a display transfer into a texture");
+    return true;
+}
+
+bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags, u32 out_size) {
+    state_valid = pipe_valid = false;
+    if (!active || !gl_ready) return false;
+    const u32 in_w = in_dims & 0xffff;
+    const u32 out_w0 = out_dims & 0xffff, out_h0 = out_dims >> 16;
+    const u32 in_fmt = (flags >> 8) & 7, out_fmt = (flags >> 12) & 7, scaling = (flags >> 24) & 3;
+    const bool flip = flags & 1, in_linear = (flags >> 1) & 1, dont_swizzle = (flags >> 5) & 1;
+    if (in_linear || scaling > 2 || out_fmt > 4 || (dont_swizzle && !effects_on)) return false;
+    // the colour target it reads, from one of its tile rows on
+    Target *src = nullptr;
+    u32 row0 = 0;
+    for (auto &t : targets) {
+        if (t->depth || !t->synced || t->w != in_w || cbuf_to_pixfmt(t->fmt) != in_fmt || in_paddr < t->addr) continue;
+        const u32 line = t->w * color_bpp(t->fmt), off = in_paddr - t->addr;
+        if (off % (line * 8) || off / line + out_h0 > t->h || out_w0 > t->w) continue;
+        src = t.get();
+        row0 = off / line;
+    }
+    if (!src) return false;
+    if (dont_swizzle) {
+        static std::vector<u64> seen;  // which, the first few
+        const u64 key = (u64)in_paddr << 32 | out_paddr;
+        if (seen.size() < 8 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+            seen.push_back(key);
+            LOG("[gl] transfer into a texture: %08x (%ux%u, from target %08x %ux%u row %u) -> %08x %ux%u, flags %08x (format %u -> %u, flip %u, scaling %u)\n",
+                in_paddr, in_w, in_dims >> 16, src->addr, src->w, src->h, row0, out_paddr, out_w0, out_h0, flags, in_fmt, out_fmt, flip, scaling);
+        }
+        return transfer_to_target(*src, row0, out_paddr, out_w0, out_h0, out_fmt, flip, scaling, out_size);
+    }
+    const u32 hs = scaling != 0, vs = scaling == 2;
+    const u32 out_w = out_w0 >> hs, out_h = out_h0 >> vs;
+    {  // each kind of transfer to a screen, once: for the log
+        static std::vector<u64> seen;
+        const u64 key = (u64)in_paddr << 32 ^ out_paddr ^ (u64)out_dims << 16;
+        if (seen.size() < 12 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+            seen.push_back(key);
+            LOG("[gl] transfer to a screen: %08x (%ux%u, target %08x %ux%u, row %u) -> %08x %ux%u, flags %08x\n", in_paddr, in_w, in_dims >> 16, src->addr,
+                src->w, src->h, row0, out_paddr, out_w0, out_h0, flags);
+        }
+    }
+    Display *d = nullptr;
+    for (auto &x : displays)
+        if (x.out_addr == out_paddr) d = &x;
+    if (d && (d->out_w != out_w || d->out_h != out_h || d->s != res_scale)) {
+        glDeleteTextures(1, &d->tex);
+        d->tex = 0;
+    }
+    if (!d) {
+        drop_displays(out_paddr, out_size, true);  // others it overlaps
+        displays.emplace_back();
+        d = &displays.back();
+    }
+    if (!d->tex) {
+        glGenTextures(1, &d->tex);
+        glBindTexture(GL_TEXTURE_2D, d->tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, out_w * res_scale, out_h * res_scale);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    d->s = res_scale;
+    d->out_addr = out_paddr, d->out_size = out_size, d->vaddr = mem::paddr_to_vaddr(out_paddr);
+    d->out_w = out_w, d->out_h = out_h, d->out_fmt = out_fmt, d->flip = flip;
+    d->in_memory = false;
+    d->hash = pptr(out_paddr) ? hash_bytes(pptr(out_paddr), out_size) : 0;
+    // the input's memory rows row0 .. row0 + out_h0 - 1 are GL rows h - row0 - out_h0 .. h - row0 - 1; linear filtering at exactly 2:1
+    // averages pairs (and 2x2 blocks), as the transfer does
+    if (!src_fbo) glGenFramebuffers(1, &src_fbo);
+    if (!disp_fbo) glGenFramebuffers(1, &disp_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src->tex, 0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, disp_fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d->tex, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    const GLint y0 = (GLint)(src->h - row0 - out_h0), S = (GLint)res_scale;
+    glBlitFramebuffer(0, y0 * S, out_w0 * S, (y0 + out_h0) * S, 0, 0, out_w * S, out_h * S, GL_COLOR_BUFFER_BIT, hs || vs ? GL_LINEAR : GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    deferred_count++;
+    check_gl("a display transfer");
+    return true;
+}
+
+// every 10 s, from gl_present (the GPU thread presents every frame; metal_flush only runs for what the CPU shades)
+void report_stats() {
+    if (g_frame < last_report_frame + 600) return;  // every 10 s
+    {
+        last_report_frame = g_frame;
+        LOG("[gl] last 10 s: %llu batches, %llu draws, %llu triangles, %u write-backs, %u uploads, %u fills on the GPU; %zu shaders (%u failed), %zu textures, %zu targets\n",
+            (unsigned long long)st_batches, (unsigned long long)st_draws, (unsigned long long)st_tris, writebacks, uploads, fills_on_gpu, pipes.size(), compile_fails,
+            textures.size(), targets.size());
+        extern double g_tex_hash_ms, g_tex_decode_ms;
+        extern u64 g_tex_hash_bytes;
+        extern u32 g_tex_decodes;
+        LOG("[gl] vertex programs on the GPU: %llu draws, %llu vertices; %llu draws left to the CPU; %zu vertex shaders\n",
+            (unsigned long long)hw_draws, (unsigned long long)hw_verts, (unsigned long long)hw_fallbacks, vp_count);
+        hw_draws = hw_verts = hw_fallbacks = 0;
+        LOG("[gl] time in the last 10 s (ms): GL batches %llu (texture uploads %llu), presenting %llu (waiting in swap %llu); "
+            "textures checked %.0f (%llu MB), decoded %.0f (%u)\n",
+            (unsigned long long)(flush_ns / 1000000), (unsigned long long)(tex_upload_ns / 1000000), (unsigned long long)(present_ns / 1000000),
+            (unsigned long long)(swap_ns / 1000000), g_tex_hash_ms, (unsigned long long)(g_tex_hash_bytes >> 20), g_tex_decode_ms, g_tex_decodes);
+        LOG("[gl] targets brought from memory: %llu, %llu ms writing back first, %llu ms uploading; depth samples prepared %llu ms\n",
+            (unsigned long long)sync_count, (unsigned long long)(sync_wb_ns / 1000000), (unsigned long long)(sync_up_ns / 1000000),
+            (unsigned long long)(prep_depth_ns / 1000000));
+        sync_count = sync_wb_ns = sync_up_ns = prep_depth_ns = 0;
+        LOG("[gl] GL time per draw: %.1f us (vertices and target %.1f, uniforms %.1f, pipeline, state and textures %.1f, the draw call %.1f)\n",
+            st_draws ? flush_ns / 1000.0 / st_draws : 0.0, st_draws ? draw_part_ns[0] / 1000.0 / st_draws : 0.0,
+            st_draws ? draw_part_ns[1] / 1000.0 / st_draws : 0.0, st_draws ? draw_part_ns[2] / 1000.0 / st_draws : 0.0,
+            st_draws ? draw_part_ns[3] / 1000.0 / st_draws : 0.0);
+        LOG("[gl] of that third part, per draw (us): the pipeline %.1f, the state %.1f, the textures %.1f\n", st_draws ? draw_sub_ns[0] / 1000.0 / st_draws : 0.0,
+            st_draws ? draw_sub_ns[1] / 1000.0 / st_draws : 0.0, st_draws ? draw_sub_ns[2] / 1000.0 / st_draws : 0.0);
+        extern u64 g_light_lut_new, g_light_lut_reused;
+        LOG("[gl] lighting tables: %llu written by the game (%llu the same as one of the last 64), %llu made as textures (%llu rows) in %.1f ms, "
+            "%.1f of it uploading\n",
+            (unsigned long long)(g_light_lut_new + g_light_lut_reused), (unsigned long long)g_light_lut_reused, (unsigned long long)light_lut_uploads,
+            (unsigned long long)light_lut_rows, light_lut_ns / 1e6, light_lut_up_ns / 1e6);
+        light_lut_rows = light_lut_up_ns = 0;
+        LOG("[gl] textures per draw (us): the three units %.1f, the tables %.1f\n", st_draws ? bind_units_ns / 1000.0 / st_draws : 0.0,
+            st_draws ? bind_luts_ns / 1000.0 / st_draws : 0.0);
+        LOG("[gl] uniform blocks: %llu sent, %llu the same as the last draw's (left bound)\n", (unsigned long long)ubo_sent,
+            (unsigned long long)ubo_reused);
+        ubo_sent = ubo_reused = 0;
+        bind_units_ns = bind_luts_ns = 0;
+        g_light_lut_new = g_light_lut_reused = light_lut_uploads = light_lut_ns = 0;
+        draw_sub_ns[0] = draw_sub_ns[1] = draw_sub_ns[2] = 0;
+        draw_part_ns[0] = draw_part_ns[1] = draw_part_ns[2] = draw_part_ns[3] = 0;
+        flush_ns = tex_upload_ns = present_ns = swap_ns = 0;
+        g_tex_hash_ms = g_tex_decode_ms = 0;
+        g_tex_hash_bytes = 0;
+        g_tex_decodes = 0;
+        st_batches = st_draws = st_tris = 0;
+        writebacks = uploads = fills_on_gpu = 0;
+    }
+    LOG("[gl] texture copies on the GPU: %u\n", gpu_copies);
+    gpu_copies = 0;
+    LOG("[gl] render targets: sampled as textures %llu; write-backs for CPU reads %u, for partial CPU writes %u; targets the CPU wrote %u "
+        "(definite) %u (cache flush)\n", (unsigned long long)rtt_samples, wb_reads, wb_prewrites, up_definite, up_maybe);
+    rtt_samples = 0;
+    wb_reads = wb_prewrites = up_definite = up_maybe = 0;
+    LOG("[gl] shaders: %u stages made (%u failed), %zu pipelines; at start %u of %u from the last sessions, in %llu ms\n", compiled, compile_fails,
+        pipes.size(), start_done, start_listed, (unsigned long long)start_ms);
+}
+
+// A new internal resolution (the menu, or docking): what the GPU holds goes to memory at the old one, and every target and screen image
+// is made again at the new one from there
+void rescale(u32 s) {
+    state_valid = pipe_valid = false;
+    write_back_overlapping(0, 0xffffffffu);
+    for (auto &d : displays) materialize(d);  // the screens in memory meanwhile: shown from there until the next transfer
+    for (auto &kv : fbos) glDeleteFramebuffers(1, &kv.second);
+    fbos.clear();
+    for (auto &t : targets) {
+        glDeleteTextures(1, &t->tex);
+        if (t->pad_tex) glDeleteTextures(1, &t->pad_tex);
+        if (t->dcol_tex) glDeleteTextures(1, &t->dcol_tex);
+    }
+    targets.clear();
+    for (auto &d : displays) glDeleteTextures(1, &d.tex);
+    displays.clear();
+    LOG("[gl] internal resolution %ux -> %ux (%s)\n", res_scale, s, appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
+    res_scale = s;
+}
+
+// The screens into the window, from the frontend's GPU thread. rects: where each goes, in a 1280x720 window with y down (w 0: not
+// shown). cpu_pixels converts a screen guest memory holds, for an LCD buffer no display image is for.
+void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[4], const int *widths, void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *),
+                const int *cross, const u32 *overlay, u32 overlay_version) {
+    state_valid = pipe_valid = false;
+    if (!active || !ensure_gl()) return;
+    if (const u32 w = wanted_scale(); w != res_scale) rescale(w);
+    trim_textures();
+    const u64 present_t0 = now_ns();
+    if (!prog_gpu) {
+        prog_gpu = link(present_vs, present_fs_gpu);
+        prog_cpu = link(present_vs, present_fs_cpu);
+        glGenVertexArrays(1, &present_vao);
+        glGenTextures(2, cpu_tex);
+        for (int i = 0; i < 2; i++) {
+            glBindTexture(GL_TEXTURE_2D, cpu_tex[i]);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 400, 240);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(0, 0, 1280, 720);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(present_vao);
+    glActiveTexture(GL_TEXTURE0);
+    // one screen into the viewport that is set
+    auto draw_screen = [&](int s) {
+        Display *d = display_at(fb[s].addr_left);
+        if (d && !d->in_memory) {
+            glUseProgram(prog_gpu);
+            present_uniforms((GLint)d->out_w, (GLint)d->out_h, d->flip ? 1 : 0, widths[s], (GLint)d->s);
+            glBindTexture(GL_TEXTURE_2D, d->tex);
+        } else {
+            static std::vector<u32> px;
+            px.resize(400 * 240);
+            cpu_pixels(fb[s], widths[s], px.data());
+            glBindTexture(GL_TEXTURE_2D, cpu_tex[s]);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, widths[s], 240, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            glUseProgram(prog_cpu);
+            present_uniforms(widths[s], 240, 0, 0, 1);
+        }
+        glBindSampler(0, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    };
+    // Screen sharing (share_switch.cpp): the screen the receiver asked for, at the 3DS's own size, read back for it to encode. Only when
+    // one is connected and due a frame (30 a second at most): a pass of one or two triangles and a read of 77 to 192 thousand pixels.
+    if (int shared; share::wants_frame(&shared)) {
+        static GLuint cap_fbo, cap_tex;
+        static std::vector<u8> cap;
+        if (!cap_fbo) {
+            glGenTextures(1, &cap_tex);
+            glBindTexture(GL_TEXTURE_2D, cap_tex);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 400, 480);
+            glGenFramebuffers(1, &cap_fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, cap_fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cap_tex, 0);
+        }
+        const int cw = shared == 1 ? 320 : 400, ch = shared == 2 ? 480 : 240;
+        glBindFramebuffer(GL_FRAMEBUFFER, cap_fbo);
+        glViewport(0, 0, 400, 480);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const bool have[2] = {fb[0].valid && fb[0].addr_left, fb[1].valid && fb[1].addr_left};
+        if (shared == 2) {  // the top screen above (GL's y goes up), the bottom one centred under it
+            if (have[0]) glViewport(0, 240, 400, 240), draw_screen(0);
+            if (have[1]) glViewport(40, 0, 320, 240), draw_screen(1);
+        } else if (have[shared]) {
+            glViewport(0, 0, cw, ch);
+            draw_screen(shared);
+        }
+        cap.resize((size_t)cw * ch * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, cw, ch, GL_RGBA, GL_UNSIGNED_BYTE, cap.data());
+        share::submit_frame(cap.data(), cw, ch, shared);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        check_gl("a shared screen");
+    }
+    for (int s = 0; s < 2; s++) {
+        const int *r = rects[s];
+        if (r[2] <= 0 || !fb[s].valid || !fb[s].addr_left) continue;
+        glViewport(r[0], 720 - r[1] - r[3], r[2], r[3]);
+        draw_screen(s);
+    }
+    if (cross) {  // the pointer: two small red bars, in window pixels
+        glEnable(GL_SCISSOR_TEST);
+        glClearColor(1.0f, 0.16f, 0.16f, 1);
+        glScissor(cross[0] - 6, 720 - cross[1] - 1, 13, 3);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glScissor(cross[0] - 1, 720 - cross[1] - 6, 3, 13);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+    }
+    if (overlay) {  // the frontend's menu and frame rate, over everything: a 1280x720 picture, alpha blended
+        static GLuint ov_tex, ov_prog;
+        static GLint ov_loc;
+        static u32 ov_uploaded = ~0u;
+        if (!ov_tex) {
+            glGenTextures(1, &ov_tex);
+            glBindTexture(GL_TEXTURE_2D, ov_tex);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1280, 720);
+            static const char *fs = shader_text::overlay_fs;
+            ov_prog = link(present_vs, fs);
+            ov_loc = 0;
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, ov_tex);
+        if (ov_uploaded != overlay_version) {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, overlay);
+            ov_uploaded = overlay_version;
+        }
+        glBindSampler(0, 0);
+        glViewport(0, 0, 1280, 720);
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        glBlendEquation(GL_FUNC_ADD);
+        glUseProgram(ov_prog);
+        glBindVertexArray(present_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_BLEND);
+        (void)ov_loc;
+    }
+    const u64 swap_t0 = now_ns();
+    eglSwapBuffers(egl_display, egl_surface);
+    swap_ns += now_ns() - swap_t0;
+    // a state the uber shader stands in for gets its own, one a frame: the uber shader is far slower to draw with on this GPU (log,
+    // 2026-11-21: 25% of the draws with it, 5 to 8 fps in Clock Town and the title screen; 30 once the 40 waiting were compiled)
+    if (!compile_pending()) preload_step();  // (one shader a frame at most, the game's own first)
+    if (reset_wanted.exchange(false)) reset_caches();
+    present_ns += now_ns() - present_t0;
+    report_stats();
+    static u64 last_log;
+    if (g_frame >= last_log + 600) {
+        last_log = g_frame;
+        LOG("[gl] display transfers on the GPU: %u, done in memory after all: %u, display images %zu; into textures on the GPU %u\n", deferred_count,
+            materialized_count, displays.size(), tex_transfers);
+        LOG("[gl] uber shader: %llu draws, %zu states waiting for their own shader; targets copied taller for sampling %llu\n",
+            (unsigned long long)uber_draws, fs_pending.size(), (unsigned long long)padded_copies);
+        LOG("[gl] fills also cleared in larger targets over them: %u; depth targets made colour for sampling %llu\n", bands_cleared,
+            (unsigned long long)depth_colour_passes);
+        LOG("[gl] textures deleted unused: %u; waiting for the GPU in the stream ring: %llu ms\n", tex_trimmed, (unsigned long long)(ring_wait_ns / 1000000));
+        tex_trimmed = 0;
+        ring_wait_ns = 0;
+        depth_colour_passes = 0;
+        padded_copies = 0;
+        bands_cleared = 0;
+        deferred_count = materialized_count = tex_transfers = 0;
+        uber_draws = 0;
+        {  // how many draws each form took
+            char b[256];
+            int n = 0;
+            for (u32 i = 0; i < N_UBER; i++) {
+                const UberForm &f = k_uber_forms[i];
+                n += snprintf(b + n, sizeof b - n, " %s%u/%u%s %llu", f.lit ? "L" : "", f.stages, f.units, f.fog ? "f" : "", (unsigned long long)uber_form_draws[i]);
+                uber_form_draws[i] = 0;
+            }
+            LOG("[gl] uber shader forms (stages/units, f: fog, L: lit), draws:%s\n", b);
+        }
+    }
+}
+
+void metal_guest_written(u32 paddr, u32 size, bool definite) {
+    if (!active) return;
+    for (auto &t : targets)
+        if (overlaps(t->addr, t->bytes, paddr, size)) {
+            // a possible write (a cache flush) counts only if the bytes changed
+            if (definite || !t->synced || hash_bytes(pptr(t->addr), t->bytes) != t->hash) {
+                if (t->synced) (definite ? up_definite : up_maybe)++;
+                static u32 told;
+                if (definite && t->synced && told < 24) {
+                    told++;
+                    LOG("[gl] the CPU wrote %08x+%x over %s target %08x %ux%u format %u\n", paddr, size, t->depth ? "depth" : "colour", t->addr, t->w,
+                        t->h, t->fmt);
+                }
+                t->synced = false;
+                t->gpu_newer = false;
+            }
+        }
+    drop_displays(paddr, size, definite);  // the CPU wrote an LCD buffer: what it holds is the screen now
+}
+}  // namespace gpu

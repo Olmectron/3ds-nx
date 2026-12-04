@@ -1,0 +1,79 @@
+# Whitelist. Nothing at the top level is tracked unless it's named here, so a new build or data folder
+# stays out without anyone remembering to add it. Game data, generated C, keys, logs and WUPs live beside
+# the source on a developer's PC and must never be committed: see CONTRIBUTING.md.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/ARCHITECTURE.md
+!/CONTRIBUTING.md
+!/LICENSE*
+!/THIRD_PARTY_LICENSES.md
+!/builder/
+!/port/
+!/tools/
+!/phase0/
+!/third_party/
+!/toolchain/
+!/docs/
+!/3ds-nx.bat
+
+__pycache__/
+*.pyc
+*.log
+
+# Anywhere in the tree, even inside a tracked folder: keys and console dumps (each user supplies their own; builder/user_files.py
+# checks them and make_app.py refuses to pack an app holding one), game dumps, and what a build makes from them.
+otp.bin
+seeprom.bin
+boot9.bin
+boot11.bin
+seeddb.bin
+aes_keys.txt
+keys.txt
+movable.sed
+*.3ds
+*.cci
+*.cia
+*.cxi
+*.wud
+*.wux
+*.rpx
+*.app
+*.tik
+*.tmd
+*.h3
+
+# The builder's standalone app and PyInstaller's work folder are build outputs; makerom.exe comes from Project_CTR's releases.
+/builder/dist/
+/builder/build_app/
+/builder/bin/*.exe
+
+# These hold this PC's console address and paths until they take them as arguments.
+/tools/console_*
+
+# phase0's benchmark outputs. Only the title templates' XML files and boot movie are sources.
+/phase0/build/
+/phase0/dist/
+/phase0/results/
+/phase0/title_gpu/
+/phase0/title*/code/*.rpx
+/phase0/title*/meta/*.tga
+
+# Only the recompiler is tracked. The CafeGLSL compilers are downloads, or built by tools/win/build_cafeglsl.ps1.
+/third_party/*
+!/third_party/3dsrecomp/
+# uam, the deko3d shader compiler the console build compiles in (third_party/uam/README-3ds-nx.md)
+!/third_party/uam/
+# deko3d, built from source with two fixes (third_party/deko3d/README-3ds-nx.md)
+!/third_party/deko3d/
+
+# Only devkitPro's public signing keys. aac_ppc is built by tools/aac_build.sh.
+/toolchain/*
+!/toolchain/keyring/
+build_switch/
+
+# console keys: never in the repository
+*.keys
+third_party/nxtools/
+!/3ds-nx.bat
