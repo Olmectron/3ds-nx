@@ -64,6 +64,11 @@ quedan dentro del límite de 260 caracteres.
 sin ellos, game Z1 se detuvo al reproducir el video de una piedra. El `trial` en PC es opcional, pero se recomienda mucho. En la consola no se puede compilar al momento el código que se le escapó
 al análisis estático: ese código simplemente falta. El trial lo encuentra y lo agrega a `functions.txt`. Después vuelve a correr `gen`.
 
+Si aun así la consola llega a una dirección sin código, la guarda en `sdmc:/3ds-nx/saves/<title id>/missing_functions.txt`.
+Compila otra vez con `--sd <la tarjeta>` y el build la suma sola a `functions.txt`. Cuando son pocas direcciones nuevas no se
+recompila el juego entero a C: solo se escriben esas funciones (`tools/switch/patch_entries.py`, en `code_patch_NNN.c`) y se
+vuelve a enlazar, unos minutos en lugar de la hora del juego más grande. `--full-gen` lo regenera todo.
+
 Luego copia `out/sd/switch/` y `out/sd/3ds-nx/` a la raíz de la SD:
 
 ```
@@ -111,6 +116,25 @@ este Mesa (los programas de un contexto compartido no son válidos en el otro) y
   RomFS (el del update, si el update lo trae). Por ahora solo archivos que el juego ya tiene; los nuevos se ignoran.
 - `log.txt` dice qué se encontró: `[tex] pack: N replacements ...` y `[mods] N romfs files replaced ...`.
 
+## Mods en la herramienta (ventana «Compilar un juego»)
+
+En «Actualización, DLC y mods» se añaden varios mods, cada uno como carpeta, `.zip`, `.7z` o `.rar` (los dos últimos los lee el
+`tar.exe` de Windows), en el orden de la lista. Cada fila dice qué hará con él:
+
+- **Se compila dentro**: lo de Luma (`luma/titles/<title id>/`): `code.bin`, `code.ips`/`code.bps`, `exheader.bin` y `romfs/`. Necesita
+  elegir el dump del juego (se extrae de nuevo con los mods; `games/<nombre>/mods.txt` dice con cuáles se extrajo). Si el mod trae
+  varias versiones del parche (una carpeta por versión del juego, p. ej. `v100/3ds`, `v110/citra`), se usa la que su `code.bps` dice
+  hecha para el código del juego. Del `exheader.bin` de un mod solo se toma la distribución del código (sus bytes 0x10–0x3F); el title
+  id, el de las partidas y los permisos siguen siendo los del juego. Si el parche agrega código donde crece la sección de datos (como
+  lo hacen algunos parches grandes), ese código se detecta y se recompila también (`extra_texts` en `info.json`).
+- **Se copia al final a la tarjeta**: un texture pack (`load/textures/<title id>/`, `tex1_*.png`, `pack.json`) va a
+  `games/<nombre>/card/` y el build lo deja en `3ds-nx/textures/<title id>/` de la carpeta lista. Esto funciona también con una carpeta
+  ya extraída (sin dump). Los archivos de otro title id (otra región) del mismo paquete se ignoran.
+
+En «Enviar a la consola», además de tarjeta SD, FTP y Toronja Transfer, **Carpeta local** deja el port en cualquier carpeta de la PC con
+las carpetas de la tarjeta (`switch/3ds-nx/`, `3ds-nx/games/`, `3ds-nx/textures/`, `3ds-nx/nsp/`...), listo para copiarlo a la raíz de
+una tarjeta después.
+
 ## Controles
 
 | Switch | 3DS |
@@ -122,12 +146,17 @@ este Mesa (los programas de un contexto compartido no son válidos en el otro) y
 | Stick derecho | C-stick |
 | Pantalla táctil | pantalla inferior, donde esté dibujada |
 | Presionar el stick izquierdo (L3) | activa o quita el puntero para tocar la pantalla de abajo (en dock o sin tocar la pantalla): el stick izquierdo lo mueve y ZR toca |
-| Presionar el stick derecho (R3) | menú: resolución portátil/dock, mostrar fps, layout, idioma del juego, cerrar el juego |
+| + y − juntos | menú: resolución portátil/dock, layout, layouts de R3, mostrar fps, idioma del juego, opciones avanzadas, restaurar opciones, cerrar el juego |
+| Presionar el stick derecho (R3) | siguiente layout de pantalla, de los marcados en el menú |
 | Mantener B al abrir el juego | muestra la pantalla de inicio aunque se haya ocultado (renderizador, resolución, layout) |
-| Mantener + y − juntos 1.5 s | cerrar el juego de forma limpia (logs completos, vuelve al menú HOME) |
+| Mantener + y − juntos 6 s | cerrar el juego de forma limpia, con cuenta regresiva (logs completos, vuelve al menú HOME) |
 | Giroscopio de los Joy-Con | giroscopio y acelerómetro (la orientación de los ejes no está calibrada) |
 
-En el menú: arriba/abajo elige, izquierda/derecha o A cambia, B cierra. El juego no recibe botones mientras está abierto.
+En el menú: arriba/abajo elige, izquierda/derecha o A cambia, B regresa o cierra; + y − juntos también lo cierran. El juego no
+recibe botones mientras está abierto. Todas las opciones son de cada juego (`sdmc:/3ds-nx/launch/<juego>.txt`); "Restore
+default options" (A dos veces) las regresa a las de fábrica. "Advanced options" tiene solo lo que sirve para un juego no
+probado que se vea o corra mal con lo de fábrica: GPU effects, vertex shaders en CPU, exact vertex depth y Log one frame
+(para un reporte).
 El idioma se toma de la consola la primera vez; el que se elige en el menú se guarda para ese juego (`settings.ini` en su
 carpeta de partidas) y se aplica al reiniciar el juego. Un shader nuevo se dibuja unos cuadros con el shader general (lento en esta GPU) mientras se compila el suyo, uno por cuadro.
 
@@ -194,6 +223,15 @@ python tools/switch/build_switch.py games/<nombre> --backend deko3d --sd out/sd
 
 Sale `build_switch/dk/<nombre>/<nombre>.nro`, en la tarjeta `switch/3ds-nx/<nombre>-dk.nro` (al lado del de OpenGL, con los mismos
 datos del juego) y `3ds-nx/dksh/` con los shaders base. En la ventana: pestaña Juego → **Gráficos (Switch)** → deko3d.
+
+Con `--backend both` sale un solo `switch/3ds-nx/<nombre>.nro` con los dos renderizadores: la mitad de deko3d se enlaza
+aparte (`ld -r`), sus funciones se renombran y un salto por función (`renderer_thunks.S`) elige cuál corre según lo que se
+escogió en la pantalla de inicio. `THREEDS_NX_TWO_NROS=1` vuelve a los dos NRO separados. Los dos renderizadores comparten la
+carpeta de caché del juego: OpenGL salta los textos de shader que dejó deko3d (`#version 450`) y compila los suyos.
+
+Metadatos del NRO: nombre e ícono del juego (cambiables con `--title` e `--icon`, que acepta JPG, PNG, BMP o WebP y lo ajusta a
+256×256), autor tal cual el del juego (sin opción para cambiarlo) y versión `v<versión del título>` de la actualización
+(`v0` sin ella); un NRO de un solo renderizador añade " (deko3d)" u " (OpenGL)".
 
 **Por qué:** con Mesa, cada shader se compila *en la consola* (~75 ms cada uno: los tirones) y cada draw pasa por la validación de
 Mesa (50–100 µs). deko3d no compila nada en la consola y un draw son unas cuantas palabras en una lista de comandos.

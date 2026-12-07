@@ -1177,7 +1177,16 @@ void Program::releaseValue(Value *value)
 }
 
 
+#ifdef UAM_HOST_DEBUG  // (3ds-nx: uam's PC debug build, to find code-generation bugs; not in the console's)
+extern void uam_dbg_stage(Program *, const char *);
+#endif
 } // namespace nv50_ir
+
+#ifdef UAM_HOST_DEBUG
+#define UAM_DBG_STAGE(p, n) nv50_ir::uam_dbg_stage(p, n)
+#else
+#define UAM_DBG_STAGE(p, n)
+#endif
 
 extern "C" {
 
@@ -1255,19 +1264,23 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
    }
    if (ret < 0)
       goto out;
+   UAM_DBG_STAGE(prog, "from TGSI");
    if (prog->dbgFlags & NV50_IR_DEBUG_VERBOSE)
       prog->print();
 
    targ->parseDriverInfo(info);
    prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_PRE_SSA);
 
+   UAM_DBG_STAGE(prog, "legalize pre-SSA");
    prog->convertToSSA();
+   UAM_DBG_STAGE(prog, "SSA");
 
    if (prog->dbgFlags & NV50_IR_DEBUG_VERBOSE)
       prog->print();
 
    prog->optimizeSSA(info->optLevel);
    prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_SSA);
+   UAM_DBG_STAGE(prog, "legalize SSA");
 
    if (prog->dbgFlags & NV50_IR_DEBUG_BASIC)
       prog->print();
@@ -1276,7 +1289,9 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
       ret = -4;
       goto out;
    }
+   UAM_DBG_STAGE(prog, "RA");
    prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_POST_RA);
+   UAM_DBG_STAGE(prog, "legalize post-RA");
 
    prog->optimizePostRA(info->optLevel);
 
@@ -1284,6 +1299,7 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
       ret = -5;
       goto out;
    }
+   UAM_DBG_STAGE(prog, "emitted");
 
 out:
    INFO_DBG(prog->dbgFlags, VERBOSE, "nv50_ir_generate_code: ret = %i\n", ret);

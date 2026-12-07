@@ -466,9 +466,13 @@ void build_draw_state(DrawState &ds) {
             t.cmod[k] = (mod >> (4 * k)) & 15;
             t.amod[k] = (mod >> (12 + 4 * k)) & 7;
         }
+        // The first stage has no previous output: a source that names it reads the stage's third source, for alpha as for colour (as
+        // Azahar's shader generator does). With the alpha left at 0, a sky drawn with alpha = previous and blended by its alpha vanished.
         if (s == 0) {
             if (t.csrc[0] == 15) t.csrc[0] = t.csrc[2];
             if (t.csrc[1] == 15) t.csrc[1] = t.csrc[2];
+            if (t.asrc[0] == 15) t.asrc[0] = t.asrc[2];
+            if (t.asrc[1] == 15) t.asrc[1] = t.asrc[2];
         }
         t.cop = ops & 15;
         t.aop = (ops >> 16) & 15;

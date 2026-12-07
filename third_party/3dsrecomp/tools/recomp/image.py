@@ -14,6 +14,7 @@ class Segment:
         self.data = data
         self.size = size
         self.writable = writable
+        self.is_text = False  # code (Image.index sets it from Image.texts)
 
     def contains(self, a):
         return self.addr <= a < self.addr + self.size
@@ -36,6 +37,27 @@ class Image:
         self.data = seg('data', d, True)
         self.segments = [self.text, self.rodata, self.data]
         self.texts = [self.text]
+        # info.json's "extra_texts": [{"addr", "size"}]: code a patch put in the data segment (a code patch that grows the
+        # data code set and runs from it), cut out of the data segment as read-only code
+        extra = sorted((e['addr'], e['size']) for e in info.get('extra_texts', ()))
+        if extra:
+            self.segments = [self.text, self.rodata]
+            cur, end = d['addr'], d['addr'] + d['size']
+            parts = []
+            for a, n in extra:
+                assert cur <= a and a + n <= end, 'extra_texts must lie in the data segment, in order, apart'
+                if a > cur:
+                    parts.append(('data', cur, a - cur, True))
+                parts.append(('text', a, n, False))
+                cur = a + n
+            if cur < end:
+                parts.append(('data', cur, end - cur, True))
+            for k, (kind, a, n, w) in enumerate(parts):
+                s = seg('%s.%d' % (kind, k), {'addr': a, 'size': n}, w)
+                self.segments.append(s)
+                if kind == 'text':
+                    self.texts.append(s)
+            self.data = next(s for s in self.segments if s.name.startswith('data.'))
         self.entry = base
         self.volatile = set()  # words the loader patches at run time: never folded as constants
         self.extra_entries = []
@@ -49,6 +71,10 @@ class Image:
     def index(self):
         self.segments.sort(key=lambda s: s.addr)
         self._starts = [s.addr for s in self.segments]
+        texts = {id(s) for s in self.texts}
+        for s in self.segments:
+            s.is_text = id(s) in texts
+        self._last = self.segments[0]  # the segment seg_of found last: the next address asked for is most often in it too
 
     def add_cros(self, cs):
         """CRO modules at their slots (see cro.py), linked; the static module's patches applied to the main
@@ -73,9 +99,15 @@ class Image:
         self.extra_entries = cs.entry_points()
 
     def seg_of(self, a):
+        s = self._last
+        if s.addr <= a < s.addr + s.size:
+            return s
         k = bisect.bisect_right(self._starts, a) - 1
-        if k >= 0 and self.segments[k].contains(a):
-            return self.segments[k]
+        if k >= 0:
+            s = self.segments[k]
+            if s.addr <= a < s.addr + s.size:
+                self._last = s
+                return s
         return None
 
     def read32(self, a):
@@ -101,4 +133,4 @@ class Image:
 
     def in_text(self, a):
         s = self.seg_of(a)
-        return s is not None and s in self.texts
+        return s is not None and s.is_text

@@ -2,7 +2,8 @@
 // thread, the game's thread) a thousand times a second, reads where each one was (its PC, and the caller from LR), and every 10 s puts
 // the most frequent places in the log as offsets from prof_anchor. On the PC, tools/switch/prof_symbols.py names them from the build's
 // .elf. Where the time of the frame goes when no part of the code measures itself: the GPU thread was busy 21 ms a frame in game K's
-// first level, 5 of them in gl_draw (2026-12-01).
+// first level, 5 of them in gl_draw (2026-12-01). The threads register at their start whether it runs or not (a handle kept), so the
+// in-game menu's "Measure CPU" can start it and stop it while the game runs.
 #include <switch.h>
 
 #include <algorithm>
@@ -99,5 +100,12 @@ void start() {
     running = true;
     sampler = std::thread(sample_loop);
     LOG("[prof] sampling the registered threads every 1 ms (anchor %llx)\n", (unsigned long long)(u64)&prof_anchor);
+}
+void stop() {
+    if (!running) return;
+    running = false;
+    sampler.join();
+    report();  // (what it has since the last 10 s)
+    LOG("[prof] stopped\n");
 }
 }  // namespace prof

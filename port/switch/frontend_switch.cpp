@@ -12,8 +12,8 @@
 //
 // Controls: as on a 3DS (Plus = Start, Minus = Select); ZL/ZR as L/R, or as the Circle Pad Pro's when a game reads it; right stick =
 // C-stick. Touch the screen where the bottom screen is drawn. L-stick press: a pointer on the bottom screen (docked play), moved by the
-// left stick, ZR touches; L-stick press again gives the stick back to the game (as Toronja has it). R-stick press: the options menu.
-// + and - held together for 1.5 s close the game cleanly.
+// left stick, ZR touches; L-stick press again gives the stick back to the game (as Toronja has it). R-stick press: the next screen
+// layout (of the ones the menu chose). + and - pressed together: the options menu; held together 6 s, the game closes cleanly.
 #include <switch.h>
 
 #include <pthread.h>
@@ -51,6 +51,7 @@ void start();  // transfer_switch.cpp: the file server
 }
 namespace prof {
 void start();  // prof_switch.cpp: the sampling profiler
+void stop();
 void register_current(const char *name);
 }
 #include "swkbd.h"
@@ -76,10 +77,11 @@ static bool profiling;  // (cfg.profile, for the game's threads as they start)
 bool switch_profiling() { return profiling; }
 void switch_guest_thread_started() {
     pin_to(1);
-    if (profiling) prof::register_current("guest");
+    prof::register_current("guest");  // (always: the menu can start the profiler later)
 }
 
-// sdmc:/3ds-nx/switch.txt, "name = value" lines: read at start, written again when the overlay menu closes (write_config)
+// sdmc:/3ds-nx/switch.txt, "name = value" lines, read at start: settings no menu shows, and where a game's options start before it has
+// its own (launch_switch.cpp keeps those per game, in sdmc:/3ds-nx/launch/<game>.txt; no menu writes switch.txt)
 static struct {
     int res_handheld = 3, res_docked = 4;  // internal resolution, times the 3DS's (1-5): gl_backend.cpp's gl_set_scale
     bool show_fps = false;
@@ -98,6 +100,7 @@ static struct {
     bool textures = true;  // textures = 0|1: texture packs from sdmc:/3ds-nx/textures/<title id>/ (runtime/gpu/texpack.cpp; gl renderer only)
     int texture_mb = 256;  // texture_mb: the texture pack's decoded pictures kept in memory
     bool mods = true;      // mods = 0|1: sdmc:/3ds-nx/mods/<title id>/romfs/ files over the game's (runtime/services/fs.cpp)
+    bool shader_bar = true;  // shader_bar = 0|1: a bar at the bottom while shaders are made during the game (what a stutter then is)
 } cfg;
 static void read_config() {
     FILE *f = fopen("sdmc:/3ds-nx/switch.txt", "r");
@@ -125,6 +128,7 @@ static void read_config() {
         else if (k == "textures") cfg.textures = atoi(val) != 0;
         else if (k == "texture_mb") cfg.texture_mb = std::clamp(atoi(val), 32, 2048);
         else if (k == "mods") cfg.mods = atoi(val) != 0;
+        else if (k == "shader_bar") cfg.shader_bar = atoi(val) != 0;
         else if (k == "worker_cores") {
             cfg.worker_cores.clear();
             for (char *p = strtok(val, ", "); p; p = strtok(nullptr, ", ")) cfg.worker_cores.push_back(std::clamp(atoi(p), 0, 2));
@@ -132,38 +136,16 @@ static void read_config() {
     }
     fclose(f);
 }
-static void write_config() {
-    FILE *f = fopen("sdmc:/3ds-nx/switch.txt", "w");
-    if (!f) return;
-    std::string cores;
-    for (int c : cfg.worker_cores) cores += (cores.empty() ? "" : ",") + std::to_string(c);
-    fprintf(f, "# 3ds-nx settings (the overlay menu, R3 in a game, writes this file again when it closes)\n"
-               "# internal resolution, times the 3DS's (1 to 5), in handheld and docked play\n"
-               "res_handheld = %d\nres_docked = %d\n"
-               "# 1: the frame rate in a corner\nshow_fps = %d\n"
-               "# 1: frame copies the game makes into textures stay on the GPU (fast); 0: through memory (slower, exact)\ngpu_effects = %d\n"
-               "# screen layout: 0 side by side, 1 large top, 2 large bottom, 3 top only\nlayout = %d\n"
-               "# gl: the GPU (OpenGL); soft: the software rasterizer\nrenderer = %s\n"
-               "# 1: a shader the game hasn't used before draws at once with a general one (no stutter), its own made at the next start\n"
-               "# or while this menu is open; 0: compiled on the spot\nuber = %d\n"
-               "# 1: each frame waits for the display before the next is drawn (0: it doesn't, which is faster in 60 fps games)\nvsync = %d\n"
-               "# 1: the game starts at once and its shaders are made meanwhile (a count in a corner); 0: made first, behind a bar\npreload = %d\n"
-               "# vertex programs: 0 on the CPU, 1 on the GPU, 2 on the GPU and each checked once (a diagnosis)\ngpu_vs = %d\n"
-               "# the rasterizer's threads and their cores (the CPU-shaded draws)\ngpu_threads = %d\nworker_cores = %s\n"
-               "# 1: a file server on the network while the game runs (Toronja Transfer's protocol, port 28302: logs, builds, settings)\n"
-               "transfer = %d\n"
-               "# 1: texture packs (Citra/Azahar layout) from sdmc:/3ds-nx/textures/<title id>/; the MB of their pictures kept decoded\n"
-               "textures = %d\ntexture_mb = %d\n"
-               "# 1: files in sdmc:/3ds-nx/mods/<title id>/romfs/ replace the game's own\nmods = %d\n",
-            cfg.res_handheld, cfg.res_docked, (int)cfg.show_fps, (int)cfg.gpu_effects, cfg.layout, cfg.gl ? "gl" : "soft", cfg.uber, cfg.vsync, cfg.preload, cfg.gpu_vs, cfg.gpu_threads,
-            cores.c_str(), cfg.transfer, (int)cfg.textures, cfg.texture_mb, (int)cfg.mods);
-    fclose(f);
-}
 namespace gpu {
 void gl_set_scale(u32 handheld, u32 docked);  // gl_backend.cpp
 void gl_menu_open(bool open);                 // gl_backend.cpp: shaders waiting are made while it's open
 void gl_set_effects(bool on);                 // gl_backend.cpp: frame copies into textures on the GPU, or through memory
+void gl_log_frame();                          // gl_backend.cpp: the next frame's draws into the log
+void gl_precise_position(int how);             // gl_backend.cpp: "precise" on vertex programs' positions (the game's render.txt)
 void gl_reset_caches();                       // gl_backend.cpp: textures, samplers, tables and shaders made again
+void gl_runtime_shaders(u32 *waiting, u32 *made);  // gl_backend.cpp: shaders made during the game: waiting, made so far
+void gl_depth_clamp(bool on);                 // gl_backend.cpp: depth past the near and far planes clamped, not clipped (the menu's)
+void gl_compare_vertex(bool on);              // gl_backend.cpp: each vertex program's GPU result beside the CPU's, in the log
 int gl_test_mode();  // gl_backend.cpp: the test it is running, -1 none
 void gl_preload_progress(u32 *done, u32 *total);  // gl_backend.cpp: the last sessions' shaders made so far, of how many
 }
@@ -377,10 +359,10 @@ static std::atomic<bool> quit_requested{false};  // + and - held: the VBlank loo
 // shared memory: an Atmosphere fatal error at each close with + and - (2026-12-03). That thread stops first (hid_stop, hid_stopped).
 static std::atomic<bool> hid_stop{false}, hid_stopped{false};
 
-// ---------------------------------------------------------------- the overlay: an options menu (R3) and the frame rate
+// ---------------------------------------------------------------- the overlay: an options menu (+ and -) and the frame rate
 // Drawn into a 1280x720 picture of its own, a pixel r | g << 8 | b << 16 | a << 24 (alpha 0: the game shows through), in libnx's console
 // font (16x16, a bit a pixel), and laid over the screens: by gl_backend.cpp's gl_present, or blended into the framebuffer by present_thread.
-// The 3DS has no stick buttons, so L3 (the pointer) and R3 (this menu) are free in every game.
+// The 3DS has no stick buttons, so L3 (the pointer) and R3 (the next layout) are free in every game.
 extern "C" const u8 default_font_bin[];
 static u32 overlay_px[1280 * 720];
 static int ov_x0 = 1280, ov_y0 = 720, ov_x1 = 0, ov_y1 = 0;  // what of it isn't clear
@@ -413,9 +395,40 @@ static constexpr u32 OV_PANEL = 0xd8201810u, OV_TEXT = 0xffe8e8e8u, OV_DIM = 0xf
 static const char *k_layout_names[] = {"Side by side", "Large top", "Large bottom", "Top only"};
 static const char *k_language_names[] = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)",
                                          "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
-enum MenuItem { M_RES_HANDHELD, M_RES_DOCKED, M_FPS, M_LAYOUT, M_EFFECTS, M_VSHADERS, M_RESET, M_LANGUAGE, M_SHARE, M_CLOSE_GAME, M_BACK, M_COUNT };
-static int share_mode;  // share::OFF, NETWORK or WIRELESS (the menu's; off at every start)
+// The menu has three views: the main one, the layouts R3 goes through, and Advanced (options only for a game that misbehaves with the
+// defaults). Every option is the game's own (launch_switch.cpp keeps them in sdmc:/3ds-nx/launch/<game>.txt).
+enum MenuItem {
+    M_RES_HANDHELD, M_RES_DOCKED, M_LAYOUT, M_R3_LAYOUTS, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_ADVANCED, M_RESTORE, M_CLOSE_GAME,
+    M_BACK,
+    M_R3_0, M_R3_1, M_R3_2, M_R3_3,  // a layout each, in or out of R3's turn
+    M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME,
+    M_UP,  // back to the main view
+    M_COUNT
+};
+enum MenuView { V_MAIN, V_LAYOUTS, V_ADVANCED };
+static const std::vector<int> k_view_items[] = {
+    {M_RES_HANDHELD, M_RES_DOCKED, M_LAYOUT, M_R3_LAYOUTS, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_ADVANCED, M_RESTORE, M_CLOSE_GAME,
+     M_BACK},
+    {M_R3_0, M_R3_1, M_R3_2, M_R3_3, M_UP},
+    {M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME, M_UP},
+};
+// what a view says above its rows
+static const std::vector<const char *> k_view_note[] = {
+    {},
+    {"R3 switches the screen layout among the ones", "turned on here (this game's own choice)."},
+    {"Advanced: only for a game that doesn't look or", "run right with the defaults (one not tested yet).",
+     "Change one at a time; Restore default options", "in the main view undoes them all."},
+};
+static int menu_view;     // MenuView
+static int share_mode;    // share::OFF, NETWORK or WIRELESS (the menu's; off at every start)
+static bool frame_asked;  // Advanced's "Log one frame": asked for, until the menu closes
+static bool restore_asked, restored;  // "Restore default options": A pressed once (A again restores); restored since the menu opened
+static unsigned r3_layouts = 15;      // the layouts R3 goes through, a bit each (the game's own)
+static int precise_choice = -1;       // exact vertex depth: -1 the game's own choice, 0 off, 1 on (from the next start)
+static int precise_game = 1, precise_now = 1;  // the game's own choice (its render.txt), and the one this session runs with
+static std::atomic<int> quit_left{0};  // + and - held: seconds left before the game closes (0: not shown)
 
+static int precise_wanted() { return precise_choice < 0 ? precise_game : precise_choice; }
 static std::string menu_value(int item) {
     char b[64];
     switch (item) {
@@ -423,9 +436,24 @@ static std::string menu_value(int item) {
     case M_RES_DOCKED: snprintf(b, sizeof b, "%dx (%dx%d)", cfg.res_docked, 400 * cfg.res_docked, 240 * cfg.res_docked); return b;
     case M_FPS: return cfg.show_fps ? "On" : "Off";
     case M_LAYOUT: return k_layout_names[layout_index.load() % NLAYOUTS];
+    case M_R3_LAYOUTS: {
+        const int n = __builtin_popcount(r3_layouts & 15);
+        snprintf(b, sizeof b, n == 4 ? "All 4  >" : "%d of 4  >", n);
+        return b;
+    }
+    case M_R3_0: case M_R3_1: case M_R3_2: case M_R3_3: return r3_layouts >> (item - M_R3_0) & 1 ? "On" : "Off";
     case M_EFFECTS: return cfg.gpu_effects ? "On" : "Off (slower, exact)";
     case M_VSHADERS: return cfg.gpu_vs ? "GPU" : "CPU (slower)";
-    case M_RESET: return "press A";
+    case M_PRECISE: {
+        std::string s = precise_choice < 0 ? std::string("Game's choice (") + (precise_game ? "On" : "Off") + ")"
+                                           : precise_choice ? "On" : "Off";
+        if ((precise_wanted() != 0) != (precise_now != 0)) s += ", at next start";
+        return s;
+    }
+    case M_SHADER_BAR: return cfg.shader_bar ? "On" : "Off";
+    case M_ADVANCED: return ">";
+    case M_RESTORE: return restore_asked ? "press A again" : restored ? "done" : "press A";
+    case M_LOGFRAME: return frame_asked ? "asked" : "press A";
     case M_SHARE: {
         static const char *k_mode[] = {"Off", "Wi-Fi network", "Local wireless"};
         static const char *k_state[] = {"", " (waiting for toronja-link)", " (connected)", " (couldn't start)"};
@@ -441,11 +469,20 @@ static std::string menu_value(int item) {
     }
 }
 static const char *menu_label(int item) {
-    static const char *k[M_COUNT] = {"Resolution (handheld)", "Resolution (docked)", "Show FPS", "Screen layout", "GPU effects", "Vertex shaders", "Reset GPU caches", "Game language", "Share screens",
-                                     "Close the game", "Back to the game"};
+    static const char *k[M_COUNT] = {"Resolution (handheld)", "Resolution (docked)", "Screen layout", "Layouts on R3", "Show FPS",
+                                     "Shader compile bar", "Game language", "Share screens", "Advanced options", "Restore default options",
+                                     "Close the game", "Back to the game",
+                                     "Side by side", "Large top", "Large bottom", "Top only",
+                                     "GPU effects", "Vertex shaders", "Exact vertex depth", "Log one frame (bug report)",
+                                     "Back"};
     return k[item];
 }
 
+// The shaders made while the game plays (cfg.shader_bar): a bar at the bottom while they are, which is what a stutter then is. deko3d's
+// compile thread has a queue (made of made plus waiting since this burst began); OpenGL makes each on the spot, so its bar shows the
+// count made in this burst and stays a moment after the last. overlay_tick keeps these; the preload's own count (top right) comes first.
+static u32 bar_made, bar_total;   // in this burst: made, and made plus waiting (0: none waiting, a count only)
+static bool bar_shown;
 // the picture, again: the menu if it's open, the frame rate if it's asked for
 static void build_overlay() {
     for (int j = ov_y0; j < ov_y1; j++) memset(&overlay_px[j * 1280 + ov_x0], 0, (ov_x1 - ov_x0) * 4);
@@ -468,43 +505,134 @@ static void build_overlay() {
             ov_text(1280 - tw, 12, b, 0xffe8e8e8u);
         }
     }
-    std::lock_guard<std::mutex> lk(menu_m);
-    if (!menu_open) return;
-    const int w = 760, h = 64 + M_COUNT * 34 + 52, x = (1280 - w) / 2, y = (720 - h) / 2;
-    ov_rect(x, y, w, h, OV_PANEL);
-    ov_rect(x, y, w, 40, OV_BAR);
-    ov_text(x + 20, y + 12, "3ds-nx", OV_TEXT);
-    char title[96];
-    snprintf(title, sizeof title, "%.36s", g_game.name.c_str());
-    ov_text(x + w - 20 - 16 * (int)strlen(title), y + 12, title, OV_DIM);
-    for (int i = 0; i < M_COUNT; i++) {
-        const int ry = y + 56 + i * 34;
-        if (i == menu_sel) ov_rect(x + 8, ry - 6, w - 16, 30, 0xff503818u);
-        ov_text(x + 24, ry, menu_label(i), i == menu_sel ? OV_HI : OV_TEXT);
-        const std::string v = menu_value(i);
-        if (!v.empty()) ov_text(x + w - 24 - 16 * (int)v.size(), ry, v.c_str(), i == menu_sel ? OV_HI : OV_DIM);
+    if (bar_shown) {  // the shaders being made during the game: a bar at the bottom
+        char b[48];
+        if (bar_total) snprintf(b, sizeof b, "Compiling shaders %u/%u", bar_made, bar_total);
+        else snprintf(b, sizeof b, "Compiling shaders: %u", bar_made);
+        const int tw = (int)strlen(b) * 16, bw = 240, w = tw + bw + 48, x = (1280 - w) / 2, y = 720 - 8 - 28;
+        ov_rect(x, y, w, 28, 0xa0000000u);
+        ov_text(x + 12, y + 6, b, 0xffe8e8e8u);
+        const int bx = x + 12 + tw + 24, fill = bar_total ? (int)((u64)bw * std::min(bar_made, bar_total) / bar_total) : bw;
+        ov_rect(bx, y + 10, bw, 8, 0xff404040u);
+        ov_rect(bx, y + 10, fill, 8, bar_total ? 0xff40c0ffu : 0xff808080u);
     }
-    ov_text(x + 24, y + h - 32, "Up/Down choose  Left/Right/A change  B close", OV_DIM);
+    std::lock_guard<std::mutex> lk(menu_m);
+    if (menu_open) {
+        // A row is one line, its label left and its value right, while both fit; else two, the value under the label (a long value
+        // once ran over its label). A value wider than the panel is cut.
+        const int w = 880, pad = 24, max_chars = (w - 2 * pad) / 16;
+        const std::vector<int> &items = k_view_items[menu_view];
+        const std::vector<const char *> &note = k_view_note[menu_view];
+        std::vector<std::string> values;
+        std::vector<int> heights;
+        int h = 56 + (int)note.size() * 20 + (note.empty() ? 0 : 12) + 44;
+        for (int it : items) {
+            std::string v = menu_value(it);
+            if ((int)v.size() > max_chars) v = v.substr(0, max_chars - 1) + "~";
+            const bool two = !v.empty() && 16 * ((int)strlen(menu_label(it)) + 2 + (int)v.size()) > w - 2 * pad;
+            values.push_back(v), heights.push_back(two ? 54 : 34), h += heights.back();
+        }
+        const int x = (1280 - w) / 2, y = std::max(0, (720 - h) / 2);
+        ov_rect(x, y, w, h, OV_PANEL);
+        ov_rect(x, y, w, 40, OV_BAR);
+        static const char *k_view_name[] = {"3ds-nx", "3ds-nx: layouts on R3", "3ds-nx: advanced"};
+        ov_text(x + 20, y + 12, k_view_name[menu_view], OV_TEXT);
+        if (menu_view == V_MAIN) {
+            char title[96];
+            snprintf(title, sizeof title, "%.30s", g_game.name.c_str());
+            ov_text(x + w - 20 - 16 * (int)strlen(title), y + 12, title, OV_DIM);
+        }
+        int ry = y + 56;
+        for (const char *l : note) ov_text(x + pad, ry, l, OV_DIM), ry += 20;
+        if (!note.empty()) ry += 12;
+        for (size_t i = 0; i < items.size(); i++) {
+            const bool sel = (int)i == menu_sel;
+            if (sel) ov_rect(x + 8, ry - 6, w - 16, heights[i] - 4, 0xff503818u);
+            ov_text(x + pad, ry, menu_label(items[i]), sel ? OV_HI : OV_TEXT);
+            const std::string &v = values[i];
+            if (!v.empty()) ov_text(x + w - pad - 16 * (int)v.size(), ry + (heights[i] > 34 ? 20 : 0), v.c_str(), sel ? OV_HI : OV_DIM);
+            ry += heights[i];
+        }
+        ov_text(x + pad, y + h - 32, menu_view == V_MAIN ? "Up/Down choose  Left/Right/A change  B close" : "Up/Down choose  Left/Right/A change  B back",
+                OV_DIM);
+    }
+    if (const int left = quit_left) {  // + and - held: the count before the game closes, over everything
+        char b[64];
+        snprintf(b, sizeof b, "Closing the game in %d s (keep holding + and -)", left);
+        const int w = (int)strlen(b) * 16 + 40, x = (1280 - w) / 2, y = 720 - 120;
+        ov_rect(x, y, w, 44, 0xf0102080u);
+        ov_text(x + 20, y + 14, b, 0xffffffffu);
+    }
 }
 
-static void write_config();  // below
+// the game's options into its own file (launch_switch.cpp's), when the menu closes
+static void save_game_options() {
+    launch::Options o = launch::defaults();
+    o.res_handheld = cfg.res_handheld, o.res_docked = cfg.res_docked, o.layout = cfg.layout, o.show_fps = cfg.show_fps, o.soft = !cfg.gl;
+    o.precise_choice = precise_choice, o.gpu_effects = cfg.gpu_effects, o.gpu_vs = cfg.gpu_vs ? 1 : 0, o.shader_bar = cfg.shader_bar;
+    o.r3_layouts = r3_layouts;
+    launch::save_options(RECOMP_GAME_NAME, o, restored);  // (restored: the renderer and the screen before the game too)
+}
 
-// one press while the menu is open (the hid thread): true when it closed
-static bool menu_input(u64 down) {
+// every option of the game back to its default: what launch::defaults() says, the language the console's
+static void restore_defaults() {
+    const launch::Options d = launch::defaults();
+    cfg.res_handheld = d.res_handheld, cfg.res_docked = d.res_docked;
+    gpu::gl_set_scale(cfg.res_handheld, cfg.res_docked);
+    cfg.layout = d.layout, layout_index = d.layout;
+    cfg.show_fps = d.show_fps, cfg.shader_bar = d.shader_bar;
+    cfg.gpu_effects = d.gpu_effects, gpu::gl_set_effects(cfg.gpu_effects);
+    cfg.gpu_vs = d.gpu_vs;
+    r3_layouts = d.r3_layouts;
+    precise_choice = d.precise_choice;
+    if (g_settings.language != -1) g_settings.language = -1, settings_save();
+}
+
+// one press while the menu is open (the hid thread). toggle: + and - pressed together (they close it too). true when it closed
+static bool menu_input(u64 down, bool toggle) {
     std::lock_guard<std::mutex> lk(menu_m);
+    const std::vector<int> &items = k_view_items[menu_view];
+    const int n = (int)items.size();
     const int step = down & HidNpadButton_Left ? -1 : (down & (HidNpadButton_Right | HidNpadButton_A)) ? 1 : 0;
-    if (down & HidNpadButton_Up) menu_sel = (menu_sel + M_COUNT - 1) % M_COUNT;
-    if (down & HidNpadButton_Down) menu_sel = (menu_sel + 1) % M_COUNT;
-    bool close = (down & (HidNpadButton_B | HidNpadButton_StickR)) != 0;
-    if (step) {
-        switch (menu_sel) {
+    if (down & (HidNpadButton_Up | HidNpadButton_Down)) restore_asked = false;
+    if (down & HidNpadButton_Up) menu_sel = (menu_sel + n - 1) % n;
+    if (down & HidNpadButton_Down) menu_sel = (menu_sel + 1) % n;
+    bool close = toggle;
+    auto go = [&](int view, int sel) { menu_view = view, menu_sel = sel, restore_asked = false; };
+    if ((down & HidNpadButton_B) && !close) {  // B: a view back to the main one, the main one closes
+        if (menu_view == V_MAIN) close = true;
+        else go(V_MAIN, menu_view == V_LAYOUTS ? 3 : 8);  // (the row it was opened from)
+    } else if (step && !close) {
+        const int it = items[menu_sel];
+        switch (it) {
         case M_RES_HANDHELD: cfg.res_handheld = (cfg.res_handheld + step + 4) % 5 + 1; gpu::gl_set_scale(cfg.res_handheld, cfg.res_docked); break;
         case M_RES_DOCKED: cfg.res_docked = (cfg.res_docked + step + 4) % 5 + 1; gpu::gl_set_scale(cfg.res_handheld, cfg.res_docked); break;
         case M_FPS: cfg.show_fps = !cfg.show_fps; break;
         case M_LAYOUT: layout_index = (layout_index + NLAYOUTS + step) % NLAYOUTS; cfg.layout = layout_index; break;
+        case M_R3_LAYOUTS: if (down & (HidNpadButton_A | HidNpadButton_Right)) go(V_LAYOUTS, 0); break;
+        case M_R3_0: case M_R3_1: case M_R3_2: case M_R3_3: {
+            const unsigned bit = 1u << (it - M_R3_0);
+            if ((r3_layouts & ~bit) & 15) r3_layouts ^= bit;  // (one at least stays on)
+            break;
+        }
         case M_VSHADERS: cfg.gpu_vs = cfg.gpu_vs ? 0 : 1; break;  // switch_gpu_vs_mode() reads it at each draw
-        case M_RESET:
-            if (down & HidNpadButton_A) gpu::gl_reset_caches();
+        case M_PRECISE: {  // game's choice, on, off; from the next start (gl_precise_position is read before the first shader)
+            static const int k_order[] = {-1, 1, 0};
+            int at = 0;
+            while (at < 2 && k_order[at] != precise_choice) at++;
+            precise_choice = k_order[(at + step + 3) % 3];
+            break;
+        }
+        case M_SHADER_BAR: cfg.shader_bar = !cfg.shader_bar; break;
+        case M_ADVANCED: if (down & (HidNpadButton_A | HidNpadButton_Right)) go(V_ADVANCED, 0); break;
+        case M_RESTORE:
+            if (down & HidNpadButton_A) {
+                if (restore_asked) restore_defaults(), restored = true, restore_asked = false;
+                else restore_asked = true;
+            }
+            break;
+        case M_LOGFRAME:  // the first frame drawn after the menu closes, every draw of it, in the game's log.txt
+            if (down & HidNpadButton_A) gpu::gl_log_frame(), frame_asked = true;
             break;
         case M_EFFECTS:
             cfg.gpu_effects = !cfg.gpu_effects;
@@ -513,7 +641,7 @@ static bool menu_input(u64 down) {
         case M_LANGUAGE: {  // the console's, then each the game has (its regions'), in turn
             const u32 offered = kernel::cfg_languages();
             int l = g_settings.language;
-            for (int n = 0; n < 13; n++) {
+            for (int k = 0; k < 13; k++) {
                 l += step;
                 if (l < -1) l = 11;
                 if (l > 11) l = -1;
@@ -534,14 +662,20 @@ static bool menu_input(u64 down) {
         case M_BACK:
             if (down & HidNpadButton_A) close = true;
             break;
+        case M_UP:
+            if (down & HidNpadButton_A) go(V_MAIN, menu_view == V_LAYOUTS ? 3 : 8);
+            break;
         }
     }
     if (close) {
         menu_open = false;
-        write_config();
-        LOG("[switch] menu closed: resolution %dx handheld, %dx docked; fps %d; layout %d; gpu effects %d; vertex shaders %s; "
-            "language %d\n", cfg.res_handheld, cfg.res_docked, (int)cfg.show_fps, cfg.layout, (int)cfg.gpu_effects,
-            cfg.gpu_vs ? "GPU" : "CPU", g_settings.language);
+        frame_asked = restore_asked = false;
+        cfg.layout = layout_index;  // (R3's last choice too: the layout shown is the one kept)
+        save_game_options();
+        restored = false;
+        LOG("[switch] menu closed: resolution %dx handheld, %dx docked; fps %d; layout %d (R3 %x); gpu effects %d; vertex shaders %s; "
+            "language %d; exact vertex depth %d; shader bar %d\n", cfg.res_handheld, cfg.res_docked, (int)cfg.show_fps, cfg.layout, r3_layouts,
+            (int)cfg.gpu_effects, cfg.gpu_vs ? "GPU" : "CPU", g_settings.language, precise_choice, (int)cfg.shader_bar);
     }
     overlay_dirty = true;
     return close;
@@ -574,6 +708,24 @@ static bool overlay_tick() {  // true: the overlay's picture changed
         if (running != boosting) {
             boosting = running;
             appletSetCpuBoostMode(running ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
+        }
+        // the shaders made during the game (after the preload): a burst begins with the first made or waiting, and ends a second after
+        // the last, with none waiting
+        static u32 base_made, last_made = ~0u, last_waiting;
+        static u64 last_change, last_drawn;
+        u32 waiting = 0, made = 0;
+        gpu::gl_runtime_shaders(&waiting, &made);
+        if (last_made == ~0u || running) last_made = made, base_made = made;  // (the preload's are its count's)
+        const bool changed = made != last_made || waiting != last_waiting;
+        if (changed) {
+            if (!bar_shown && cfg.shader_bar && !running) base_made = last_made, bar_shown = true;
+            last_made = made, last_waiting = waiting, last_change = g_frame;
+        }
+        if (bar_shown) {
+            bar_made = made - base_made;
+            bar_total = waiting ? bar_made + waiting : 0;
+            if (!cfg.shader_bar || (!waiting && g_frame >= last_change + 60)) bar_shown = false, base_made = made, overlay_dirty = true;
+            else if (changed && g_frame >= last_drawn + 15) last_drawn = g_frame, overlay_dirty = true;
         }
     }
     if (!overlay_dirty.exchange(false)) return false;
@@ -651,7 +803,6 @@ static void hid_thread() {
                 if (abs(ls.x) < 4000 && abs(ls.y) < 4000) ls.x = remote.lx, ls.y = remote.ly;
                 if (abs(rs.x) < 4000 && abs(rs.y) < 4000) rs.x = remote.rx, rs.y = remote.ry;
             }
-            if (share::take_menu_request()) down |= HidNpadButton_StickR;  // (its + and - together: this console's menu, opened or closed)
             if (const int l = share::take_layout_request(); l >= 0) layout_index = l == 1 ? 3 : l == 2 ? 2 : cfg.layout;
             if (const int f = share::take_fps_request(); f >= 0) cfg.show_fps = f != 0, overlay_dirty = true;
             share::set_status(fps_shown, cfg.show_fps, layout_index == 3 ? 1 : layout_index == 2 ? 2 : 0);
@@ -659,32 +810,58 @@ static void hid_thread() {
             if (const int st = share::state(); st != share_state) share_state = st, overlay_dirty = true;  // (the menu shows it)
         }
 
+        // + and - pressed together: the menu, opened or closed. Held together 6 s: the game closes cleanly (frontend_run's end), a count
+        // on screen from the first second. Neither reaches the game while they make the combination: a + or - alone is held back its
+        // first 10 ticks (43 ms, time for the other to come), and both are kept from it until they are let go.
+        constexpr u64 k_pm = HidNpadButton_Plus | HidNpadButton_Minus;
+        constexpr u32 k_tick_hz = 234, k_quit_ticks = 6 * k_tick_hz, k_solo_ticks = 10;
+        static u32 pm_ticks, solo_ticks;
+        static bool pm_before, pm_block;
+        const bool pm = (local_held & k_pm) == k_pm;  // (this console's own: the receiver's comes as a menu request)
+        bool toggle = share::take_menu_request() || (pm && !pm_before);
+        pm_before = pm;
+        if (pm) {
+            pm_block = true;
+            ++pm_ticks;
+            const int left = pm_ticks >= k_tick_hz ? (int)((k_quit_ticks - std::min(pm_ticks, k_quit_ticks) + k_tick_hz - 1) / k_tick_hz) : 0;
+            if (left != quit_left) quit_left = left, overlay_dirty = true;
+            if (pm_ticks == k_quit_ticks && !quit_requested) {
+                LOG("[switch] + and - held 6 s: closing\n");
+                quit_requested = true;
+            }
+        } else {
+            pm_ticks = 0;
+            if (quit_left) quit_left = 0, overlay_dirty = true;
+        }
+        if (!(local_held & k_pm)) pm_block = false;
+        solo_ticks = (local_held & k_pm) && !pm ? solo_ticks + 1 : 0;
+        if (pm_block || (solo_ticks && solo_ticks <= k_solo_ticks)) held &= ~(k_pm & local_held);  // (the receiver's own + and - still pass)
+
         bool in_menu;
         {
             std::lock_guard<std::mutex> lk(menu_m);
             in_menu = menu_open;
-            if (!in_menu && (down & HidNpadButton_StickR)) {
+            if (!in_menu && toggle) {
                 menu_open = in_menu = true;
-                menu_sel = 0;
+                menu_view = V_MAIN, menu_sel = 0, restore_asked = false;
                 overlay_dirty = true;
-                down = 0;
+                down = 0, toggle = false;
             }
         }
         if (in_menu) {  // the game gets nothing meanwhile
-            menu_input(down);
+            menu_input(down, toggle);
             kernel::hid_extra_pad(0, 0, false, false, false);
             kernel::hid_update(0, 0, 0, false, 0, 0);
             continue;
         }
-        // + and - held together for 1.5 s: close the game cleanly (frontend_run's end)
-        static u32 quit_ticks;
-        if ((local_held & HidNpadButton_Plus) && (local_held & HidNpadButton_Minus)) {  // (this console's own: not the receiver's)
-            if (++quit_ticks == 351 && !quit_requested) {
-                LOG("[switch] + and - held: closing\n");
-                quit_requested = true;
-            }
-        } else {
-            quit_ticks = 0;
+        // R3: the next screen layout of the ones the menu's "Layouts on R3" has on (kept when the menu next closes)
+        if (down & HidNpadButton_StickR) {
+            const int l = layout_index;
+            for (int k = 1; k <= NLAYOUTS; k++)
+                if (r3_layouts >> ((l + k) % NLAYOUTS) & 1) {
+                    layout_index = (l + k) % NLAYOUTS;
+                    break;
+                }
         }
 
         const bool z_too = !kernel::extra_pad_connected();
@@ -1121,6 +1298,7 @@ void frontend_run() {
     kernel::frontend_wake();
     for (int i = 0; i < 400 && !(hid_stopped && (gpu_parked || !gl_presents)); i++) svcSleepThread(5000000ull);
     if (gl_presents && !gpu_parked) LOG("[switch] the GPU thread didn't stop in 2 s: closing anyway\n");
+    if (!kernel::stop_for_exit(1000)) LOG("[switch] a thread of the game was still in a host call after 1 s: closing anyway\n");
     LOG("[switch] closed\n");
     fflush(nullptr);
     // The whole process, not just this program: the Homebrew loader would take back a process where the game's threads still run. With
@@ -1168,8 +1346,22 @@ int main(int argc, char **argv) {
 
     // The rasterizer's worker pool: one worker beside the GPU thread (gpu.cpp counts the GPU thread as the first of GPU_THREADS)
     read_config();
+    // The game's own render settings (tools/switch/build_switch.py copies games/<game>/render.txt there): "precise_position = 0" turns
+    // off "precise" on vertex positions (dk_vertex_text.h's dk_precise), for a game whose far-plane clear it clips away. The in-game
+    // menu's Advanced can choose otherwise (its "Exact vertex depth", kept per game, from the next start).
+    int precise_position = 1;  // 0 off, 1 on, 2 exact another way (dk_vertex_text.h's dk_precise)
+    bool precise_from_screen = false;
+    if (FILE *f = fopen((dir + "/render.txt").c_str(), "r")) {
+        char line[128];
+        int v;
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, " precise_position = %d", &v) == 1) precise_position = v < 0 ? 0 : v > 2 ? 1 : v;
+        fclose(f);
+    }
     {  // the screen before the game: settings, and which renderer's NRO starts it (launch_switch.cpp)
-        launch::Options o{cfg.res_handheld, cfg.res_docked, cfg.layout, cfg.show_fps, !cfg.gl};
+        launch::Options o = launch::defaults();  // (switch.txt's, for what the game's own file doesn't have yet)
+        o.res_handheld = cfg.res_handheld, o.res_docked = cfg.res_docked, o.layout = cfg.layout, o.show_fps = cfg.show_fps, o.soft = !cfg.gl;
+        o.precise = precise_position, o.gpu_effects = cfg.gpu_effects, o.gpu_vs = cfg.gpu_vs, o.shader_bar = cfg.shader_bar;
         const launch::Result r = launch::run(RECOMP_GAME_NAME, o, argc, argv);
         boot_stage(r == launch::Result::Start ? "launch screen: start" : r == launch::Result::Leave ? "launch screen: the other renderer" : "launch screen: left");
         if (r == launch::Result::Quit) {
@@ -1177,7 +1369,12 @@ int main(int argc, char **argv) {
             exit(0);
         }
         cfg.res_handheld = o.res_handheld, cfg.res_docked = o.res_docked, cfg.layout = o.layout, cfg.show_fps = o.show_fps, cfg.gl = !o.soft;
-        write_config();  // (the other renderer's NRO reads these at its start too)
+        cfg.gpu_effects = o.gpu_effects, cfg.shader_bar = o.shader_bar;
+        if (o.gpu_vs != (cfg.gpu_vs != 0)) cfg.gpu_vs = o.gpu_vs;  // (switch.txt's 2, checked once, stays while the game says GPU)
+        r3_layouts = o.r3_layouts;  // (the layout it starts in may be one R3 skips: R3 then goes to the next it has)
+        precise_choice = o.precise_choice, precise_game = precise_position;
+        precise_from_screen = o.precise != precise_position;
+        precise_position = precise_now = o.precise;
         if (r == launch::Result::Leave) exit(0);
     }
     setenv("GPU_THREADS", std::to_string(cfg.gpu_threads).c_str(), 0);
@@ -1223,6 +1420,10 @@ int main(int argc, char **argv) {
         LOG("[switch] config: renderer %s, gpu_vs %d, gpu_threads %d, worker_cores %s (sdmc:/3ds-nx/switch.txt)\n", cfg.gl ? "gl" : "soft",
             cfg.gpu_vs, cfg.gpu_threads, cores.c_str());
     }
+    gpu::gl_precise_position(precise_position);
+    LOG("[switch] shader bar: %s; R3 layouts %x\n", cfg.shader_bar ? "on" : "off", r3_layouts);
+    LOG("[switch] exact vertex depth (precise position): %s, %s\n", precise_position == 2 ? "on, another way" : precise_position ? "on" : "off",
+        precise_from_screen ? "chosen in the menu (Advanced)" : "the game's own (render.txt)");
     LOG("[switch] start: settings\n");
     settings_load();
     LOG("[switch] start: services\n");

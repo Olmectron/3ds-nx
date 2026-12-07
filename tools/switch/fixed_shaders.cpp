@@ -107,6 +107,7 @@ int main(int argc, char **argv) {
     bad += put(dir, false, shader_text::overlay_fs, "the menu and frame rate");
     bad += put(dir, false, shader_text::depth_colour_fs, "a depth target as colour: the depth");
     bad += put(dir, false, shader_text::stencil_colour_fs, "a depth target as colour: the stencil");
+    bad += put(dir, false, shader_text::alias_fs, "a colour target from another over the same memory");
     bad += put(dir, false, shader_text::zdepth_fs, "dkgl: depth into a depth image");
     bad += put(dir, false, shader_text::zstencil_bytes_fs, "dkgl: a stencil bit, from bytes");
     bad += put(dir, false, shader_text::zstencil_fs, "dkgl: a stencil bit, from a stencil image");

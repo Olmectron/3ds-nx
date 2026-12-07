@@ -178,6 +178,45 @@ class TtxLink:
         if struct.unpack('<I', self._take(4))[0] != crc:
             raise OSError(f'Toronja Transfer: {remote} came back damaged (CRC differs)')
 
+    def version(self):
+        """the app's version from PING, as a tuple ((1, 2, 0)); (0,) if it doesn't say"""
+        if not hasattr(self, '_version'):
+            self._ask(0, '')
+            self._status()
+            self._take(16)
+            n = struct.unpack('<H', self._take(2))[0]
+            words = self._take(n).decode(errors='replace').split()
+            nums = next((w for w in words if w[:1].isdigit()), '0')
+            self._version = tuple(int(x) for x in nums.split('.') if x.isdigit()) or (0,)
+        return self._version
+
+    def has_ops(self):
+        """RENAME, RMTREE, STAT, COPY, GETAT: Toronja Transfer 1.2.0 and later (an older one hangs up on them)"""
+        return self.version() >= (1, 2)
+
+    def _with_path(self, op, path, other):
+        o = other.encode()
+        self._ask(op, path, struct.pack('<H', len(o)) + o)
+        self._status()
+
+    def rename(self, src, dst):
+        self._with_path(7, src, dst)
+
+    def rmtree(self, path):
+        self._ask(8, path)
+        self._status()
+        return struct.unpack('<I', self._take(4))[0]
+
+    def stat(self, path):
+        """(kind: 0 none, 1 file, 2 folder; size; mtime)"""
+        self._ask(9, path)
+        self._status()
+        return struct.unpack('<BQQ', self._take(17))
+
+    def copy(self, src, dst):
+        self._with_path(10, src, dst)
+        return struct.unpack('<Q', self._take(8))[0]
+
     def close(self):
         try:
             self.s.close()

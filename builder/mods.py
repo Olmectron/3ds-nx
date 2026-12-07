@@ -1,6 +1,6 @@
 """Mods in Luma3DS's layout, applied to a game's unpacked folder before it's recompiled, so a mod's code is recompiled with the game's.
 
-A mod is a folder or a .zip holding luma/titles/<title id>/ (or just that folder's contents) with any of:
+A mod is a folder, a .zip, a .7z or a .rar holding luma/titles/<title id>/ (or just that folder's contents) with any of:
   romfs/        files that replace or add to the game's RomFS, as Luma's LayeredFS does (names match without regard to case, as on the SD card)
   code.bin      the whole code, decompressed; or code.ips / code.bps, a patch to it
   exheader.bin  the extended header, for a mod that changes the code's layout
@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import struct
+import subprocess
+import tempfile
 import zipfile
 import zlib
 
@@ -18,52 +20,166 @@ import dumps
 
 CODE = ('code.bin', 'code.ips', 'code.bps')
 TID = re.compile(r'^[0-9a-f]{16}$')
+ARCHIVES = ('.7z', '.rar')  # read with libarchive's tar (Windows 10's own tar.exe, or bsdtar)
+TEXTURE = re.compile(r'^(tex1_.*\.png|pack\.json)$')  # a Citra/Azahar texture pack's files
 
 
 class ModError(Exception):
     pass
 
 
+def archive_tool():
+    """a tar that reads .7z and .rar (libarchive's): Windows' own, else bsdtar"""
+    if os.name == 'nt':
+        t = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'tar.exe')
+        if os.path.isfile(t):
+            return t
+    t = shutil.which('bsdtar')
+    if t:
+        return t
+    raise ModError('Reading a .7z or .rar needs tar.exe (Windows 10 and later have it) or bsdtar: extract it to a folder and choose that.')
+
+
+def names_in(path):
+    """(the files in a mod: names with '/', an open ZipFile or None, the tar that reads it or None) for a folder, .zip, .7z or .rar"""
+    if os.path.isdir(path):
+        return [os.path.relpath(os.path.join(d, f), path).replace('\\', '/') for d, _, fs in os.walk(path) for f in fs], None, None
+    if zipfile.is_zipfile(path):
+        z = zipfile.ZipFile(path)
+        return [n for n in z.namelist() if not n.endswith('/')], z, None
+    if path.lower().endswith(ARCHIVES):
+        arc = archive_tool()
+        r = subprocess.run([arc, '-tf', path], capture_output=True, text=True, encoding='utf-8', errors='replace')
+        if r.returncode:
+            raise ModError(f'{os.path.basename(path)} could not be read: {(r.stderr or "").strip()[:200]}')
+        return [n.strip().replace('\\', '/') for n in r.stdout.splitlines() if n.strip() and not n.strip().endswith('/')], None, arc
+    raise ModError(f'{os.path.basename(path)} isn\'t a mod: choose its folder, or its .zip, .7z or .rar.')
+
+
+def probe(path):
+    """what a mod is before its game is known: {'tids': title ids (16 hex, lower) its folders name, 'textures': its texture pack's
+    file count, 'built': whether it has parts that are built in (code, exheader, romfs)}"""
+    names, z, _arc = names_in(path)
+    if z:
+        z.close()
+    tids, tex, built = set(), 0, False
+    for n in names:
+        parts = n.split('/')
+        low = [x.lower() for x in parts]
+        tids.update(x for x in low[:-1] if TID.match(x))
+        if TEXTURE.match(low[-1]):
+            tex += 1
+        elif low[-1] in CODE + ('exheader.bin',) or 'romfs' in low[:-1]:
+            built = True
+    return {'tids': sorted(tids), 'textures': tex, 'built': built}
+
+
 class Mod:
-    """The files of one mod for one game: name -> how to open it, names relative to its title folder"""
+    """The files of one mod for one game: name -> how to open it, names relative to its title folder.
+
+    Built in (recompiled with the game): romfs, code, exheader. A mod with several versions of its code patch side by side (one folder
+    for each version of the game, as some ship) is narrowed to the one made for the game's code by pick(), which apply() calls.
+    Put on the card instead (they work there without a rebuild): a texture pack in Citra's layout (load/textures/<title id>/, tex1_*.png
+    and pack.json), in `textures` (path in the pack -> member) for card_files() to place under 3ds-nx/textures/<title id>/."""
     def __init__(self, path, title_id):
-        self.path, self.zip = path, None
-        if os.path.isdir(path):
-            names = [os.path.relpath(os.path.join(d, f), path).replace('\\', '/') for d, _, fs in os.walk(path) for f in fs]
-        elif zipfile.is_zipfile(path):
-            self.zip = zipfile.ZipFile(path)
-            names = [n for n in self.zip.namelist() if not n.endswith('/')]
-        else:
-            raise ModError(f'{os.path.basename(path)} isn\'t a mod: choose its folder or its .zip.')
+        self.path, self.tmp = path, None
+        names, self.zip, self.arc = names_in(path)
+        self.title_id = title_id
         tid = '%016x' % title_id
-        roots = {p.lower(): p for n in names for p in self._prefixes(n) if TID.match(p.lower().rsplit('/', 1)[-1])}
-        if tid in {r.rsplit('/', 1)[-1] for r in roots}:
-            root = next(v for k, v in roots.items() if k.rsplit('/', 1)[-1] == tid)
-        elif roots:
-            others = sorted({r.rsplit('/', 1)[-1].upper() for r in roots})
-            raise ModError(f'This mod is for {", ".join(others)}, not this game ({tid.upper()}): it may be for another region or edition.')
-        else:  # the title folder's contents, or a folder holding them: where code.* or romfs/ sits
-            found = set()
-            for n in names:
-                parts = n.split('/')
-                low = [x.lower() for x in parts]
-                if low[-1] in CODE + ('exheader.bin',):
-                    found.add('/'.join(parts[:-1]))
-                if 'romfs' in low[:-1]:
-                    found.add('/'.join(parts[:low.index('romfs')]))
-            root = min(found, key=len) if found else None
-            if root is None:
-                if any(n.lower().endswith('.3gx') for n in names):
-                    raise ModError('This mod is a Luma plugin (.3gx). Plugins change the game in memory while it runs, which a recompiled game '
-                                   'never reads, so it can\'t be built in.')
-                raise ModError('No mod files in there: a mod has a romfs folder, code.bin, code.ips or code.bps (luma/titles/<title id>/).')
+        # a texture pack: the files under this game's <title id> folder, or under pack.json's folder
+        self.textures = {}
+        tex = [n for n in names if TEXTURE.match(n.rsplit('/', 1)[-1].lower())]
+        other_tex = set()
+        for n in tex:
+            parts = n.split('/')
+            low = [x.lower() for x in parts]
+            ids = [i for i, x in enumerate(low[:-1]) if TID.match(x)]
+            if ids:
+                if low[ids[-1]] != tid:
+                    other_tex.add(low[ids[-1]].upper())
+                    continue
+                root = '/'.join(parts[:ids[-1] + 1])
+            else:
+                packs = [m.rsplit('/', 1)[0] if '/' in m else '' for m in tex if m.lower().endswith('pack.json')]
+                root = min((r for r in packs if n.startswith(r + '/' if r else '')), key=len, default='/'.join(parts[:-1]))
+            self.textures[n[len(root) + 1:] if root else n] = n
+        rest = [n for n in names if not TEXTURE.match(n.rsplit('/', 1)[-1].lower())]
+        # what is built in: luma/titles/<title id>/, or a folder holding its contents (code.*, exheader.bin, romfs/)
+        roots = {p.lower(): p for n in rest for p in self._prefixes(n) if TID.match(p.lower().rsplit('/', 1)[-1])}
+        if roots:
+            mine = [v for k, v in roots.items() if k.rsplit('/', 1)[-1] == tid]
+            if not mine and not self.textures:
+                others = sorted({r.rsplit('/', 1)[-1].upper() for r in roots} | other_tex)
+                raise ModError(f'This mod is for {", ".join(others)}, not this game ({tid.upper()}): it may be for another region or edition.')
+            rest = [n for n in rest if any(n.startswith(m + '/') for m in mine)]
+        found = set()
+        for n in rest:
+            parts = n.split('/')
+            low = [x.lower() for x in parts]
+            if low[-1] in CODE + ('exheader.bin',):
+                found.add('/'.join(parts[:-1]))
+            if 'romfs' in low[:-1]:
+                found.add('/'.join(parts[:low.index('romfs')]))
+        # several roots, none inside another: versions of the same mod (v100/, v110/...); else the shallowest is the mod
+        tops = sorted(found, key=len)
+        if tops and not any(b.startswith(a + '/') or not a for i, a in enumerate(tops) for b in tops[i + 1:]) and len(tops) > 1:
+            self.variants = tops
+        else:
+            self.variants = tops[:1]
+        if not self.variants and not self.textures:
+            if any(n.lower().endswith('.3gx') for n in names):
+                raise ModError('This mod is a Luma plugin (.3gx). Plugins change the game in memory while it runs, which a recompiled game '
+                               'never reads, so it can\'t be built in.')
+            if other_tex:
+                raise ModError(f'This texture pack is for {", ".join(sorted(other_tex))}, not this game ({tid.upper()}).')
+            raise ModError('No mod files in there: a mod has a romfs folder, code.bin, code.ips or code.bps (luma/titles/<title id>/), '
+                           'or a texture pack\'s tex1_*.png files.')
+        self.names = rest
+        self.use(self.variants[0] if self.variants else None)
+
+    def use(self, root):
+        """the built-in part from one of the mod's versions (root: its folder in the mod; None: none)"""
+        self.root = root
+        if root is None:
+            self.files, self.romfs, self.code, self.exheader = {}, {}, None, None
+            return
         prefix = (root + '/') if root else ''
-        self.files = {n[len(prefix):]: n for n in names if n.startswith(prefix)}
+        self.files = {n[len(prefix):]: n for n in self.names if n.startswith(prefix)}
         self.romfs = {k[len('romfs/'):]: v for k, v in self.files.items() if k.lower().startswith('romfs/')}
         self.code = next((v for k, v in self.files.items() if k.lower() in CODE), None)  # member names, as open() takes them
         self.exheader = next((v for k, v in self.files.items() if k.lower() == 'exheader.bin'), None)
-        if not (self.romfs or self.code or self.exheader):
-            raise ModError('The mod\'s folder for this game is empty.')
+
+    def pick(self, code):
+        """of several versions, the one made for this code (a code.bps says which code it patches; a folder named for Citra is
+        the emulator's copy). Returns its folder."""
+        if len(self.variants) < 2:
+            return self.root
+        fits = []
+        for v in self.variants:
+            self.use(v)
+            if self.code and self.code.lower().endswith('.bps'):
+                if struct.unpack('<I', self.read(self.code)[-12:-8])[0] == zlib.crc32(code):
+                    fits.append(v)
+        if not fits:
+            self.use(self.variants[0])
+            raise ModError(f'{os.path.basename(self.path)} has {len(self.variants)} versions ({", ".join(self.variants[:6])}) and none is '
+                           'a code.bps made for this game\'s code: choose the folder of the one for your version of the game.')
+        best = min(fits, key=lambda v: ('citra' in v.lower(), len(v)))
+        self.use(best)
+        return best
+
+    def card_files(self):
+        """[(member, path on the card)]: what goes to the card, not into the build"""
+        return [(m, f'3ds-nx/textures/{self.title_id:016X}/{rel}') for rel, m in sorted(self.textures.items())]
+
+    def kinds(self):
+        """what the mod holds, in words: ([built in], [to the card])"""
+        built = ([f'RomFS: {len(self.romfs)} files'] if self.romfs else []) + ([self.code.rsplit('/', 1)[-1]] if self.code else []) + \
+                (['exheader'] if self.exheader else [])
+        if len(self.variants) > 1:
+            built.append(f'{len(self.variants)} versions, the one for the game\'s code is chosen')
+        card = [f'texture pack: {len(self.textures)} files -> 3ds-nx/textures/{self.title_id:016X}'] if self.textures else []
+        return built, card
 
     @staticmethod
     def _prefixes(name):
@@ -73,12 +189,23 @@ class Mod:
     def close(self):
         if self.zip:
             self.zip.close()
+        if self.tmp:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            self.tmp = None
+
+    def _local(self, name):
+        if self.arc and not self.tmp:  # a .7z or .rar: unpacked once, the first time a file is read
+            self.tmp = tempfile.mkdtemp(prefix='3ds-nx-mod-')
+            r = subprocess.run([self.arc, '-xf', self.path, '-C', self.tmp], capture_output=True, text=True, errors='replace')
+            if r.returncode:
+                raise ModError(f'{os.path.basename(self.path)} could not be unpacked: {(r.stderr or "").strip()[:200]}')
+        return os.path.join(self.tmp if self.arc else self.path, name)
 
     def open(self, name):
-        return self.zip.open(name) if self.zip else open(os.path.join(self.path, name), 'rb')
+        return self.zip.open(name) if self.zip else open(self._local(name), 'rb')
 
     def size(self, name):
-        return self.zip.getinfo(name).file_size if self.zip else os.path.getsize(os.path.join(self.path, name))
+        return self.zip.getinfo(name).file_size if self.zip else os.path.getsize(self._local(name))
 
     def read(self, name):
         with self.open(name) as f:
@@ -87,6 +214,35 @@ class Mod:
     def changes_code(self):
         """code, or CRO modules (the code most of some games is in): either way the code finders must look again"""
         return bool(self.code or self.exheader or any(n.lower().endswith(('.cro', '.crs')) for n in self.romfs))
+
+
+def code_ranges(code, base, lo, hi):
+    """ARM code a patch added in [lo, hi) (where the data code set grew): [(addr, size)]. A 256-byte piece is code when at least 40%
+    of its non-zero words are unconditional ARM instructions (data - pointers, small numbers, text, tables - almost never starts with
+    0xE); pieces up to 1 KB apart are one run (literal pools and branch tables sit among the code); a run ends at its last return or
+    unconditional branch. Thumb code isn't found this way."""
+    def ends(w):  # bx lr; pop {..., pc}; ldr pc, [sp], #4; b
+        return w == 0xE12FFF1E or w & 0xFFFF8000 == 0xE8BD8000 or w == 0xE49DF004 or w & 0xFF000000 == 0xEA000000
+    word = lambda x: struct.unpack_from('<I', code, x - base)[0] if x - base + 4 <= len(code) else 0
+    pieces = []
+    for a in range(lo & ~0xFF, hi, 0x100):
+        nz = [w for w in (word(x) for x in range(max(a, lo), min(a + 0x100, hi), 4)) if w]
+        if len(nz) >= 8 and sum(1 for w in nz if w >> 28 == 0xE) >= 0.4 * len(nz):
+            pieces.append(max(a, lo))
+    runs = []
+    for a in pieces:
+        if runs and a - runs[-1][1] <= 0x400:
+            runs[-1][1] = min(a + 0x100, hi)
+        else:
+            runs.append([a, min(a + 0x100, hi)])
+    out = []
+    for s, e in runs:
+        xs = range(s, min(e + 0x100, hi), 4)
+        first = next((x for x in xs if word(x)), None)
+        last = max((x for x in xs if ends(word(x))), default=None)
+        if first is not None and last is not None and last >= first:
+            out.append((first, last + 4 - first))
+    return out
 
 
 # ---------------------------------------------------------------- code patches
@@ -345,13 +501,32 @@ def apply(mods, game_dir, log=print):
     code_path = os.path.join(game_dir, 'code.bin')
     ex_path = os.path.join(game_dir, 'exheader.bin')
     replaced = {}
+    # what goes to the card rather than into the build (texture packs): <game>/card/, laid out on the card by build_switch.py
+    card = os.path.join(game_dir, 'card')
+    shutil.rmtree(card, ignore_errors=True)
     for mod in mods:
+        for member, dest in mod.card_files():
+            out = os.path.join(card, *dest.split('/'))
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with mod.open(member) as src, open(out, 'wb') as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        if mod.textures:
+            log(f'mod {os.path.basename(mod.path)}: texture pack, {len(mod.textures)} files for the card (3ds-nx/textures/{mod.title_id:016X})')
+    old_data = None
+    if os.path.exists(os.path.join(game_dir, 'info.json')):
+        old_data = json.load(open(os.path.join(game_dir, 'info.json')))['data']
+    for mod in mods:
+        if len(mod.variants) > 1:
+            v = mod.pick(open(code_path, 'rb').read())
+            log(f'mod {os.path.basename(mod.path)}: its version in {v} is the one for this code')
         if mod.exheader:
             ex = bytearray(open(ex_path, 'rb').read())
             new = mod.read(mod.exheader)
             if len(new) not in (0x400, 0x800):
                 raise ModError(f'{os.path.basename(mod.path)}: exheader.bin should be 1 or 2 KB, not {len(new)} bytes.')
-            ex[:len(new)] = new
+            # only its code set info (the layout of text, rodata and data): the rest - program id, save data id, the kernel's
+            # rights - stays the game's, as a mod made from another region's copy would otherwise make this one another title
+            ex[0x10:0x40] = new[0x10:0x40]
             open(ex_path, 'wb').write(ex)
         if mod.code:
             code = open(code_path, 'rb').read()
@@ -368,6 +543,14 @@ def apply(mods, game_dir, log=print):
         code = open(code_path, 'rb').read()
         if len(code) < (info['text']['pages'] + info['rodata']['pages']) * 0x1000 + info['data']['size']:
             raise ModError('The modded code is shorter than its header says: the mod may need its own exheader.bin, or it\'s for another version.')
+        # code a patch put where the data grew (it runs from there): recompiled too (3dsrecomp's image.py, "extra_texts")
+        if old_data and info['data']['size'] > old_data['size']:
+            d0 = info['data']['addr']
+            found = code_ranges(code, info['text']['addr'], d0 + old_data['size'], d0 + info['data']['size'])
+            if found:
+                info['extra_texts'] = [{'addr': a, 'size': n} for a, n in found]
+                log('mods: code added in the data segment, recompiled with the game: ' +
+                    ', '.join(f'{a:08x}..{a + n:08x}' for a, n in found))
         json.dump(info, open(os.path.join(game_dir, 'info.json'), 'w'), indent=1)
     if not replaced:
         return 0

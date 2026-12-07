@@ -8,9 +8,12 @@ tools/switch/gui.py (the classic Tkinter window) and tools/switch/gui_material.p
 It also runs one step of a build on its own, so a window can run it as a process it can stop:
 
     python tools/switch/gui_core.py extract <dump> <games/name> [--update U] [--dlc D] [--mod M ...] [--keys <3DS key folder>]
+    python tools/switch/gui_core.py cardmods <games/name> --mod M ...
 
 extracts a dump (decrypting it first with your own 3DS's keys if it's encrypted, builder/decrypt.py), adds its update and DLC
-(builder/dumps.py) and puts mods in (builder/mods.py), as the PC builder does.
+(builder/dumps.py) and puts mods in (builder/mods.py), as the PC builder does: a mod's code, exheader and RomFS go into the build; a
+texture pack goes to games/<name>/card/, which build_switch.py copies onto the card (3ds-nx/textures/<title id>/). cardmods does only that
+second part, for a game already extracted.
 
 Your console's prod.keys go to ~/.3ds-nx/prod.keys and are only ever read by hacBrewPack: nothing here prints or copies them elsewhere."""
 import base64
@@ -29,6 +32,7 @@ import webbrowser
 import zipfile
 import zlib
 
+VERSION = '0.5.0'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
@@ -40,6 +44,15 @@ BUILD_SWITCH = os.path.join(HERE, 'build_switch.py')
 DUMP_EXTS = ('.3ds', '.cci', '.cia', '.cxi', '.app')
 SHARE_EXT = '.3dsnx-shaders'
 TTX_PORT = 28302
+
+# the language of the messages below: 'en' or 'es'. gui_material sets it from its m_lang setting; the steps it runs as processes
+# (extract, cardmods) get it through THREEDS_NX_LANG (build_env)
+LANG = 'es' if os.environ.get('THREEDS_NX_LANG') == 'es' else 'en'
+
+
+def tr(en, es):
+    """a message in the window's language: English, or Spanish when LANG is 'es'"""
+    return es if LANG == 'es' else en
 
 DKP_PACKAGES = 'switch-dev switch-mesa switch-libdrm_nouveau switch-glad'
 LINKS = {
@@ -78,14 +91,14 @@ def default_settings():
         'target': 'Switch',  # the classic window's choice of console
         'backend': 'OpenGL',  # the classic window's renderer
         # the Material window's (m_*: kept apart from the classic window's own)
-        'm_source': '', 'm_name': '', 'm_update': '', 'm_dlc': '', 'm_mod': '',
+        'm_source': '', 'm_name': '', 'm_update': '', 'm_dlc': '', 'm_mod': '', 'm_mods': [], 'm_dest': '',
         'm_target': 'switch', 'm_backend': 'both', 'm_shaders': True,
         'm_jobs': os.cpu_count() or 4, 'm_gen': '', 'm_opt': '-O2', 'm_title': '', 'm_icon': '', 'm_version': '0.1.0',
         'm_work': '', 'm_no_gen': False, 'm_entries': False, 'm_reextract': False,
         'm_link': 'sd', 'm_sd': '', 'm_ttx_host': '192.168.1.2', 'm_ttx_port': str(TTX_PORT),
         'm_ready': '', 'm_nsp': True,
         'm_games': os.path.join(ROOT, 'games'), 'm_3ds_keys': os.path.join(os.path.expanduser('~'), '.3ds'),
-        'm_theme': 'system', 'm_lang': 'es', 'm_log_open': False,
+        'm_theme': 'system', 'm_lang': 'en', 'm_log_open': False,
     }
 
 
@@ -96,6 +109,8 @@ def load_settings():
             s.update(json.load(f))
     except (OSError, ValueError):
         pass
+    if not s.get('m_lang_picked'):  # (every save wrote m_lang 'es' with the rest before the window had a language choice: not a choice)
+        s['m_lang'] = 'en'
     return s
 
 
@@ -130,45 +145,65 @@ def check_items(s):
     exe = '.exe' if WIN else ''
     items = []
     py_ok = sys.version_info >= (3, 10)
-    items.append(('Python 3.10 o más nuevo', 'todo', py_ok, sys.version.split()[0], [('Descargar Python', ('url', LINKS['python']))]))
+    items.append((tr('Python 3.10 or newer', 'Python 3.10 o más nuevo'), tr('everything', 'todo'), py_ok, sys.version.split()[0],
+                  [(tr('Download Python', 'Descargar Python'), ('url', LINKS['python']))]))
     gcc = dkp_path(s, 'devkitA64', 'bin', 'aarch64-none-elf-gcc' + exe)
-    dkp_fix = [('Descargar e instalar devkitPro', ('devkitpro',)), ('Página de devkitPro', ('url', LINKS['devkitpro']))]
-    items.append(('devkitPro (devkitA64)', 'compilar', os.path.isfile(gcc), gcc, dkp_fix))
+    dkp_fix = [(tr('Download and install devkitPro', 'Descargar e instalar devkitPro'), ('devkitpro',)),
+               (tr('devkitPro page', 'Página de devkitPro'), ('url', LINKS['devkitpro']))]
+    build, missing = tr('building', 'compilar'), tr('missing: ', 'falta: ')
+    items.append(('devkitPro (devkitA64)', build, os.path.isfile(gcc), gcc, dkp_fix))
     need = [dkp_path(s, 'libnx', 'lib', 'libnx.a'), dkp_path(s, 'tools', 'bin', 'elf2nro' + exe), dkp_path(s, 'tools', 'bin', 'nacptool' + exe)]
     miss = [p for p in need if not os.path.isfile(p)]
-    pkg_fix = [('Instalar paquetes de Switch', ('pacman',))]
-    items.append(('libnx y switch-tools', 'compilar', not miss, 'falta: ' + ', '.join(os.path.basename(m) for m in miss) if miss else 'ok',
-                  pkg_fix))
+    pkg_fix = [(tr('Install the Switch packages', 'Instalar paquetes de Switch'), ('pacman',))]
+    items.append((tr('libnx and switch-tools', 'libnx y switch-tools'), build, not miss,
+                  missing + ', '.join(os.path.basename(m) for m in miss) if miss else 'ok', pkg_fix))
     libs = ['libEGL.a', 'libglapi.a', 'libdrm_nouveau.a', 'libglad.a']
     miss = [l for l in libs if not os.path.isfile(dkp_path(s, 'portlibs', 'switch', 'lib', l))]
-    items.append(('switch-mesa, libdrm_nouveau, glad (OpenGL)', 'compilar', not miss, 'falta: ' + ', '.join(miss) if miss else 'ok', pkg_fix))
+    items.append(('switch-mesa, libdrm_nouveau, glad (OpenGL)', build, not miss, missing + ', '.join(miss) if miss else 'ok', pkg_fix))
     # the Switch 2's devkit, beside devkitPro's: libounce (libnx's place) and OunceVK (OpenGL)
     need2 = [dkp_path(s, 'libounce', 'lib', 'libnx.a'), dkp_path(s, 'libounce', 'switch2_rules'), dkp_path(s, 'portlibs', 'switch2', 'lib', 'libEGL.a')]
     miss2 = [p for p in need2 if not os.path.isfile(p)]
-    items.append(('ounce-devkit (opcional)', 'el NRO de Switch 2', not miss2,
-                  'falta: ' + ', '.join(os.path.basename(m) for m in miss2) if miss2 else 'ok',
-                  [('Instalar (libounce, OunceVK)', ('ounce',)), ('Página', ('url', LINKS['ounce']))]))
+    opt, page, pick_file = tr(' (optional)', ' (opcional)'), tr('Page', 'Página'), tr('Choose file…', 'Elegir archivo…')
+    items.append(('ounce-devkit' + opt, tr('the Switch 2 NRO', 'el NRO de Switch 2'), not miss2,
+                  missing + ', '.join(os.path.basename(m) for m in miss2) if miss2 else 'ok',
+                  [(tr('Install (libounce, OunceVK)', 'Instalar (libounce, OunceVK)'), ('ounce',)), (page, ('url', LINKS['ounce']))]))
     try:
         import PIL  # noqa: F401
         pil = True
     except ImportError:
         pil = False
-    items.append(('Pillow (opcional)', 'el ícono del juego', pil, 'ok' if pil else 'sin él, el ícono por defecto',
-                  [('Instalar con pip', ('pip', 'pillow'))]))
-    items.append(('hacBrewPack (opcional)', 'el NSP', os.path.isfile(s['hacbrewpack']), s['hacbrewpack'],
-                  [('Descargar', ('hacbrewpack',)), ('Elegir archivo…', ('pick_file', 'hacbrewpack')),
-                   ('Página', ('url', LINKS['hacbrewpack']))]))
+    nsp, download = tr('the NSP', 'el NSP'), tr('Download', 'Descargar')
+    items.append(('Pillow' + opt, tr("the game's icon", 'el ícono del juego'), pil,
+                  'ok' if pil else tr('without it, the default icon', 'sin él, el ícono por defecto'),
+                  [(tr('Install with pip', 'Instalar con pip'), ('pip', 'pillow'))]))
+    items.append(('hacBrewPack' + opt, nsp, os.path.isfile(s['hacbrewpack']), s['hacbrewpack'],
+                  [(download, ('hacbrewpack',)), (pick_file, ('pick_file', 'hacbrewpack')),
+                   (page, ('url', LINKS['hacbrewpack']))]))
     hbl = os.path.isfile(os.path.join(s['hbloader'], 'source', 'main.c'))
-    items.append(('nx-hbloader (opcional)', 'el NSP', hbl, s['hbloader'],
-                  [('Descargar', ('hbloader',)), ('Elegir carpeta…', ('pick_dir', 'hbloader')), ('Página', ('url', LINKS['hbloader']))]))
-    items.append(('prod.keys de tu consola (opcional)', 'el NSP', os.path.isfile(s['keys']), s['keys'],
-                  [('Traer de la consola por FTP', ('keys_ftp',)), ('Elegir archivo…', ('pick_file', 'keys')),
+    items.append(('nx-hbloader' + opt, nsp, hbl, s['hbloader'],
+                  [(download, ('hbloader',)), (tr('Choose folder…', 'Elegir carpeta…'), ('pick_dir', 'hbloader')),
+                   (page, ('url', LINKS['hbloader']))]))
+    items.append((tr("Your console's prod.keys", 'prod.keys de tu consola') + opt, nsp, os.path.isfile(s['keys']), s['keys'],
+                  [(tr('Get from the console by FTP', 'Traer de la consola por FTP'), ('keys_ftp',)), (pick_file, ('pick_file', 'keys')),
                    ('Lockpick_RCM', ('url', LINKS['lockpick']))]))
     have = sorted(f[:-6] for f in os.listdir(ARCHIVES) if f.endswith('.romfs')) if os.path.isdir(ARCHIVES) else []
-    items.append(('Archivos de sistema del 3DS (opcional)', 'los juegos que usan la fuente o los Mii', bool(have),
-                  f'{len(have)} importados' if have else 'la fuente compartida y los Mii: de tu 3DS (GodMode9: CTRNAND/title/0004009b)',
-                  [('Importar desde carpeta…', ('sysarc',)), ('Cómo sacarlos (GodMode9)', ('url', LINKS['sysfiles']))]))
+    items.append((tr('3DS system files', 'Archivos de sistema del 3DS') + opt,
+                  tr('games that use the shared font or Miis', 'los juegos que usan la fuente o los Mii'), bool(have),
+                  tr(f'{len(have)} imported', f'{len(have)} importados') if have else
+                  tr('the shared font and Mii data: from your 3DS (GodMode9: CTRNAND/title/0004009b)',
+                     'la fuente compartida y los Mii: de tu 3DS (GodMode9: CTRNAND/title/0004009b)'),
+                  [(tr('Import from folder…', 'Importar desde carpeta…'), ('sysarc',)),
+                   (tr('How to get them (GodMode9)', 'Cómo sacarlos (GodMode9)'), ('url', LINKS['sysfiles']))]))
     return items
+
+
+def is_optional(name):
+    """a requirement's name marked optional (in either language)"""
+    return name.endswith((' (optional)', ' (opcional)'))
+
+
+def requirement_label(name):
+    return name.rsplit(' (', 1)[0] if is_optional(name) else name
 
 
 def open_dkp_console(s, cmd):
@@ -176,11 +211,13 @@ def open_dkp_console(s, cmd):
     Returns a line for the log."""
     bash = dkp_path(s, 'msys2', 'usr', 'bin', 'bash.exe' if WIN else 'bash')
     if WIN and os.path.isfile(bash):
-        subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {cmd}; echo; read -p "Listo. Enter para cerrar"'],
+        done = tr('Done. Press Enter to close', 'Listo. Enter para cerrar')
+        subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {cmd}; echo; read -p "{done}"'],
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
-        return f'Se abrió una consola con: {cmd}\nCuando termine, pulsa «Volver a revisar».\n'
+        return tr(f'A console opened with: {cmd}\nWhen it finishes, press "Check again".\n',
+                  f'Se abrió una consola con: {cmd}\nCuando termine, pulsa «Volver a revisar».\n')
     if not WIN:
-        return f'En una terminal:  {cmd}\n'
+        return tr(f'In a terminal:  {cmd}\n', f'En una terminal:  {cmd}\n')
     return None  # no devkitPro yet: its installer brings the shell
 
 
@@ -205,7 +242,7 @@ def fetch(url, dest, status=None):
             f.write(b)
             got += len(b)
             if total and status:
-                status(f'descargando {os.path.basename(dest)}: {got * 100 // total}%')
+                status(tr('downloading', 'descargando') + f' {os.path.basename(dest)}: {got * 100 // total}%')
     if status:
         status('')
     return dest
@@ -223,7 +260,8 @@ def latest_asset(repo, pick):
 
 def get_devkitpro(log, status=None):
     if not WIN:
-        log('En Linux/macOS: sigue ' + LINKS['devkitpro'] + ' (pacman de devkitPro), luego instala los paquetes.\n')
+        log(tr(f"On Linux/macOS: follow {LINKS['devkitpro']} (devkitPro's pacman), then install the packages.\n",
+               f"En Linux/macOS: sigue {LINKS['devkitpro']} (pacman de devkitPro), luego instala los paquetes.\n"))
         webbrowser.open(LINKS['devkitpro'])
         return
     url, name = latest_asset('devkitPro/installer', lambda n: n.endswith('.exe'))
@@ -231,8 +269,10 @@ def get_devkitpro(log, status=None):
         webbrowser.open(LINKS['devkitpro_installer'])
         return
     exe = fetch(url, os.path.join(tempfile.gettempdir(), name), status)
-    log(f'Abriendo el instalador de devkitPro ({name}). Marca «Switch Development» al elegir componentes.\n'
-        'Al terminar, pulsa «Instalar paquetes de Switch» y luego «Volver a revisar».\n')
+    log(tr(f'Opening the devkitPro installer ({name}). Tick "Switch Development" when choosing components.\n'
+           'When it finishes, press "Install the Switch packages", then "Check again".\n',
+           f'Abriendo el instalador de devkitPro ({name}). Marca «Switch Development» al elegir componentes.\n'
+           'Al terminar, pulsa «Instalar paquetes de Switch» y luego «Volver a revisar».\n'))
     os.startfile(exe)
 
 
@@ -240,7 +280,8 @@ def get_hacbrewpack(log, status=None):
     """returns where hacbrewpack landed, or None"""
     url, name = latest_asset('The-4n/hacBrewPack', lambda n: n.endswith('.zip') and ('win' in n or 'exe' in n or 'hacbrewpack' in n))
     if not url:
-        log('No encontré una descarga de hacBrewPack para Windows: se abre su página.\n')
+        log(tr('No hacBrewPack download for Windows found: opening its page.\n',
+               'No encontré una descarga de hacBrewPack para Windows: se abre su página.\n'))
         webbrowser.open(LINKS['hacbrewpack'])
         return None
     os.makedirs(NXTOOLS, exist_ok=True)
@@ -248,13 +289,13 @@ def get_hacbrewpack(log, status=None):
     with zipfile.ZipFile(z) as zf:
         exes = [n for n in zf.namelist() if os.path.basename(n).lower() in ('hacbrewpack.exe', 'hacbrewpack')]
         if not exes:
-            log('El zip no trae hacbrewpack.exe: se abre su página.\n')
+            log(tr('The zip has no hacbrewpack.exe: opening its page.\n', 'El zip no trae hacbrewpack.exe: se abre su página.\n'))
             webbrowser.open(LINKS['hacbrewpack'])
             return None
         dest = os.path.join(NXTOOLS, os.path.basename(exes[0]))
         with zf.open(exes[0]) as src, open(dest, 'wb') as f:
             shutil.copyfileobj(src, f)
-    log(f'hacBrewPack en {dest}\n')
+    log(tr(f'hacBrewPack in {dest}\n', f'hacBrewPack en {dest}\n'))
     return dest
 
 
@@ -269,7 +310,7 @@ def get_hbloader(log, status=None):
         top = zf.namelist()[0].split('/')[0]
         zf.extractall(NXTOOLS)
     os.replace(os.path.join(NXTOOLS, top), dest)
-    log(f'nx-hbloader en {dest}\n')
+    log(tr(f'nx-hbloader in {dest}\n', f'nx-hbloader en {dest}\n'))
     return dest
 
 
@@ -292,19 +333,23 @@ def get_keys(s, log):
         os.makedirs(os.path.dirname(s['keys']) or HOME, exist_ok=True)
         with open(s['keys'], 'wb') as f:
             f.write(buf.getvalue())
-        log(f'prod.keys traídas de {p} a {s["keys"]} (solo las lee hacBrewPack; no se copian a ningún otro lado)\n')
+        log(tr(f'prod.keys copied from {p} to {s["keys"]} (only hacBrewPack reads them; they are not copied anywhere else)\n',
+               f'prod.keys traídas de {p} a {s["keys"]} (solo las lee hacBrewPack; no se copian a ningún otro lado)\n'))
         ftp.quit()
         return True
     ftp.quit()
-    log('No encontré prod.keys en la consola: corre Lockpick_RCM en ella (las deja en sdmc:/switch/prod.keys).\n')
+    log(tr('No prod.keys found on the console: run Lockpick_RCM on it (it leaves them in sdmc:/switch/prod.keys).\n',
+           'No encontré prod.keys en la consola: corre Lockpick_RCM en ella (las deja en sdmc:/switch/prod.keys).\n'))
     return False
 
 
 def import_archives(src, log):
     import dumps  # the PC builder's importer: NCCH contents (.app), their RomFS, or <title id>.romfs files
     got = dumps.import_system_archives(src, ARCHIVES, tempfile.mkdtemp(prefix='3ds-nx-sysarc-'))
-    log(f'Archivos de sistema importados: {len(got)} ({", ".join(got) or "ninguno: revisa la carpeta"}) en {ARCHIVES}\n'
-        'Vuelve a compilar los juegos y envíalos: se copian con cada juego.\n')
+    log(tr(f'System files imported: {len(got)} ({", ".join(got) or "none: check the folder"}) in {ARCHIVES}\n'
+           'Build the games again and send them: the files go with each game.\n',
+           f'Archivos de sistema importados: {len(got)} ({", ".join(got) or "ninguno: revisa la carpeta"}) en {ARCHIVES}\n'
+           'Vuelve a compilar los juegos y envíalos: se copian con cada juego.\n'))
     return got
 
 
@@ -362,7 +407,8 @@ def game_info(path, keys_folder=None):
                     out['name'], out['publisher'] = smdh_names(data)
                     out['icon'] = base64.b64encode(png_bytes(dumps.smdh_icon(data))).decode()
             if not out['extracted']:
-                out['error'] = 'Esta carpeta no tiene code.bin: no es un juego extraído (games/<nombre>).'
+                out['error'] = tr('This folder has no code.bin: it is not an extracted game (games/<name>).',
+                                  'Esta carpeta no tiene code.bin: no es un juego extraído (games/<nombre>).')
             return out
         if keys_folder:
             import decrypt
@@ -501,7 +547,8 @@ def ready_folder(work, name, target='switch'):
 
 
 def build_env(s):
-    return dict(os.environ, DEVKITPRO=s['devkitpro'], RECOMP_CRO_BASE='0x1C000000', PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
+    return dict(os.environ, DEVKITPRO=s['devkitpro'], RECOMP_CRO_BASE='0x1C000000', PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8',
+                THREEDS_NX_LANG=LANG)
 
 
 class BuildProgress:
@@ -580,14 +627,21 @@ def removable_drives():
 
 
 def link_target(kind, s):
-    """the place console_link.open_link takes for a connection: 'I:', 'ftp://h:p' or 'ttx://h:p'"""
+    """the place console_link.open_link takes for a connection: 'I:', 'ftp://h:p', 'ttx://h:p', or a local folder (kind 'folder': the
+    card's folders laid out there, to copy onto a card later)"""
+    if kind == 'folder':
+        dest = (s.get('m_dest') or '').strip()
+        if not dest:
+            raise RuntimeError(tr('choose the local folder', 'elige la carpeta local'))
+        os.makedirs(dest, exist_ok=True)
+        return dest
     if kind == 'ftp':
         return f'ftp://{s["ftp_host"].strip()}:{str(s["ftp_port"]).strip() or 5000}'
     if kind == 'ttx':
         return f'ttx://{s["m_ttx_host"].strip()}:{str(s["m_ttx_port"]).strip() or TTX_PORT}'
     sd = (s.get('m_sd') or '').strip()
     if not sd:
-        raise RuntimeError('elige la tarjeta SD (o una carpeta)')
+        raise RuntimeError(tr('choose the SD card (or a folder)', 'elige la tarjeta SD (o una carpeta)'))
     return sd.rstrip('\\/') if len(sd.rstrip('\\/')) == 2 else sd
 
 
@@ -652,16 +706,16 @@ def test_link(link):
     import console_link
     if isinstance(link, console_link.CardLink):
         if not os.path.isdir(link.root):
-            raise RuntimeError(f'{link.root} no existe')
+            raise RuntimeError(tr(f'{link.root} does not exist', f'{link.root} no existe'))
         names = os.listdir(link.root)
         free = shutil.disk_usage(link.root).free
-        tail = ' (ya tiene la carpeta 3ds-nx)' if '3ds-nx' in names else ''
-        return f'{link.root}: {size_text(free)} libres{tail}'
+        tail = tr(' (it has the 3ds-nx folder already)', ' (ya tiene la carpeta 3ds-nx)') if '3ds-nx' in names else ''
+        return tr(f'{link.root}: {size_text(free)} free{tail}', f'{link.root}: {size_text(free)} libres{tail}')
     if isinstance(link, console_link.TtxLink):
         free, total, name = ttx_ping(link)
-        return f'{name}: {size_text(free)} libres de {size_text(total)}'
+        return tr(f'{name}: {size_text(free)} free of {size_text(total)}', f'{name}: {size_text(free)} libres de {size_text(total)}')
     names = [n for n, _d in list_dir(link, '/')]
-    return 'FTP: ' + (', '.join(names[:8]) or 'conectado')
+    return 'FTP: ' + (', '.join(names[:8]) or tr('connected', 'conectado'))
 
 
 def cache_titles(link):
@@ -767,6 +821,84 @@ def open_folder(path):
 
 
 # ---------------------------------------------------------------- extract: a dump (and its update, DLC and mods) into games/<name>
+MOD_EXTS = ['zip', '7z', 'rar']
+
+
+def mod_summary(path, title_id):
+    """what a mod holds for a game, for the window: {'ok', 'error', 'built': [...], 'card': [...]} in words. title_id: hex text"""
+    import mods
+    out = {'ok': False, 'error': '', 'built': [], 'card': []}
+    try:
+        m = mods.Mod(path, int(title_id, 16))
+    except (mods.ModError, OSError, ValueError) as e:
+        out['error'] = str(e)
+        return out
+    try:
+        if m.romfs:
+            out['built'].append(tr(f'RomFS: {len(m.romfs)} files', f'RomFS: {len(m.romfs)} archivos'))
+        if m.code:
+            out['built'].append(m.code.rsplit('/', 1)[-1])
+        if m.exheader:
+            out['built'].append('exheader')
+        if len(m.variants) > 1:
+            out['built'].append(tr(f'{len(m.variants)} versions: the one made for your game is used',
+                                   f'{len(m.variants)} versiones: se usa la hecha para tu juego'))
+        if m.textures:
+            out['card'].append(tr(f'texture pack: {len(m.textures)} files → 3ds-nx/textures/{m.title_id:016X}',
+                                  f'texture pack: {len(m.textures)} archivos → 3ds-nx/textures/{m.title_id:016X}'))
+        out['ok'] = True
+    finally:
+        m.close()
+    return out
+
+
+def mods_marker(game_dir, name='mods.txt'):
+    """the mods the game's folder was extracted with (mods.txt, gui_core extract writes it: a rebuild with others extracts again), or
+    whose card part it has (card_mods.txt, from cardmods)"""
+    try:
+        return [l for l in open(os.path.join(game_dir, name), encoding='utf-8').read().splitlines() if l]
+    except OSError:
+        return []
+
+
+def cardmods_argv(game_dir, mods_list, python=None):
+    argv = [python or sys.executable, '-u', os.path.abspath(__file__), 'cardmods', game_dir]
+    for m in mods_list:
+        argv += ['--mod', m]
+    return argv
+
+
+def cmd_cardmods(a):
+    """the card's part of mods (texture packs) into an already extracted game's card/ folder; what they'd build in needs the dump"""
+    import mods
+    try:
+        info = json.load(open(os.path.join(a.game, 'info.json'), encoding='utf-8'))
+        tid = int(info['program_id'], 16)
+        card = os.path.join(a.game, 'card')
+        shutil.rmtree(card, ignore_errors=True)
+        with open(os.path.join(a.game, 'card_mods.txt'), 'w', encoding='utf-8', newline='') as f:
+            f.writelines(p + chr(10) for p in a.mod)
+        for p in a.mod:
+            m = mods.Mod(p, tid)
+            try:
+                if m.code or m.exheader or m.romfs:
+                    print(os.path.basename(p) + tr(": the part that is built in (code, exheader, RomFS) needs the game's dump; skipped",
+                                                   ': lo que se compila dentro (código, exheader, RomFS) necesita el dump del juego; se omite'),
+                          flush=True)
+                for member, dest in m.card_files():
+                    out = os.path.join(card, *dest.split('/'))
+                    os.makedirs(os.path.dirname(out), exist_ok=True)
+                    with m.open(member) as src, open(out, 'wb') as dst:
+                        shutil.copyfileobj(src, dst, 1 << 20)
+                if m.textures:
+                    print(tr(f'{os.path.basename(p)}: texture pack, {len(m.textures)} files for the card',
+                             f'{os.path.basename(p)}: texture pack, {len(m.textures)} archivos para la tarjeta'), flush=True)
+            finally:
+                m.close()
+    except (mods.ModError, OSError, ValueError, KeyError) as e:
+        sys.exit(f'*** {e}')
+
+
 def cmd_extract(a):
     import decrypt
     import dumps
@@ -781,19 +913,24 @@ def extract(a, decrypt, dumps, mods):
     decrypt.use_keys(a.keys)
     game = dumps.Dump(a.dump)
     if game.kind not in ('game', 'demo'):
-        sys.exit(f'{os.path.basename(a.dump)}: es {"una actualización" if game.kind == "update" else "DLC" if game.kind == "dlc" else "otra cosa"}, '
-                 'no el juego. Elige el juego primero.')
+        sys.exit(tr(f'{os.path.basename(a.dump)}: this is {"an update" if game.kind == "update" else "DLC" if game.kind == "dlc" else "something else"}, '
+                    'not the game. Choose the game first.',
+                    f'{os.path.basename(a.dump)}: es {"una actualización" if game.kind == "update" else "DLC" if game.kind == "dlc" else "otra cosa"}, '
+                    'no el juego. Elige el juego primero.'))
     extras = []
     for path, kind in ((a.update, 'update'), (a.dlc, 'dlc')):
         if path:
             d = dumps.Dump(path)
             if d.kind != kind or d.unique != game.unique:
-                sys.exit(f'{os.path.basename(path)} no es {"la actualización" if kind == "update" else "el DLC"} de este juego.')
+                sys.exit(tr(f'{os.path.basename(path)} is not {"the update" if kind == "update" else "the DLC"} of this game.',
+                            f'{os.path.basename(path)} no es {"la actualización" if kind == "update" else "el DLC"} de este juego.'))
             extras.append(d)
     encrypted = [d for d in [game] + extras if d.encrypted()]
     if encrypted and not decrypt.have_keys(a.keys):
-        sys.exit(f'{os.path.basename(encrypted[0].path)} está cifrado: pon boot9.bin y seeddb.bin de tu 3DS en {a.keys or decrypt.KEYS_DEFAULT} '
-                 '(o descífralo antes con GodMode9).')
+        sys.exit(tr(f'{os.path.basename(encrypted[0].path)} is encrypted: put boot9.bin and seeddb.bin from your 3DS in '
+                    f'{a.keys or decrypt.KEYS_DEFAULT} (or decrypt it first with GodMode9).',
+                    f'{os.path.basename(encrypted[0].path)} está cifrado: pon boot9.bin y seeddb.bin de tu 3DS en {a.keys or decrypt.KEYS_DEFAULT} '
+                    '(o descífralo antes con GodMode9).'))
     mod_list = [mods.Mod(p, game.title_id) for p in a.mod]
     update = next((d for d in extras if d.kind == 'update'), None)
     dlc = next((d for d in extras if d.kind == 'dlc'), None)
@@ -807,7 +944,7 @@ def extract(a, decrypt, dumps, mods):
         if os.path.isfile(p) and (f.endswith(('.bin', '.romfs')) or f.startswith('dlc_') or f == 'info.json'):
             os.remove(p)
     try:
-        print(f'{game.title_id:016X}: extrayendo en {game_dir}', flush=True)
+        print(tr(f'{game.title_id:016X}: extracting into {game_dir}', f'{game.title_id:016X}: extrayendo en {game_dir}'), flush=True)
         plain = {d: dumps.Dump(decrypt.to_plain(d.path, os.path.join(tmp, d.kind), d.kind)) if d.encrypted() and d.kind != 'dlc' else d
                  for d in [game] + extras}
         sources = {}
@@ -822,21 +959,25 @@ def extract(a, decrypt, dumps, mods):
                     last[0] = pct // 10
                     print(f'  {what}: {pct}%', flush=True)
             return f
-        dumps.extract_program(plain[game], game_dir, prog('el juego'))
+        dumps.extract_program(plain[game], game_dir, prog(tr('the game', 'el juego')))
         last[0] = -1
         if update:
-            info = dumps.add_update(update, plain[update], game_dir, prog('la actualización'))
-            print(f'actualización v{update.version}: su código corre como {info["program_id"]}', flush=True)
+            info = dumps.add_update(update, plain[update], game_dir, prog(tr('the update', 'la actualización')))
+            print(tr(f'update v{update.version}: its code runs as {info["program_id"]}',
+                     f'actualización v{update.version}: su código corre como {info["program_id"]}'), flush=True)
         if dlc:
-            print(f'DLC: {dumps.add_dlc(dlc, sources, game_dir, prog("el DLC"))} contenidos', flush=True)
+            n = dumps.add_dlc(dlc, sources, game_dir, prog(tr('the DLC', 'el DLC')))
+            print(tr(f'DLC: {n} contents', f'DLC: {n} contenidos'), flush=True)
         mods.apply(mod_list, game_dir, lambda t: print(t, flush=True))
         for m in mod_list:
             m.close()
+        with open(os.path.join(game_dir, 'mods.txt'), 'w', encoding='utf-8', newline='') as f:
+            f.write(''.join(p + '\n' for p in a.mod))
     finally:
         for d in [game] + extras:
             d.f.close()
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f'extraído: {game_dir}', flush=True)
+    print(tr(f'extracted: {game_dir}', f'extraído: {game_dir}'), flush=True)
 
 
 def main():
@@ -850,12 +991,17 @@ def main():
     e.add_argument('--dlc')
     e.add_argument('--mod', action='append', default=[])
     e.add_argument('--keys', help='boot9.bin and seeddb.bin from your own 3DS (default ~/.3ds), for encrypted dumps')
+    c = sub.add_parser('cardmods', help="the card's part of mods (texture packs) for an already extracted game")
+    c.add_argument('game', help='games/<name>')
+    c.add_argument('--mod', action='append', default=[])
     a = ap.parse_args()
     for s in (sys.stdout, sys.stderr):
         if s:
             s.reconfigure(errors='backslashreplace')
     if a.cmd == 'extract':
         cmd_extract(a)
+    elif a.cmd == 'cardmods':
+        cmd_cardmods(a)
 
 
 if __name__ == '__main__':

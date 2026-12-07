@@ -5,9 +5,11 @@ the console (the SD card in this PC, FTP, or Toronja Transfer), and sharing a ga
 
     python tools/switch/gui_material.py                      the window (3ds-nx.bat starts it)
     python tools/switch/gui_material.py --dry-run [opts]     print the build's command lines from the saved settings, build nothing
-    python tools/switch/gui_material.py --screenshot <section> <out.png>
+    python tools/switch/gui_material.py --screenshot <section> <out.png> [--lang en|es]
                                                              open at a section with example state, save the window as a PNG, exit
-                                                             (sections: inicio juego consola shaders ajustes ayuda)
+                                                             (sections: inicio juego consola texturas shaders ajustes ayuda)
+
+English by default; Spanish is chosen in Settings (Language / Idioma), and the window changes language right away.
 
 Settings are kept in ~/.3ds-nx/gui.json (shared with the classic window; this one's keys start with m_). Needs flet==0.28.3."""
 import argparse
@@ -21,10 +23,211 @@ sys.path.insert(0, HERE)
 import gui_core as core  # noqa: E402
 
 SEED = '#00796B'  # a deep teal: the seed every Material colour of the window is made from
-SECTIONS = ('inicio', 'juego', 'consola', 'shaders', 'ajustes', 'ayuda')
+SECTIONS = ('inicio', 'juego', 'consola', 'texturas', 'shaders', 'ajustes', 'ayuda')
 
-# ---------------------------------------------------------------- every word the window shows (an 'en' table can go beside 'es')
-STRINGS = {'es': {
+# ---------------------------------------------------------------- every word the window shows, in English and in Spanish
+STRINGS = {'en': {
+    'app_title': '3ds-nx',
+    'app_tagline': 'Your 3DS games, as homebrew for Switch and Switch 2',
+    'nav_inicio': 'Home', 'nav_juego': 'Game', 'nav_consola': 'Console', 'nav_shaders': 'Shaders', 'nav_ajustes': 'Settings',
+    'nav_ayuda': 'Help',
+    'theme_toggle': 'Change theme (system, light, dark)',
+    # status panel
+    'idle': 'Ready to start.',
+    'idle_detail': 'Check the requirements, choose your game and build it.',
+    'cancel': 'Cancel', 'cancelling': 'Cancelling…',
+    'log_show': 'Show log', 'log_hide': 'Hide log', 'log_clear': 'Clear the log', 'log_copy': 'Copy the log',
+    'log_copied': 'Log copied.',
+    'done': 'Done.', 'done_took': 'Took {took}.', 'failed': 'Could not finish: {what}.', 'failed_detail': 'See the log for what happened.',
+    'cancelled': 'Cancelled.', 'cancelled_detail': '"{what}" was stopped.',
+    'busy': 'Wait for the running task to finish (or cancel it).',
+    'step_error': '*** {what}: ended with an error ({code})',
+    # home / requirements
+    'home_welcome': 'Welcome to 3ds-nx',
+    'home_intro': ('Turns your own 3DS dumps into native Switch homebrew (NRO) by static recompilation. '
+                   'Three steps: check what is needed here, build your game and send it to the console.'),
+    'home_go_game': 'Build a game', 'home_go_console': 'Send to the console',
+    'req_title': 'Requirements', 'req_sub': 'Optional items are only needed for what their row says.',
+    'req_recheck': 'Check again', 'req_devkitpro': 'devkitPro in',
+    'req_all_ok': 'Everything needed to build is installed.',
+    'req_missing': 'Something required is missing: use the button on its row, then "Check again".',
+    'req_for': 'for {use}', 'req_optional': 'Optional',
+    'req_dump_note': 'The dump can be encrypted if you have boot9.bin and seeddb.bin from your 3DS (Settings); if not, decrypt it first with GodMode9.',
+    'req_decrypt_page': 'Dump decryptor',
+    'req_ok_count': '{ok} of {n} ready',
+    'ounce_confirm_title': 'Install ounce-devkit',
+    'ounce_confirm': ('This downloads and runs the ounce-devkit installer (github.com/ouncebrew/ounce-devkit): it adds its package '
+                      'repository and signing key to devkitPro\'s pacman, and installs libounce, ouncevk and libkaihen.\n\nContinue?'),
+    'continue': 'Continue', 'close': 'Close', 'ok': 'OK',
+    'need_dkp_first': 'Install devkitPro first: its installer brings the console for the packages.',
+    'sysarc_pick': 'The 0004009b folder GodMode9 copied from your 3DS (or Azahar\'s user folder)',
+    'sysarc_task': 'System files', 'installing': 'Installing {what}',
+    # game
+    'game_title': 'Build a game', 'game_sub': 'Your own dump, or a game already extracted in games/<name>.',
+    'game_card': 'Your game', 'game_card_sub': 'Its name and icon come from the dump itself.',
+    'game_pick_dump': 'Choose dump…', 'game_pick_folder': 'Choose extracted folder…',
+    'game_none': 'No game chosen', 'game_none_hint': 'A .3ds, .cci, .cia, .cxi or .app of your own, or a games/<name> folder.',
+    'game_reading': 'Reading the game…',
+    'game_short': 'Short name', 'game_short_hint': 'lowercase, digits or _',
+    'game_kind_dump': 'Dump', 'game_kind_folder': 'Extracted folder', 'game_encrypted': 'Encrypted', 'game_extracted': 'Already extracted',
+    'extras_title': 'Update, DLC and mods',
+    'extras_folder_note': ('To add an update, DLC or mods that are built in, choose the game\'s dump (it is extracted again with '
+                           'them). With an extracted folder only what goes to the card (texture packs) can be added.'),
+    'extra_update': 'Update', 'extra_dlc': 'DLC', 'extra_mod': 'Mods',
+    'extra_found': 'Found in the same folder', 'extra_found_dlc': 'Found in the same folder',
+    'extra_none_update': 'None in the game\'s folder', 'extra_none_dlc': 'None in the game\'s folder',
+    'extra_pick': 'Choose…', 'extra_remove': 'Remove',
+    'mod_none': ('No mods. A folder, .zip, .7z or .rar: a Luma one (luma/titles/<title id>/: romfs, code.ips/.bps, exheader), which is '
+                 'built into the port, or a texture pack (load/textures/<title id>/), which is copied to the card at the end.'),
+    'mod_some': '{n} mod(s), in list order (each one on top of the one before)',
+    'mod_zip': 'Archive…', 'mod_folder': 'Folder…',
+    'mod_built': 'Built in: {what}', 'mod_card': 'Copied to the card at the end: {what}',
+    'mod_built_needs_dump': 'Built in ({what}): needs the game\'s dump, skipped with an extracted folder',
+    'mod_reading': 'Reading the mod…', 'mod_bad': 'Can\'t be used: {why}', 'mod_need_game': 'Choose the game first',
+    'step_cardmods': 'Prepare the mods for the card',
+    'target_title': 'Console', 'target_switch': 'Switch (original)', 'target_switch2': 'Switch 2',
+    'target_switch_desc': 'Switch, Switch Lite and OLED: OpenGL or deko3d.',
+    'target_switch2_desc': 'Needs ounce-devkit (Home). The NRO is named <name>-switch2.nro; the Switch 2 uses OpenGL.',
+    'renderer_title': 'Renderer',
+    'renderer_both': 'Both (recommended): choose at start',
+    'renderer_both_desc': 'Builds both. Before the game, a screen lets you switch between them.',
+    'renderer_both_short': 'Both',
+    'renderer_dk': 'Fastest (deko3d)',
+    'renderer_dk_desc': 'The highest frame rate. Newer: a few games may still show small glitches.',
+    'renderer_gl': 'Most stable (OpenGL)',
+    'renderer_gl_desc': 'Slower, but the most tested.',
+    'renderer_s2_note': 'On Switch 2 the game uses OpenGL: deko3d is for the original Switch only.',
+    'shaders_title': 'Shaders',
+    'shaders_switch': 'Compile shaders on this PC (recommended)',
+    'shaders_desc': ('The first time for a game takes several minutes; after that only what changed is compiled. Even so, the first play '
+                     'may compile a few on the console (short stutters, once).'),
+    'shaders_gl_note': 'deko3d only: OpenGL compiles its shaders on the console.',
+    'adv_title': 'Advanced', 'adv_sub': 'Threads, generated code, optimization, title, icon and work folder',
+    'adv_jobs': 'Build threads: {n}', 'adv_gen': 'Generated C code', 'adv_gen_auto': 'Automatic (gen_mixed)',
+    'adv_opt': 'Optimization', 'adv_title_f': 'Title in the Homebrew Menu', 'adv_title_hint': 'the game\'s own if left empty',
+    'adv_icon': 'Icon (JPEG or PNG, fitted to 256×256)', 'adv_icon_hint': 'the game\'s own if left empty',
+    'adv_work': 'Work folder', 'adv_work_hint': 'build_switch/ (or THREEDS_NX_WORK) if left empty: a short path',
+    'adv_no_gen': 'Don\'t recompile to C', 'adv_no_gen_desc': 'uses the existing C even if the entries change (--no-gen)',
+    'adv_entries': 'Find entries again', 'adv_entries_desc': 'find_entries.py and cro_entries.py before building',
+    'adv_reextract': 'Extract the dump again', 'adv_reextract_desc': 'even if games/<name> already has code.bin',
+    'build': 'Build', 'build_cmd': 'Show command', 'build_cmd_title': 'What will run',
+    'build_need_game': 'Choose your game first.', 'build_bad_name': 'Enter a short name: lowercase, digits or _ (for example mygame).',
+    'build_need_dkp': 'devkitPro is missing: check it in Home.',
+    'build_what': 'Build {name}',
+    'step_extract': 'Extract', 'step_entries': 'Entries', 'step_cro': 'CRO entries', 'step_build': 'Build', 'step_gl': 'OpenGL',
+    'step_dk': 'deko3d', 'step_nsp': 'NSP forwarder', 'step_send': 'Send', 'step_export': 'Export', 'step_import': 'Import',
+    'phase_gen': 'Recompiling the game to C', 'phase_runtime': 'Building the runtime', 'phase_game': 'Building the game code',
+    'phase_link': 'Making the NRO', 'phase_shaders': 'Compiling the shaders', 'phase_ready': 'Preparing the folder for the SD',
+    'phase_extract': 'Extracting the dump', 'phase_entries': 'Finding entries',
+    'ready_title': 'Ready for the card', 'ready_desc': 'Paste the switch and 3ds-nx folders from here onto the root of the SD, or send them from here.',
+    'ready_open': 'Open folder', 'ready_copy': 'Copy to the SD…', 'ready_send': 'Send to the console…', 'ready_nsp': 'NSP forwarder',
+    'ready_shaders': '{n} game shaders compiled',
+    'nsp_missing': 'The NSP needs: {what}. Get it in Home.',
+    'copy_sd_title': 'Copy to the SD card', 'copy_sd_drive': 'Card', 'copy_sd_none': 'No SD cards found: choose a folder.',
+    'copy_sd_go': 'Copy', 'pick_folder': 'Choose folder…',
+    # console
+    'console_title': 'Send to the console', 'console_sub': 'The SD card in this PC, FTP, Toronja Transfer or a local folder.',
+    'conn_title': 'Connection', 'conn_sd': 'SD card', 'conn_ftp': 'FTP', 'conn_ttx': 'Toronja Transfer', 'conn_folder': 'Local folder',
+    'conn_folder_desc': ('Any folder on this PC: the port goes there with the card\'s folders (switch/3ds-nx/ with the NRO, '
+                         '3ds-nx/games/, 3ds-nx/textures/, 3ds-nx/nsp/...), ready to copy onto the card\'s root whenever you like.'),
+    'conn_folder_pick': 'Choose folder…', 'conn_folder_none': 'No folder chosen',
+    'conn_sd_desc': 'The console\'s card in a reader on this PC: the fastest.',
+    'conn_ftp_desc': 'ftpd or sys-ftpd open on the console (port 5000 by default).',
+    'conn_ttx_desc': ('The Toronja Transfer app on the console (or a game with "transfer = 1" in switch.txt): the fastest over the network, '
+                      'a single TCP stream with CRC.'),
+    'conn_drive': 'SD card', 'conn_refresh': 'Look for cards', 'conn_host': 'Console IP', 'conn_port': 'Port',
+    'conn_test': 'Test connection', 'conn_testing': 'Testing the connection', 'conn_ok': 'Connected: {what}', 'conn_fail': 'No connection: {why}',
+    'conn_no_drives': 'No SD cards connected',
+    'conn_ftpd_page': 'ftpd (page)',
+    'send_title': 'Send a port', 'send_folder': 'Folder ready for the card', 'send_folder_hint': '<work>/<name>/sd, the one "Build" leaves',
+    'send_nsp': 'Include the NSP forwarder if there is one', 'send_go': 'Send port', 'send_what': 'Send {name}',
+    'send_need_folder': 'Choose the ready folder (the one "Build" leaves).',
+    'send_progress': '{file} · {done} of {total}', 'send_done': '{n} files, {size}: sent to {where}.',
+    'send_finish': 'On the console: Homebrew Menu (open a game holding R to run it as an application) or the installed NSP.',
+    'gamelog_title': 'The game on the console', 'gamelog_tid': 'Title ID', 'gamelog_read': 'Read the game\'s log',
+    'gamelog_desc': 'sdmc:/3ds-nx/saves/<title id>/log.txt, the last 200 lines, into the log.',
+    'gamelog_need_tid': 'Enter the title ID (16 hex digits).',
+    # shaders
+    'sh_title': 'Shaders', 'sh_sub': 'Share them between your consoles: what one compiled, the other doesn\'t have to compile.',
+    'sh_note': ('Only between your own consoles: the vertex shaders are translations of the game\'s own code. '
+                'Everyone makes their own with their copy of the game.'),
+    'sh_export_title': 'Export from a console', 'sh_export_desc': 'A game\'s shaders (from its /3ds-nx/cache/<title id> folder) into a .3dsnx-shaders file.',
+    'sh_game': 'Game', 'sh_tid': 'Title ID', 'sh_scan': 'Look on the console', 'sh_scan_found': '{n} games with shaders on the console.',
+    'sh_scan_none': 'The console has no shaders for any game yet.',
+    'sh_export': 'Export…', 'sh_import_title': 'Import to a console',
+    'sh_import_desc': 'A .3dsnx-shaders file, added to what the game already has (close the game first).',
+    'sh_file': '.3dsnx-shaders file', 'sh_import': 'Import', 'sh_need_file': 'Choose the .3dsnx-shaders file.',
+    'sh_sync_title': 'Compile the new shaders (deko3d)',
+    'sh_sync_desc': ('The ones the game asked for on the console and didn\'t have yet: they are fetched, compiled here and sent back. '
+                     'The next time you open the game it uses them. By SD card or FTP.'),
+    'sh_sync': 'Compile the new ones', 'sh_sync_ttx': 'Not with Toronja Transfer: choose SD card or FTP.',
+    'sh_unknown': 'Unknown game',
+    'sh_deko_only': ('deko3d only, and only between Switch 1 consoles: Switch 2 ports have no deko3d renderer, and these shaders are '
+                     'compiled for the Switch 1\'s GPU. OpenGL keeps its own cache, which is not shared.'),
+    'sh_count': '{n} shaders', 'sh_file_info': 'For {game} ({tid}): {n} shaders.',
+    'sh_file_bad': 'This is not a shader file from 3ds-nx: {err}', 'sh_target': 'Add them to',
+    'sh_target_note': 'Another region of the same game can take them too: pick it here.',
+    # texture packs
+    'nav_texturas': 'Textures',
+    'tx_title': 'Texture mods', 'tx_sub': 'Citra or Azahar texture packs: sent once, then turned on or off without building again.',
+    'tx_note': ('The packs you send are kept in the card\'s 3ds-nx-mods folder. Turning one on moves it to '
+                '3ds-nx/textures/<title id>, where the game reads it; one active pack per game (turning on another sends the previous one back '
+                'to 3ds-nx-mods). They show with the OpenGL (GPU) renderer. Close the game before changing them.'),
+    'tx_add_title': 'Add a pack', 'tx_add_desc': 'A .zip, .7z or .rar, or its already unpacked folder.',
+    'tx_pick_file': 'Archive…', 'tx_pick_dir': 'Folder…', 'tx_pick_title': 'Choose the texture pack',
+    'tx_none': 'No pack chosen.', 'tx_reading': 'Checking the mod…',
+    'tx_found': 'It is for: {name}', 'tx_found_many': 'It has textures for several games: choose the one you want.',
+    'tx_ask_game': 'It doesn\'t say which game it is for: choose the game you want it on.',
+    'tx_game': 'Game', 'tx_tid': 'Title ID', 'tx_name': 'Pack name', 'tx_count': '{n} textures',
+    'tx_no_textures': 'This mod has no textures.',
+    'tx_code_title': 'This mod changes the game\'s code or data',
+    'tx_code': ('That part (code.bin/.ips/.bps, exheader or romfs) can\'t be applied from here: it has to go in when the port is made, because '
+                'the game\'s code is already recompiled. Add it to the build and build the game again.'),
+    'tx_code_also': 'Its textures can still be sent from here.',
+    'tx_add_build': 'Add to the build', 'tx_added_build': 'Added to the mods in "Build a game".',
+    'tx_added_other': 'Added to the mods in "Build a game"; choose the game {tid} there before building.',
+    'tx_activate_after': 'Turn it on when done',
+    'tx_send': 'Send to the console', 'tx_need_pack': 'Choose a pack with textures first.', 'tx_need_tid': 'Choose the game (or enter its title ID).',
+    'tx_console_title': 'On the console', 'tx_console_desc': 'The stored packs and the active one for each game.',
+    'tx_read': 'Read the console', 'tx_empty': 'No packs on the console yet.', 'tx_not_read': 'Press "Read the console" to see its packs.',
+    'tx_active': 'Active', 'tx_by_hand': 'put there by hand', 'tx_on': 'Turn on', 'tx_off': 'Turn off', 'tx_delete': 'Delete',
+    'tx_delete_title': 'Delete the pack', 'tx_delete_q': 'Delete "{name}" from the console? This can\'t be undone.',
+    'tx_ttx_slow': 'With Toronja Transfer, turning a pack on or off copies it through this PC (slower than with SD or FTP).',
+    'step_tx_send': 'Send the pack', 'step_tx_on': 'Turn the pack on', 'step_tx_off': 'Turn the pack off', 'step_tx_read': 'Read the console',
+    'step_tx_delete': 'Delete the pack',
+    # settings
+    'set_title': 'Settings', 'set_sub': 'Paths, appearance, language and the default choices.',
+    'set_paths': 'Paths', 'set_dkp': 'devkitPro', 'set_games': 'Games folder', 'set_keys': 'Your console\'s prod.keys (for the NSP)',
+    'set_3ds_keys': 'Your 3DS\'s keys (boot9.bin, seeddb.bin) for encrypted dumps', 'set_hbp': 'hacBrewPack', 'set_hbl': 'nx-hbloader',
+    'set_work': 'Work folder', 'set_keys_note': 'The keys stay where they are: only hacBrewPack and the decryptor read them.',
+    'set_look': 'Appearance', 'set_theme': 'Theme', 'theme_system': 'System', 'theme_light': 'Light', 'theme_dark': 'Dark',
+    'set_lang': 'Language / Idioma', 'set_lang_desc': 'The window\'s language. It changes right away.',
+    'set_defaults': 'Defaults', 'set_classic': 'Open the classic window', 'set_classic_desc': 'The previous window (Tkinter), with the same settings.',
+    'set_saved': 'Changes are saved by themselves in ~/.3ds-nx/gui.json.',
+    # help
+    'help_title': 'Help', 'help_sub': 'A short guide and about.',
+    'help_steps_title': 'How to use it',
+    'help_steps': [
+        ('Requirements', 'In Home, install whatever has a ✕ (devkitPro and its Switch packages). Optional items are only needed for what they say.'),
+        ('Your game', 'In Game, choose your dump (.3ds, .cci, .cia, .cxi, .app). If its update or DLC are in the same folder, they are found by themselves.'),
+        ('Build', 'Choose the console and renderer and press "Build". The first time takes a while: the game is translated to C and built in full.'),
+        ('To the console', 'Copy the ready folder to the SD, or send it by FTP or Toronja Transfer from Console. Open it in the Homebrew Menu.'),
+    ],
+    'help_faq_title': 'Questions',
+    'help_faq': [
+        ('Which renderer should I choose?', 'Both: before the game you pick deko3d (more frames per second) or OpenGL (the most tested), and switch if something looks wrong.'),
+        ('Why does it stutter the first time?', 'A shader the game\'s files don\'t show is compiled on the console the first time it appears; then it is kept.'),
+        ('Does the game stop at the start?', 'It may be missing the 3DS system files (font, Mii): import them in Home.'),
+        ('Are my keys or games uploaded anywhere?', 'No. Everything stays on this PC and your console.'),
+    ],
+    'help_about_title': 'About',
+    'help_about': ('3ds-nx turns your own 3DS games into native Switch homebrew by static recompilation. It includes no games '
+                   'and no keys: everything it builds comes from your dumps.'),
+    'help_classic': 'Classic window',
+    # dialogs
+    'pick_dump_title': 'Choose your 3DS dump', 'pick_folder_title': 'Choose the extracted game\'s folder (games/<name>)',
+    'save_shaders_title': 'Save the shaders', 'pick_shaders_title': 'Choose the shaders file',
+}, 'es': {
     'app_title': '3ds-nx',
     'app_tagline': 'Tus juegos de 3DS, como homebrew para Switch y Switch 2',
     'nav_inicio': 'Inicio', 'nav_juego': 'Juego', 'nav_consola': 'Consola', 'nav_shaders': 'Shaders', 'nav_ajustes': 'Ajustes',
@@ -59,6 +262,7 @@ STRINGS = {'es': {
     'continue': 'Continuar', 'close': 'Cerrar', 'ok': 'Aceptar',
     'need_dkp_first': 'Primero instala devkitPro: su instalador trae la consola para los paquetes.',
     'sysarc_pick': 'La carpeta 0004009b que GodMode9 copió de tu 3DS (o la carpeta de usuario de Azahar)',
+    'sysarc_task': 'Archivos de sistema', 'installing': 'Instalando {what}',
     # game
     'game_title': 'Compilar un juego', 'game_sub': 'Tu propio dump, o un juego ya extraído en games/<nombre>.',
     'game_card': 'Tu juego', 'game_card_sub': 'Su nombre e ícono salen del propio dump.',
@@ -67,20 +271,28 @@ STRINGS = {'es': {
     'game_reading': 'Leyendo el juego…',
     'game_short': 'Nombre corto', 'game_short_hint': 'minúsculas, números o _',
     'game_kind_dump': 'Dump', 'game_kind_folder': 'Carpeta extraída', 'game_encrypted': 'Cifrado', 'game_extracted': 'Ya extraído',
-    'extras_title': 'Actualización, DLC y mod',
-    'extras_folder_note': 'Para añadir actualización, DLC o un mod, elige el dump del juego (se extrae de nuevo con ellos).',
-    'extra_update': 'Actualización', 'extra_dlc': 'DLC', 'extra_mod': 'Mod de RomFS (Luma)',
+    'extras_title': 'Actualización, DLC y mods',
+    'extras_folder_note': ('Para añadir actualización, DLC o mods que se compilan dentro, elige el dump del juego (se extrae de nuevo con '
+                           'ellos). Con una carpeta ya extraída solo se añaden los que van a la tarjeta (texture packs).'),
+    'extra_update': 'Actualización', 'extra_dlc': 'DLC', 'extra_mod': 'Mods',
     'extra_found': 'Encontrada en la misma carpeta', 'extra_found_dlc': 'Encontrado en la misma carpeta',
     'extra_none_update': 'No hay una en la carpeta del juego', 'extra_none_dlc': 'No hay en la carpeta del juego',
     'extra_pick': 'Elegir…', 'extra_remove': 'Quitar',
-    'mod_none': 'Sin mod: un .zip o una carpeta con luma/titles/<title id>/ (romfs, code.ips/.bps).',
-    'mod_zip': '.zip…', 'mod_folder': 'Carpeta…',
+    'mod_none': ('Sin mods. Una carpeta, .zip, .7z o .rar: de Luma (luma/titles/<title id>/: romfs, code.ips/.bps, exheader), que se '
+                 'compila dentro del port, o un texture pack (load/textures/<title id>/), que se copia a la tarjeta al final.'),
+    'mod_some': '{n} mod(s), en el orden de la lista (cada uno sobre el anterior)',
+    'mod_zip': 'Archivo…', 'mod_folder': 'Carpeta…',
+    'mod_built': 'Se compila dentro: {what}', 'mod_card': 'Se copia al final a la tarjeta: {what}',
+    'mod_built_needs_dump': 'Se compila dentro ({what}): necesita el dump del juego, se omite con una carpeta extraída',
+    'mod_reading': 'Leyendo el mod…', 'mod_bad': 'No se puede usar: {why}', 'mod_need_game': 'Elige primero el juego',
+    'step_cardmods': 'Preparar los mods para la tarjeta',
     'target_title': 'Consola', 'target_switch': 'Switch (original)', 'target_switch2': 'Switch 2',
     'target_switch_desc': 'Switch, Switch Lite y OLED: OpenGL o deko3d.',
     'target_switch2_desc': 'Necesita ounce-devkit (Inicio). El NRO queda como <nombre>-switch2.nro; en Switch 2 se usa OpenGL.',
     'renderer_title': 'Renderizador',
     'renderer_both': 'Ambos (recomendado): elige al iniciar',
     'renderer_both_desc': 'Compila los dos. Antes del juego, una pantalla deja cambiar entre ellos.',
+    'renderer_both_short': 'Ambos',
     'renderer_dk': 'Más rápido (deko3d)',
     'renderer_dk_desc': 'La mayor tasa de cuadros. Más nuevo: unos pocos juegos aún pueden mostrar pequeños fallos.',
     'renderer_gl': 'Más estable (OpenGL)',
@@ -91,10 +303,10 @@ STRINGS = {'es': {
     'shaders_desc': ('La primera vez para un juego tarda varios minutos; luego solo se compila lo que cambió. Aun así, la primera partida '
                      'puede compilar unos pocos en la consola (tirones cortos, una sola vez).'),
     'shaders_gl_note': 'Solo con deko3d: OpenGL compila sus shaders en la consola.',
-    'adv_title': 'Avanzado', 'adv_sub': 'Hilos, código generado, optimización, título, ícono, versión y carpeta de trabajo',
+    'adv_title': 'Avanzado', 'adv_sub': 'Hilos, código generado, optimización, título, ícono y carpeta de trabajo',
     'adv_jobs': 'Hilos de compilación: {n}', 'adv_gen': 'Código C generado', 'adv_gen_auto': 'Automático (gen_mixed)',
     'adv_opt': 'Optimización', 'adv_title_f': 'Título en el Homebrew Menu', 'adv_title_hint': 'el del juego si lo dejas vacío',
-    'adv_icon': 'Ícono (JPEG 256×256)', 'adv_icon_hint': 'el del juego si lo dejas vacío', 'adv_version': 'Versión',
+    'adv_icon': 'Ícono (JPEG o PNG, se ajusta a 256×256)', 'adv_icon_hint': 'el del juego si lo dejas vacío',
     'adv_work': 'Carpeta de trabajo', 'adv_work_hint': 'build_switch/ (o THREEDS_NX_WORK) si la dejas vacía: una ruta corta',
     'adv_no_gen': 'No recompilar a C', 'adv_no_gen_desc': 'usa el C que ya hay aunque cambien las entradas (--no-gen)',
     'adv_entries': 'Buscar entradas otra vez', 'adv_entries_desc': 'find_entries.py y cro_entries.py antes de compilar',
@@ -115,8 +327,11 @@ STRINGS = {'es': {
     'copy_sd_title': 'Copiar a la tarjeta SD', 'copy_sd_drive': 'Tarjeta', 'copy_sd_none': 'No veo tarjetas SD: elige una carpeta.',
     'copy_sd_go': 'Copiar', 'pick_folder': 'Elegir carpeta…',
     # console
-    'console_title': 'Enviar a la consola', 'console_sub': 'La tarjeta SD en esta PC, FTP o Toronja Transfer.',
-    'conn_title': 'Conexión', 'conn_sd': 'Tarjeta SD', 'conn_ftp': 'FTP', 'conn_ttx': 'Toronja Transfer',
+    'console_title': 'Enviar a la consola', 'console_sub': 'La tarjeta SD en esta PC, FTP, Toronja Transfer o una carpeta local.',
+    'conn_title': 'Conexión', 'conn_sd': 'Tarjeta SD', 'conn_ftp': 'FTP', 'conn_ttx': 'Toronja Transfer', 'conn_folder': 'Carpeta local',
+    'conn_folder_desc': ('Una carpeta cualquiera de esta PC: el port queda ahí con las carpetas de la tarjeta (switch/3ds-nx/ con el NRO, '
+                         '3ds-nx/games/, 3ds-nx/textures/, 3ds-nx/nsp/...), listo para copiar a la raíz de la tarjeta cuando quieras.'),
+    'conn_folder_pick': 'Elegir carpeta…', 'conn_folder_none': 'Ninguna carpeta elegida',
     'conn_sd_desc': 'La tarjeta de la consola en un lector de esta PC: lo más rápido.',
     'conn_ftp_desc': 'ftpd o sys-ftpd abierto en la consola (puerto 5000 por defecto).',
     'conn_ttx_desc': ('La app Toronja Transfer en la consola (o un juego con «transfer = 1» en switch.txt): lo más rápido por la red, '
@@ -148,12 +363,46 @@ STRINGS = {'es': {
                      'La próxima vez que abras el juego ya los usa. Por tarjeta SD o FTP.'),
     'sh_sync': 'Compilar los nuevos', 'sh_sync_ttx': 'Con Toronja Transfer no: elige Tarjeta SD o FTP.',
     'sh_unknown': 'Juego desconocido',
+    'sh_deko_only': ('Solo deko3d, y solo entre consolas Switch 1: los ports de Switch 2 no tienen el renderizador deko3d, y estos shaders '
+                     'están compilados para la GPU del Switch 1. OpenGL tiene su propia caché, que no se comparte.'),
+    'sh_count': '{n} shaders', 'sh_file_info': 'Para {game} ({tid}): {n} shaders.',
+    'sh_file_bad': 'No es un archivo de shaders de 3ds-nx: {err}', 'sh_target': 'Añadirlos a',
+    'sh_target_note': 'Otra región del mismo juego también puede usarlos: elígela aquí.',
+    # texture packs
+    'nav_texturas': 'Texturas',
+    'tx_title': 'Mods de texturas', 'tx_sub': 'Packs de texturas de Citra o Azahar: se envían una vez y se activan o desactivan sin volver a compilar.',
+    'tx_note': ('Los packs que envías quedan guardados en la carpeta 3ds-nx-mods de la tarjeta. Al activar uno se mueve a '
+                '3ds-nx/textures/<title id>, de donde lo lee el juego; un pack activo por juego (al activar otro, el anterior regresa a '
+                '3ds-nx-mods). Se ven con el renderizado OpenGL (GPU). Cierra el juego antes de cambiarlos.'),
+    'tx_add_title': 'Agregar un pack', 'tx_add_desc': 'Un .zip, .7z o .rar, o su carpeta ya descomprimida.',
+    'tx_pick_file': 'Archivo…', 'tx_pick_dir': 'Carpeta…', 'tx_pick_title': 'Elige el pack de texturas',
+    'tx_none': 'Ningún pack elegido.', 'tx_reading': 'Revisando el mod…',
+    'tx_found': 'Es para: {name}', 'tx_found_many': 'Trae texturas para varios juegos: elige cuál quieres.',
+    'tx_ask_game': 'No dice de qué juego es: elige el juego al que se lo quieres poner.',
+    'tx_game': 'Juego', 'tx_tid': 'Title ID', 'tx_name': 'Nombre del pack', 'tx_count': '{n} texturas',
+    'tx_no_textures': 'Este mod no trae texturas.',
+    'tx_code_title': 'Este mod cambia el código o los datos del juego',
+    'tx_code': ('Esa parte (code.bin/.ips/.bps, exheader o romfs) no se puede poner desde aquí: tiene que ir al generar el port, porque el '
+                'código del juego ya está recompilado. Agrégalo a la compilación y vuelve a compilar el juego.'),
+    'tx_code_also': 'Sus texturas sí se pueden enviar desde aquí.',
+    'tx_add_build': 'Agregar a la compilación', 'tx_added_build': 'Agregado a los mods de «Compilar un juego».',
+    'tx_added_other': 'Agregado a los mods de «Compilar un juego»; elige ahí el juego {tid} antes de compilar.',
+    'tx_activate_after': 'Activarlo al terminar',
+    'tx_send': 'Enviar a la consola', 'tx_need_pack': 'Elige primero un pack con texturas.', 'tx_need_tid': 'Elige el juego (o escribe su title ID).',
+    'tx_console_title': 'En la consola', 'tx_console_desc': 'Los packs guardados y el activo de cada juego.',
+    'tx_read': 'Leer la consola', 'tx_empty': 'No hay packs en la consola todavía.', 'tx_not_read': 'Pulsa «Leer la consola» para ver sus packs.',
+    'tx_active': 'Activo', 'tx_by_hand': 'puesto a mano', 'tx_on': 'Activar', 'tx_off': 'Desactivar', 'tx_delete': 'Borrar',
+    'tx_delete_title': 'Borrar el pack', 'tx_delete_q': '¿Borrar «{name}» de la consola? No se puede deshacer.',
+    'tx_ttx_slow': 'Con Toronja Transfer, activar o desactivar copia el pack a través de esta PC (más lento que con SD o FTP).',
+    'step_tx_send': 'Enviar el pack', 'step_tx_on': 'Activar el pack', 'step_tx_off': 'Desactivar el pack', 'step_tx_read': 'Leer la consola',
+    'step_tx_delete': 'Borrar el pack',
     # settings
-    'set_title': 'Ajustes', 'set_sub': 'Rutas, apariencia y lo que se elige por defecto.',
+    'set_title': 'Ajustes', 'set_sub': 'Rutas, apariencia, idioma y lo que se elige por defecto.',
     'set_paths': 'Rutas', 'set_dkp': 'devkitPro', 'set_games': 'Carpeta de juegos', 'set_keys': 'prod.keys de tu consola (para el NSP)',
     'set_3ds_keys': 'Llaves de tu 3DS (boot9.bin, seeddb.bin) para dumps cifrados', 'set_hbp': 'hacBrewPack', 'set_hbl': 'nx-hbloader',
     'set_work': 'Carpeta de trabajo', 'set_keys_note': 'Las llaves se quedan donde están: solo las leen hacBrewPack y el descifrador.',
     'set_look': 'Apariencia', 'set_theme': 'Tema', 'theme_system': 'Sistema', 'theme_light': 'Claro', 'theme_dark': 'Oscuro',
+    'set_lang': 'Language / Idioma', 'set_lang_desc': 'El idioma de la ventana. Cambia en el momento.',
     'set_defaults': 'Por defecto', 'set_classic': 'Abrir la ventana clásica', 'set_classic_desc': 'La ventana de antes (Tkinter), con los mismos ajustes.',
     'set_saved': 'Los cambios se guardan solos en ~/.3ds-nx/gui.json.',
     # help
@@ -180,11 +429,19 @@ STRINGS = {'es': {
     'pick_dump_title': 'Elige tu dump de 3DS', 'pick_folder_title': 'Elige la carpeta del juego extraído (games/<nombre>)',
     'save_shaders_title': 'Guardar los shaders', 'pick_shaders_title': 'Elige el archivo de shaders',
 }}
-LANG = 'es'
+LANGS = (('en', 'English'), ('es', 'Español'))
+LANG = 'en'
+
+
+def set_language(lang):
+    """the window's language ('en' or 'es'), for t() and for gui_core's (and texmods') messages"""
+    global LANG
+    LANG = lang if lang in STRINGS else 'en'
+    core.LANG = LANG
 
 
 def t(key, **kw):
-    s = STRINGS[LANG].get(key, STRINGS['es'].get(key, key))
+    s = STRINGS.get(LANG, STRINGS['en']).get(key, STRINGS['en'].get(key, key))
     return s.format(**kw) if kw and isinstance(s, str) else s
 
 
@@ -266,10 +523,11 @@ def short_path(p, n=64):
 
 # ---------------------------------------------------------------- the window
 class App:
-    def __init__(self, page: ft.Page, shot=None):
+    def __init__(self, page: ft.Page, shot=None, lang=None):
         self.page = page
         self.shot = shot  # (section, out.png) in --screenshot mode: example state, nothing real is touched
         self.s = core.load_settings()
+        set_language(lang or self.s.get('m_lang') or 'en')  # (before any word is shown)
         if shot:
             self.s.update(example_settings())
         self.lock = threading.RLock()
@@ -285,7 +543,7 @@ class App:
         self.ready = self.s.get('m_ready') or ''
         self.picker_cb = None
 
-        page.title = t('app_title')
+        page.title = f"{t('app_title')} {core.VERSION}"
         page.padding = 0
         page.spacing = 0
         page.theme = ft.Theme(color_scheme_seed=SEED, use_material3=True)
@@ -300,10 +558,12 @@ class App:
 
         self.build_status_panel()
         self.sections = {}
-        self.section_builders = {'inicio': self.build_home, 'juego': self.build_game, 'consola': self.build_console,
+        self.mod_info = {}  # (a mod's path, the game's title id) -> core.mod_summary
+        self.section_builders = {'inicio': self.build_home, 'juego': self.build_game, 'consola': self.build_console, 'texturas': self.build_textures,
                                  'shaders': self.build_shaders, 'ajustes': self.build_settings, 'ayuda': self.build_help}
         icons = {'inicio': (ft.Icons.HOME_OUTLINED, ft.Icons.HOME), 'juego': (ft.Icons.VIDEOGAME_ASSET_OUTLINED, ft.Icons.VIDEOGAME_ASSET),
                  'consola': (ft.Icons.SEND_TO_MOBILE_OUTLINED, ft.Icons.SEND_TO_MOBILE),
+                 'texturas': (ft.Icons.WALLPAPER_OUTLINED, ft.Icons.WALLPAPER),
                  'shaders': (ft.Icons.AUTO_AWESOME_OUTLINED, ft.Icons.AUTO_AWESOME),
                  'ajustes': (ft.Icons.SETTINGS_OUTLINED, ft.Icons.SETTINGS), 'ayuda': (ft.Icons.HELP_OUTLINE, ft.Icons.HELP)}
         self.theme_btn = ft.IconButton(self.theme_icon(), tooltip=t('theme_toggle'), on_click=self.cycle_theme)
@@ -429,7 +689,7 @@ class App:
             self.sections[key] = self.section_builders[key]()
         elif key == 'inicio':
             self.refresh_requirements()
-        elif key in ('consola', 'shaders'):
+        elif key in ('consola', 'texturas', 'shaders'):
             for c in self.conn_pickers:
                 c.refresh()
         self.current = key
@@ -455,6 +715,25 @@ class App:
         order = ['system', 'light', 'dark']
         self.set_theme(order[(order.index(self.s.get('m_theme', 'system')) + 1) % 3] if self.s.get('m_theme') in order else 'light')
 
+    def set_lang(self, lang):
+        """the window in another language, at once: every section is built again (what they show comes back from the settings)"""
+        if lang == LANG:
+            return
+        self.set('m_lang', lang)
+        self.set('m_lang_picked', True)
+        set_language(lang)
+        self.theme_btn.tooltip = t('theme_toggle')
+        for d, k in zip(self.rail.destinations, SECTIONS):
+            d.label = t('nav_' + k)
+        self.st_copy.tooltip, self.st_clear.tooltip = t('log_copy'), t('log_clear')
+        self.st_toggle.text = t('log_hide') if self.log_open else t('log_show')
+        self.st_cancel.text = t('cancelling') if self.st_cancel.disabled else t('cancel')
+        if self.st_words and not self.busy:
+            self.status_set(*self.st_words())
+        self.sections.clear()
+        self.conn_pickers = []
+        self.show(self.current or 'ajustes')
+
     # ---------------------------------------------------------------- the status panel: the step, a bar, and the log
     def build_status_panel(self):
         self.st_icon = ft.Icon(ft.Icons.CHECK_CIRCLE_OUTLINE, size=22, color=ft.Colors.PRIMARY)
@@ -470,9 +749,9 @@ class App:
         self.log_view = ft.ListView(spacing=0, auto_scroll=True, expand=True, padding=ft.padding.symmetric(8, 12))
         self.log_box = ft.Container(self.log_view, height=180, border_radius=12, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
                                     visible=self.log_open)
-        tools = ft.Row([ft.IconButton(ft.Icons.CONTENT_COPY, icon_size=18, tooltip=t('log_copy'), on_click=self.copy_log),
-                        ft.IconButton(ft.Icons.DELETE_SWEEP_OUTLINED, icon_size=18, tooltip=t('log_clear'), on_click=self.clear_log),
-                        self.st_toggle], spacing=0, tight=True)
+        self.st_copy = ft.IconButton(ft.Icons.CONTENT_COPY, icon_size=18, tooltip=t('log_copy'), on_click=self.copy_log)
+        self.st_clear = ft.IconButton(ft.Icons.DELETE_SWEEP_OUTLINED, icon_size=18, tooltip=t('log_clear'), on_click=self.clear_log)
+        tools = ft.Row([self.st_copy, self.st_clear, self.st_toggle], spacing=0, tight=True)
         self.status = ft.Container(ft.Column([
             ft.Row([self.st_icon, ft.Column([self.st_head, self.st_detail], spacing=0, expand=True), self.st_pct, self.st_cancel, tools],
                    spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -480,6 +759,7 @@ class App:
             padding=ft.padding.only(left=24, right=16, top=14, bottom=14), bgcolor=SURF_LOW,
             border=ft.border.only(top=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT)))
         self.st_steps.visible = False
+        self.st_words = lambda: (t('idle'), t('idle_detail'))  # what the status says, in words made again when the language changes
 
     def log_line(self, text):
         mark = text.lstrip()
@@ -549,6 +829,7 @@ class App:
             self.toast(t('busy'))
             return False
         self.busy, self.cancel_flag, self.began, self.task_name = True, False, time.time(), what
+        self.st_words = None
         self.st_cancel.visible, self.st_cancel.disabled, self.st_cancel.text = True, False, t('cancel')
         self.st_icon.name, self.st_icon.color = ft.Icons.PENDING_OUTLINED, ft.Colors.PRIMARY
         self.st_bar.color = None
@@ -616,18 +897,20 @@ class App:
             self.draw_steps(names, len(names))
             self.st_icon.name, self.st_icon.color = ft.Icons.CHECK_CIRCLE, ft.Colors.PRIMARY
             self.st_bar.color = None
-            self.status_set(t('done') if len(names) > 1 else f'{self.task_name}: {t("done").lower()}', t('done_took', took=took), 1.0, '')
+            multi, what = len(names) > 1, self.task_name
+            self.st_words = lambda: (t('done') if multi else f'{what}: {t("done").lower()}', t('done_took', took=took))
         elif self.cancel_flag:
             self.draw_steps(names, i, failed=True)
             self.st_icon.name, self.st_icon.color = ft.Icons.CANCEL_OUTLINED, ft.Colors.ON_SURFACE_VARIANT
-            self.status_set(t('cancelled'), t('cancelled_detail', what=self.task_name), 0, '')
+            self.st_words = lambda what=self.task_name: (t('cancelled'), t('cancelled_detail', what=what))
         else:
             self.draw_steps(names, i, failed=True)
             self.st_icon.name, self.st_icon.color = ft.Icons.ERROR_OUTLINE, ft.Colors.ERROR
             self.st_bar.color = ft.Colors.ERROR
-            self.status_set(t('failed', what=self.task_name), t('failed_detail'), 1.0, '')
+            self.st_words = lambda what=self.task_name: (t('failed', what=what), t('failed_detail'))
             if not self.log_open:
                 self.toggle_log(True)
+        self.status_set(*self.st_words(), 1.0 if ok or not self.cancel_flag else 0, '')
         self.out(f'({took})')
 
     def cancel(self, _e=None):
@@ -682,9 +965,9 @@ class App:
         self.req_list.controls.clear()
         all_ok = True
         for n, (name, use, ok, detail, fixes) in enumerate(items):
-            required = '(opcional)' not in name
+            required = not core.is_optional(name)
             all_ok &= ok or not required
-            label = name.replace(' (opcional)', '')
+            label = core.requirement_label(name)
             if ok:
                 icon = ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.PRIMARY, size=22)
             elif required:
@@ -729,8 +1012,8 @@ class App:
                 self.refresh_requirements()
             (self.pick_file if kind == 'pick_file' else self.pick_dir)(got)
         elif kind == 'pip':
-            self.run_task('Instalando ' + action[1], [('pip', 'proc', ([sys.executable, '-m', 'pip', 'install', '--user', action[1]], None,
-                                                                   'Instalando ' + action[1]))], on_done=self.refresh_requirements)
+            self.run_task(t('installing', what=action[1]), [('pip', 'proc', ([sys.executable, '-m', 'pip', 'install', '--user', action[1]], None,
+                                                                             t('installing', what=action[1])))], on_done=self.refresh_requirements)
         elif kind == 'devkitpro':
             self.run_task('devkitPro', [('devkitPro', 'fn', lambda task: core.get_devkitpro(self.out, self.download_status))])
         elif kind == 'pacman':
@@ -751,7 +1034,7 @@ class App:
         elif kind == 'keys_ftp':
             self.run_task('prod.keys', [('prod.keys', 'fn', lambda task: core.get_keys(self.s, self.out))], on_done=self.refresh_requirements)
         elif kind == 'sysarc':
-            self.pick_dir(lambda src: self.run_task('Archivos de sistema', [('Importar', 'fn', lambda task: core.import_archives(src, self.out))],
+            self.pick_dir(lambda src: self.run_task(t('sysarc_task'), [(t('step_import'), 'fn', lambda task: core.import_archives(src, self.out))],
                                                     on_done=self.refresh_requirements), t('sysarc_pick'))
 
     def install_ounce(self):
@@ -813,17 +1096,17 @@ class App:
                                         color=ft.Colors.ON_SURFACE_VARIANT),
                                 ft.Column([ft.Text(t('extra_' + kind), size=14, weight=ft.FontWeight.W_500), sub], spacing=1, width=230),
                                 ft.Container(name, expand=True), btn, sw], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER))
-        self.mod_name = ft.Text('', size=13, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)
         self.mod_sub = soft(t('mod_none'), size=12)
-        self.mod_clear = ft.IconButton(ft.Icons.CLOSE, tooltip=t('extra_remove'), icon_size=18, on_click=lambda e: self.set_mod(''))
-        rows.append(ft.Row([ft.Icon(ft.Icons.BRUSH_OUTLINED, size=20, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Column([ft.Text(t('extra_mod'), size=14, weight=ft.FontWeight.W_500), self.mod_sub], spacing=1, expand=True),
-                            ft.Container(self.mod_name, width=180),
-                            ft.TextButton(t('mod_zip'), icon=ft.Icons.FOLDER_ZIP_OUTLINED,
-                                          on_click=lambda e: self.pick_file(self.set_mod, t('extra_mod'), ['zip'])),
-                            ft.TextButton(t('mod_folder'), icon=ft.Icons.FOLDER_OPEN_OUTLINED,
-                                          on_click=lambda e: self.pick_dir(self.set_mod, t('extra_mod'))),
-                            self.mod_clear], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        self.mod_list = ft.Column([], spacing=6)
+        rows.append(ft.Column([
+            ft.Row([ft.Icon(ft.Icons.BRUSH_OUTLINED, size=20, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Column([ft.Text(t('extra_mod'), size=14, weight=ft.FontWeight.W_500), self.mod_sub], spacing=1, expand=True),
+                    ft.TextButton(t('mod_zip'), icon=ft.Icons.FOLDER_ZIP_OUTLINED,
+                                  on_click=lambda e: self.pick_file(self.add_mod, t('extra_mod'), core.MOD_EXTS)),
+                    ft.TextButton(t('mod_folder'), icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                                  on_click=lambda e: self.pick_dir(self.add_mod, t('extra_mod')))],
+                   spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ft.Container(self.mod_list, padding=ft.padding.only(left=32))], spacing=6))
         self.ex_note = note(t('extras_folder_note'))
         self.ex_body = ft.Column([rows[0], ft.Divider(height=1, color=ft.Colors.with_opacity(0.5, ft.Colors.OUTLINE_VARIANT)), rows[1],
                                   ft.Divider(height=1, color=ft.Colors.with_opacity(0.5, ft.Colors.OUTLINE_VARIANT)), rows[2]], spacing=8)
@@ -871,9 +1154,7 @@ class App:
                           options=[ft.dropdown.Option(o, o) for o in core.OPTS], on_change=lambda e: self.set('m_opt', e.control.value))
         title_f = ft.TextField(label=t('adv_title_f'), hint_text=t('adv_title_hint'), value=s.get('m_title', ''), dense=True, expand=True,
                                border_radius=10, text_size=13, on_blur=lambda e: self.set('m_title', e.control.value.strip()))
-        version_f = ft.TextField(label=t('adv_version'), value=s.get('m_version') or '0.1.0', dense=True, width=130, border_radius=10,
-                                 text_size=13, on_blur=lambda e: self.set('m_version', e.control.value.strip() or '0.1.0'))
-        icon_row, _ = self.path_field(t('adv_icon'), 'm_icon', 'file', ['jpg', 'jpeg'], t('adv_icon_hint'))
+        icon_row, _ = self.path_field(t('adv_icon'), 'm_icon', 'file', ['jpg', 'jpeg', 'png', 'bmp', 'webp'], t('adv_icon_hint'))
         work_row, _ = self.path_field(t('adv_work'), 'm_work', 'dir', hint=t('adv_work_hint'))
 
         def flag(key, label, desc):
@@ -891,7 +1172,7 @@ class App:
             controls=[ft.Column([
                 ft.Row([ft.Icon(ft.Icons.MEMORY, size=18, color=ft.Colors.ON_SURFACE_VARIANT), self.jobs_text, jobs_slider], spacing=10,
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                ft.Row([gen, opt, version_f], spacing=12, wrap=True),
+                ft.Row([gen, opt], spacing=12, wrap=True),
                 ft.Row([title_f], spacing=12), icon_row, work_row,
                 ft.ResponsiveRow([flag('m_no_gen', t('adv_no_gen'), t('adv_no_gen_desc')),
                                   flag('m_entries', t('adv_entries'), t('adv_entries_desc')),
@@ -966,6 +1247,7 @@ class App:
             self.set('m_update', '')
             self.set('m_dlc', '')
             self.set('m_mod', '')
+            self.set('m_mods', [])
         if hasattr(self, 'g_name'):
             self.g_name.value = t('game_reading')
             self.later()
@@ -1026,9 +1308,7 @@ class App:
                 sub.value = ''
             else:
                 sub.value = t('extra_none_' + kind)
-        mod = self.s.get('m_mod') or ''
-        self.mod_name.value = os.path.basename(mod.rstrip('/\\'))
-        self.mod_clear.visible = bool(mod)
+        self.refresh_mods()
         self.refresh_ready(update=False)
         if update:
             self.later()
@@ -1045,9 +1325,66 @@ class App:
         self.set('m_' + kind, path)
         self.refresh_game()
 
-    def set_mod(self, path):
-        self.set('m_mod', path)
+    def mods(self):
+        """the chosen mods, in order (an older settings file's single m_mod too)"""
+        out = list(self.s.get('m_mods') or [])
+        if self.s.get('m_mod') and self.s['m_mod'] not in out:
+            out.insert(0, self.s['m_mod'])
+        return out
+
+    def add_mod(self, path):
+        if not path:
+            return
+        out = self.mods()
+        if path not in out:
+            out.append(path)
+        self.set('m_mod', '')
+        self.set('m_mods', out)
         self.refresh_game()
+
+    def remove_mod(self, path):
+        self.set('m_mod', '')
+        self.set('m_mods', [p for p in self.mods() if p != path])
+        self.refresh_game()
+
+    def refresh_mods(self):
+        """one row a mod: its name and what of it is built in and what goes to the card (read in the background the first time)"""
+        chosen = self.mods()
+        tid = (self.game or {}).get('title_id', '') or ''
+        folder = (self.game or {}).get('kind') == 'folder'
+        self.mod_sub.value = t('mod_some', n=len(chosen)) if chosen else t('mod_none')
+        rows, todo = [], []
+        for p in chosen:
+            info = self.mod_info.get((p, tid))
+            lines = []
+            if not tid:
+                lines.append(soft(t('mod_need_game'), size=12))
+            elif info is None:
+                lines.append(soft(t('mod_reading'), size=12))
+                todo.append(p)
+            elif not info['ok']:
+                lines.append(ft.Text(t('mod_bad', why=info['error']), size=12, color=ft.Colors.ERROR))
+            else:
+                if info['built']:
+                    what = ', '.join(info['built'])
+                    lines.append(soft(t('mod_built_needs_dump', what=what) if folder else t('mod_built', what=what), size=12))
+                if info['card']:
+                    lines.append(soft(t('mod_card', what=', '.join(info['card'])), size=12))
+            rows.append(ft.Row([ft.Icon(ft.Icons.FOLDER_ZIP_OUTLINED if os.path.isfile(p) else ft.Icons.FOLDER_OUTLINED, size=18,
+                                        color=ft.Colors.ON_SURFACE_VARIANT),
+                                ft.Column([ft.Text(os.path.basename(p.rstrip('/\\')), size=13, no_wrap=True,
+                                                   overflow=ft.TextOverflow.ELLIPSIS, tooltip=p)] + lines, spacing=1, expand=True),
+                                ft.IconButton(ft.Icons.CLOSE, tooltip=t('extra_remove'), icon_size=18,
+                                              on_click=lambda e, p=p: self.remove_mod(p))],
+                               spacing=10, vertical_alignment=ft.CrossAxisAlignment.START))
+        self.mod_list.controls = rows
+        if todo and not self.shot:
+            def read(paths=todo, tid=tid):
+                for p in paths:
+                    self.mod_info[(p, tid)] = core.mod_summary(p, tid)
+                self.refresh_mods()
+                self.update()
+            threading.Thread(target=read, daemon=True).start()
 
     def game_dir(self):
         g = self.game
@@ -1093,15 +1430,21 @@ class App:
         if not folder and not core.re.fullmatch(r'[a-z0-9_]+', name):
             raise ValueError(t('build_bad_name'))
         steps = []
-        update, dlc, mod = (s.get('m_update') or '', s.get('m_dlc') or '', s.get('m_mod') or '') if not folder else ('', '', '')
+        update, dlc = (s.get('m_update') or '', s.get('m_dlc') or '') if not folder else ('', '')
+        mods = self.mods()
         extract = False
         if not folder:
             have = os.path.isfile(os.path.join(game_dir, 'code.bin'))
-            extract = (not have or s.get('m_reextract') or bool(mod) or (update and not os.path.isfile(os.path.join(game_dir, 'update_title.bin')))
+            # (mods.txt says what mods the folder was extracted with: other mods, or none after some, extract it again)
+            extract = (not have or s.get('m_reextract') or core.mods_marker(game_dir) != mods
+                       or (update and not os.path.isfile(os.path.join(game_dir, 'update_title.bin')))
                        or (dlc and not os.path.isfile(os.path.join(game_dir, 'dlc_contents.bin'))))
             if extract:
-                steps.append((t('step_extract'), 'proc', (core.extract_argv(src, game_dir, update, dlc, [mod] if mod else [], s.get('m_3ds_keys')),
+                steps.append((t('step_extract'), 'proc', (core.extract_argv(src, game_dir, update, dlc, mods, s.get('m_3ds_keys')),
                                                           None, t('phase_extract'))))
+        elif mods or core.mods_marker(game_dir, 'card_mods.txt'):
+            if core.mods_marker(game_dir, 'card_mods.txt') != mods or s.get('m_reextract'):
+                steps.append((t('step_cardmods'), 'proc', (core.cardmods_argv(game_dir, mods), None, t('step_cardmods'))))
         if extract or s.get('m_entries') or not os.path.isfile(os.path.join(game_dir, 'functions.txt')):
             a, b = core.entries_argvs(game_dir)
             steps.append((t('step_entries'), 'proc', (a, None, t('phase_entries'))))
@@ -1110,7 +1453,7 @@ class App:
         backend = 'gl' if target == 'switch2' else (s.get('m_backend') or 'both')
         argv = core.build_argv(game_dir, target, backend, bool(s.get('m_shaders', True)), s.get('m_jobs'), s.get('m_work') or None,
                                s.get('m_gen') or None, s.get('m_opt') or None, s.get('m_title') or None, s.get('m_icon') or None,
-                               s.get('m_version') or None, bool(s.get('m_no_gen')))
+                               None, bool(s.get('m_no_gen')))
         steps.append((t('step_build'), 'proc', (argv, None, t('phase_runtime'))))
         return steps
 
@@ -1294,10 +1637,15 @@ class App:
             ft.Row([ft.OutlinedButton(t('sh_scan'), icon=ft.Icons.TRAVEL_EXPLORE, on_click=lambda e: self.sh_scan(conn)), ft.Container(expand=True),
                     ft.FilledButton(t('sh_export'), icon=ft.Icons.DOWNLOAD, on_click=lambda e: self.sh_export(conn))])],
             icon=ft.Icons.DOWNLOAD_OUTLINED, subtitle=t('sh_export_desc'))
-        file_row, self.sh_file = self.path_field(t('sh_file'), 'm_sh_file', 'file', ['3dsnx-shaders'])
+        file_row, self.sh_file = self.path_field(t('sh_file'), 'm_sh_file', 'file', ['3dsnx-shaders'], on_set=lambda p: self.sh_file_picked(p))
+        self.sh_file_info = soft('', size=13)
+        self.sh_target = ft.Dropdown(label=t('sh_target'), dense=True, expand=True, text_size=13, options=[])
+        self.sh_file_picked(self.sh_file.value, quiet=True)
         import_card = card(t('sh_import_title'), [
-            file_row,
-            ft.Row([ft.Container(expand=True), ft.FilledButton(t('sh_import'), icon=ft.Icons.UPLOAD, on_click=lambda e: self.sh_import(conn))])],
+            file_row, self.sh_file_info,
+            ft.Row([self.sh_target, ft.FilledButton(t('sh_import'), icon=ft.Icons.UPLOAD, on_click=lambda e: self.sh_import(conn))], spacing=12,
+                   vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            soft(t('sh_target_note'), size=12)],
             icon=ft.Icons.UPLOAD_OUTLINED, subtitle=t('sh_import_desc'))
         sync_card = card(t('sh_sync_title'), [
             ft.Row([soft(t('sh_sync_desc'), size=13, expand=True),
@@ -1305,16 +1653,24 @@ class App:
                    vertical_alignment=ft.CrossAxisAlignment.CENTER)], icon=ft.Icons.SYNC_ALT)
         warn = ft.Container(note(t('sh_note'), ft.Icons.SHIELD_OUTLINED, ft.Colors.ON_TERTIARY_CONTAINER), padding=14, border_radius=12,
                             bgcolor=ft.Colors.TERTIARY_CONTAINER)
-        return ft.Column([heading(t('sh_title'), t('sh_sub')), warn, conn.control,
+        deko = ft.Container(note(t('sh_deko_only'), ft.Icons.INFO_OUTLINE, ft.Colors.ON_SECONDARY_CONTAINER), padding=14, border_radius=12,
+                            bgcolor=ft.Colors.SECONDARY_CONTAINER)
+        return ft.Column([heading(t('sh_title'), t('sh_sub')), deko, warn, conn.control,
                           export_card, import_card,
                           sync_card], spacing=18)
 
+    def sh_known(self):
+        return example_known() if self.shot else core.known_games(self.s.get('m_games') or os.path.join(core.ROOT, 'games'))
+
     def sh_fill_games(self, on_console=None):
-        known = example_known() if self.shot else core.known_games(self.s.get('m_games') or os.path.join(core.ROOT, 'games'))
+        """on_console: {title id: shaders in its pack} read from a console (the games known on this PC otherwise)"""
+        known = self.sh_known()
         tids = list(on_console) if on_console is not None else list(known)
         opts = []
         for tid in tids:
             name = known.get(tid, (t('sh_unknown'), ''))[0]
+            if on_console is not None:
+                name += '  ·  ' + t('sh_count', n=on_console[tid])
             opts.append(ft.dropdown.Option(tid, name))
         self.sh_games.options = opts
         if opts and not self.sh_tid.value:
@@ -1331,11 +1687,14 @@ class App:
         def go(task):
             link = core.open_link(kind, self.s)
             try:
-                tids = core.cache_titles(link)
+                import dk_shaders
+                tids = dk_shaders.console_packs(link)
             finally:
                 link.close()
             self.sh_tid.value = ''
             self.sh_fill_games(tids)
+            for tid, n in tids.items():
+                self.out(f"  {tid}  {self.sh_known().get(tid, (t('sh_unknown'), ''))[0]}: {t('sh_count', n=n)}")
             self.out(t('sh_scan_found', n=len(tids)) if tids else t('sh_scan_none'))
         self.run_task(t('sh_scan'), [(t('sh_scan'), 'fn', go)])
 
@@ -1360,18 +1719,48 @@ class App:
             self.run_task(t('step_export'), [(t('step_export'), 'fn', go)])
         self.pick_file(save, t('save_shaders_title'), ['3dsnx-shaders'], save_name=tid + core.SHARE_EXT)
 
+    def sh_file_picked(self, path, quiet=False):
+        """a .3dsnx-shaders file chosen: which game it is for and how many it holds, and that game as the one to add them to"""
+        import dk_shaders
+        known = self.sh_known()
+        tid = None
+        if self.shot:
+            tid, n = next(iter(known), '0004000000000000'), 1234
+        elif path and os.path.isfile(path):
+            try:
+                tid, n = dk_shaders.share_info(path)
+            except ValueError as e:
+                self.sh_file_info.value = t('sh_file_bad', err=e)
+                self.sh_file_info.color = ft.Colors.ERROR
+        else:
+            self.sh_file_info.value = ''
+        if tid:
+            self.sh_file_info.value = t('sh_file_info', game=known.get(tid, (t('sh_unknown'), ''))[0], tid=tid, n=n)
+            self.sh_file_info.color = ft.Colors.ON_SURFACE_VARIANT
+        tids = ([tid] if tid else []) + [x for x in known if x != tid]
+        self.sh_target.options = [ft.dropdown.Option(x, f"{known.get(x, (t('sh_unknown'), ''))[0]}  ({x})") for x in tids]
+        self.sh_target.value = tid or (tids[0] if tids else None)
+        if not quiet:
+            self.update()
+
     def sh_import(self, conn):
         f = (self.s.get('m_sh_file') or '').strip()
         if not f or not os.path.isfile(f):
             self.toast(t('sh_need_file'), error=True)
             return
+        import dk_shaders
+        try:
+            dk_shaders.share_info(f)
+        except ValueError as e:
+            self.toast(t('sh_file_bad', err=e), error=True)
+            return
         kind = conn.kind()
+        target = self.sh_target.value
 
         def go(task):
-            import dk_shaders
             link = core.open_link(kind, self.s)
             try:
-                dk_shaders.import_shaders(link, f, log=self.out)
+                dk_shaders.import_shaders(link, f, log=self.out, tid=target)
             finally:
                 link.close()
         self.run_task(t('step_import'), [(t('step_import'), 'fn', go)])
@@ -1382,12 +1771,234 @@ class App:
             self.toast(t('sh_sync_ttx'), error=True)
             return
         try:
-            where = ['--sd', core.link_target('sd', self.s)] if kind == 'sd' else ['--ftp', f"{self.s['ftp_host']}:{self.s['ftp_port']}"]
+            where = (['--sd', core.link_target(kind, self.s)] if kind in ('sd', 'folder')
+                     else ['--ftp', f"{self.s['ftp_host']}:{self.s['ftp_port']}"])
         except RuntimeError as e:
             self.toast(str(e), error=True)
             return
         argv = [sys.executable, '-u', os.path.join(HERE, 'dk_shaders.py'), 'sync'] + where
         self.run_task(t('sh_sync_title'), [(t('sh_sync'), 'proc', (argv, None, t('sh_sync_title')))])
+
+    # ---------------------------------------------------------------- 4. Texturas
+    def build_textures(self):
+        if not hasattr(self, 'conn_pickers'):
+            self.conn_pickers = []
+        conn = ConnectionPicker(self)
+        self.conn_pickers.append(conn)
+        self.tx_conn = conn
+        self.tx_path = None      # the pack chosen on this PC
+        self.tx_info = None      # texmods.probe of it, or {'error': ...}
+        self.tx_state = None     # texmods.state of the console, once read
+        self.tx_path_text = soft(t('tx_none'), size=13, expand=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)
+        self.tx_games = ft.Dropdown(label=t('tx_game'), dense=True, expand=True, text_size=13, options=[],
+                                    on_change=lambda e: self.tx_game_picked(e.control.value))
+        self.tx_tid = ft.TextField(label=t('tx_tid'), dense=True, width=220, border_radius=10, text_size=13,
+                                   text_style=ft.TextStyle(font_family=MONO))
+        self.tx_name = ft.TextField(label=t('tx_name'), dense=True, expand=True, border_radius=10, text_size=13)
+        self.tx_after = ft.Checkbox(label=t('tx_activate_after'), value=True)
+        self.tx_found = ft.Column([], spacing=8)
+        self.tx_game_row = ft.Row([self.tx_games, self.tx_tid], spacing=12)
+        self.tx_code_box = ft.Container(visible=False, padding=14, border_radius=12, bgcolor=ft.Colors.ERROR_CONTAINER)
+        self.tx_send_btn = ft.FilledButton(t('tx_send'), icon=ft.Icons.UPLOAD, on_click=lambda e: self.tx_send(conn))
+        self.tx_fill_games()
+        add_card = card(t('tx_add_title'), [
+            ft.Row([ft.OutlinedButton(t('tx_pick_file'), icon=ft.Icons.FOLDER_ZIP_OUTLINED,
+                                      on_click=lambda e: self.pick_file(self.tx_pick, t('tx_pick_title'), core.MOD_EXTS)),
+                    ft.OutlinedButton(t('tx_pick_dir'), icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                                      on_click=lambda e: self.pick_dir(self.tx_pick, t('tx_pick_title'))),
+                    self.tx_path_text], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            self.tx_found, self.tx_game_row, self.tx_code_box,
+            ft.Row([self.tx_name], spacing=12),
+            ft.Row([self.tx_after, ft.Container(expand=True), self.tx_send_btn], vertical_alignment=ft.CrossAxisAlignment.CENTER)],
+            icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED, subtitle=t('tx_add_desc'))
+        self.tx_list = ft.Column([soft(t('tx_not_read'), size=13)], spacing=10)
+        console_card = card(t('tx_console_title'), [self.tx_list], icon=ft.Icons.SD_STORAGE_OUTLINED, subtitle=t('tx_console_desc'),
+                            trailing=ft.FilledTonalButton(t('tx_read'), icon=ft.Icons.REFRESH, on_click=lambda e: self.tx_read(conn)))
+        info = ft.Container(note(t('tx_note'), ft.Icons.INFO_OUTLINE, ft.Colors.ON_TERTIARY_CONTAINER), padding=14, border_radius=12,
+                            bgcolor=ft.Colors.TERTIARY_CONTAINER)
+        if self.shot:  # example state: a made-up pack and console
+            hd = core.tr('hd-textures', 'texturas-hd')
+            self.tx_path = f'D:/3DS/mods/{hd}.7z'
+            self.tx_name.value = hd
+            self.tx_info = {'tids': [], 'textures': 1624, 'built': True}
+            self.tx_state = {EXAMPLE_TID.upper(): {'stored': [core.tr('retro-textures', 'texturas-retro')], 'active': hd},
+                             '000400000F800200': {'stored': [core.tr('test-pack', 'pack-de-prueba')], 'active': None}}
+            self.tx_draw()
+        self.tx_show()
+        return ft.Column([heading(t('tx_title'), t('tx_sub')), info, conn.control, add_card, console_card], spacing=18)
+
+    def tx_known(self):
+        return example_known() if self.shot else core.known_games(self.s.get('m_games') or os.path.join(core.ROOT, 'games'))
+
+    def tx_game_label(self, tid):
+        name = self.tx_known().get(tid.lower(), (None, ''))[0]
+        return name or t('sh_unknown')
+
+    def tx_fill_games(self, only=None):
+        known = self.tx_known()
+        tids = [x.lower() for x in only] if only else list(known)
+        self.tx_games.options = [ft.dropdown.Option(x, known.get(x, (t('sh_unknown'), ''))[0]) for x in tids]
+
+    def tx_game_picked(self, tid):
+        self.tx_tid.value = (tid or '').upper()
+        self.update()
+
+    def tx_pick(self, path):
+        if not path:
+            return
+        self.tx_path, self.tx_info = path, None
+        self.tx_name.value = __import__('texmods').default_name(path)
+        self.tx_show()
+        self.update()
+
+        def read():
+            import texmods
+            try:
+                self.tx_info = texmods.probe(path)
+            except Exception as e:
+                self.tx_info = {'error': str(e)}
+            self.tx_show()
+            self.update()
+        threading.Thread(target=read, daemon=True).start()
+
+    def tx_show(self):
+        """the chosen pack: which game it is for (or the question), and whether part of it must go to the build"""
+        info, p = self.tx_info, self.tx_path
+        self.tx_path_text.value = p or t('tx_none')
+        self.tx_path_text.tooltip = p
+        found, ask = [], False
+        self.tx_code_box.visible = False
+        if p and info is None:
+            found.append(ft.Row([ft.ProgressRing(width=16, height=16, stroke_width=2), soft(t('tx_reading'), size=13)], spacing=8))
+        elif info and info.get('error'):
+            found.append(ft.Text(t('mod_bad', why=info['error']), size=13, color=ft.Colors.ERROR))
+        elif info:
+            tids = [x for x in info['tids']]
+            if info['textures']:
+                found.append(soft(t('tx_count', n=info['textures']), size=13))
+            else:
+                found.append(ft.Text(t('tx_no_textures'), size=13, color=ft.Colors.ERROR))
+            if len(tids) == 1:
+                tid = tids[0].upper()
+                self.tx_tid.value = tid
+                found.append(ft.Row([chip(t('tx_found', name=self.tx_game_label(tid)), ft.Icons.CHECK_CIRCLE_OUTLINE),
+                                     ft.Text(tid, size=12, font_family=MONO, color=ft.Colors.ON_SURFACE_VARIANT)], spacing=10))
+            elif tids:
+                ask = True
+                self.tx_fill_games(tids)
+                found.append(note(t('tx_found_many'), ft.Icons.HELP_OUTLINE, ft.Colors.PRIMARY))
+            else:
+                ask = True
+                self.tx_fill_games()
+                found.append(note(t('tx_ask_game'), ft.Icons.HELP_OUTLINE, ft.Colors.PRIMARY))
+            if info['built']:
+                body = [ft.Row([ft.Icon(ft.Icons.CODE, size=18, color=ft.Colors.ON_ERROR_CONTAINER),
+                                ft.Text(t('tx_code_title'), size=14, weight=ft.FontWeight.W_600, color=ft.Colors.ON_ERROR_CONTAINER)], spacing=8),
+                        ft.Text(t('tx_code'), size=12.5, color=ft.Colors.ON_ERROR_CONTAINER)]
+                if info['textures']:
+                    body.append(ft.Text(t('tx_code_also'), size=12.5, color=ft.Colors.ON_ERROR_CONTAINER))
+                body.append(ft.Row([ft.FilledButton(t('tx_add_build'), icon=ft.Icons.BUILD_OUTLINED, on_click=lambda e: self.tx_to_build())],
+                                   alignment=ft.MainAxisAlignment.END))
+                self.tx_code_box.content = ft.Column(body, spacing=8)
+                self.tx_code_box.visible = True
+        self.tx_found.controls = found
+        self.tx_game_row.visible = ask
+        ok = bool(info and not info.get('error') and info.get('textures'))
+        self.tx_send_btn.disabled = not ok
+        self.tx_name.disabled = not ok
+        self.tx_after.disabled = not ok
+
+    def tx_to_build(self):
+        tid = (self.tx_tid.value or '').strip().lower()
+        self.add_mod(self.tx_path)
+        mine = ((self.game or {}).get('title_id') or '').lower()
+        self.toast(t('tx_added_build') if not tid or tid == mine else t('tx_added_other', tid=tid.upper()))
+        self.show('juego')
+
+    def tx_task(self, conn, what, work, reread=True):
+        """work(link, log, progress) on the console, then the list read again"""
+        kind = conn.kind()
+
+        def go(task):
+            import texmods
+            link = core.open_link(kind, self.s)
+            try:
+                work(texmods, link, self.out, lambda d, n: self.status_set(what + '…', f'{d} / {n}' if n < 100000 else
+                                                                         f'{core.size_text(d)} / {core.size_text(n)}', d / max(n, 1)))
+                if reread:
+                    self.tx_state = texmods.state(link)
+            finally:
+                link.close()
+            self.tx_draw()
+        self.run_task(what, [(what, 'fn', go)])
+
+    def tx_send(self, conn):
+        tid = (self.tx_tid.value or '').strip().lower().removeprefix('0x')
+        if not (self.tx_info and self.tx_info.get('textures')):
+            self.toast(t('tx_need_pack'), error=True)
+            return
+        if not core.re.fullmatch(r'[0-9a-f]{16}', tid):
+            self.toast(t('tx_need_tid'), error=True)
+            return
+        import texmods
+        name, path, on = texmods.pack_name(self.tx_name.value or 'pack'), self.tx_path, self.tx_after.value
+
+        def work(tm, link, log, prog):
+            tm.send(link, path, tid, name, log, prog)
+            if on:
+                tm.activate(link, tid, name, log, prog)
+        self.tx_task(conn, t('step_tx_send'), work)
+
+    def tx_read(self, conn):
+        self.tx_task(conn, t('step_tx_read'), lambda tm, link, log, prog: None)
+
+    def tx_on(self, tid, name):
+        if self.tx_conn.kind() == 'ttx':
+            self.out(t('tx_ttx_slow'))
+        self.tx_task(self.tx_conn, t('step_tx_on'), lambda tm, link, log, prog: tm.activate(link, tid, name, log, prog))
+
+    def tx_off(self, tid):
+        if self.tx_conn.kind() == 'ttx':
+            self.out(t('tx_ttx_slow'))
+        self.tx_task(self.tx_conn, t('step_tx_off'), lambda tm, link, log, prog: tm.deactivate(link, tid, log, prog))
+
+    def tx_delete(self, tid, name):
+        self.confirm(t('tx_delete_title'), t('tx_delete_q', name=name),
+                     lambda: self.tx_task(self.tx_conn, t('step_tx_delete'), lambda tm, link, log, prog: tm.remove(link, tid, name)))
+
+    def tx_draw(self):
+        """the console's packs, a block for each game"""
+        st = self.tx_state
+        if st is None:
+            self.tx_list.controls = [soft(t('tx_not_read'), size=13)]
+            return
+        if not st:
+            self.tx_list.controls = [soft(t('tx_empty'), size=13)]
+            return
+        blocks = []
+        for tid in sorted(st, key=lambda x: self.tx_game_label(x).lower()):
+            g = st[tid]
+            rows = [ft.Row([ft.Text(self.tx_game_label(tid), size=14, weight=ft.FontWeight.W_600),
+                            ft.Text(tid, size=12, font_family=MONO, color=ft.Colors.ON_SURFACE_VARIANT)], spacing=10,
+                           vertical_alignment=ft.CrossAxisAlignment.CENTER)]
+            if g['active'] is not None:
+                label = g['active'] or t('tx_by_hand')
+                rows.append(ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE, size=18, color=ft.Colors.PRIMARY),
+                                    ft.Text(label, size=13, expand=True), chip(t('tx_active'), bg=ft.Colors.PRIMARY_CONTAINER,
+                                                                             color=ft.Colors.ON_PRIMARY_CONTAINER),
+                                    ft.OutlinedButton(t('tx_off'), icon=ft.Icons.TOGGLE_OFF_OUTLINED, on_click=lambda e, x=tid: self.tx_off(x))],
+                                   spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+            for name in g['stored']:
+                rows.append(ft.Row([ft.Icon(ft.Icons.INVENTORY_2_OUTLINED, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(name, size=13, expand=True),
+                                    ft.FilledTonalButton(t('tx_on'), icon=ft.Icons.TOGGLE_ON_OUTLINED,
+                                                         on_click=lambda e, x=tid, n=name: self.tx_on(x, n)),
+                                    ft.IconButton(ft.Icons.DELETE_OUTLINE, tooltip=t('tx_delete'), icon_size=18,
+                                                  on_click=lambda e, x=tid, n=name: self.tx_delete(x, n))],
+                                   spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+            blocks.append(ft.Container(ft.Column(rows, spacing=6), padding=12, border_radius=12, bgcolor=SURF,
+                                       border=ft.border.all(1, ft.Colors.with_opacity(0.6, ft.Colors.OUTLINE_VARIANT))))
+        self.tx_list.controls = blocks
 
     # ---------------------------------------------------------------- 5. Ajustes
     def build_settings(self):
@@ -1406,7 +2017,13 @@ class App:
                                                       ft.Segment('light', label=ft.Text(t('theme_light')), icon=ft.Icon(ft.Icons.LIGHT_MODE_OUTLINED)),
                                                       ft.Segment('dark', label=ft.Text(t('theme_dark')), icon=ft.Icon(ft.Icons.DARK_MODE_OUTLINED))],
                                             on_change=lambda e: self.set_theme(next(iter(e.control.selected))))
-        look = card(t('set_look'), [ft.Text(t('set_theme'), size=14), self.theme_seg], icon=ft.Icons.PALETTE_OUTLINED)
+        self.lang_seg = ft.SegmentedButton(selected={LANG}, allow_empty_selection=False, show_selected_icon=True,
+                                           segments=[ft.Segment(code, label=ft.Text(name)) for code, name in LANGS],
+                                           on_change=lambda e: self.set_lang(next(iter(e.control.selected))))
+        look = card(t('set_look'), [ft.Text(t('set_theme'), size=14), self.theme_seg,
+                                    ft.Row([ft.Icon(ft.Icons.TRANSLATE, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
+                                            ft.Text(t('set_lang'), size=14)], spacing=8),
+                                    self.lang_seg, soft(t('set_lang_desc'), size=12)], icon=ft.Icons.PALETTE_OUTLINED)
 
         def seg(key, choices):
             return ft.SegmentedButton(selected={self.s.get(key)}, allow_empty_selection=False, show_selected_icon=False,
@@ -1416,7 +2033,8 @@ class App:
             ft.Row([ft.Text(t('target_title'), size=14, width=120), seg('m_target', [('switch', t('target_switch')), ('switch2', t('target_switch2'))])],
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ft.Row([ft.Text(t('renderer_title'), size=14, width=120),
-                    seg('m_backend', [('both', 'Ambos'), ('deko3d', 'deko3d'), ('gl', 'OpenGL')])], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    seg('m_backend', [('both', t('renderer_both_short')), ('deko3d', 'deko3d'), ('gl', 'OpenGL')])],
+                   vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ft.Row([ft.Text(t('shaders_title'), size=14, width=120),
                     ft.Switch(label=t('shaders_switch'), value=bool(self.s.get('m_shaders', True)),
                               on_change=lambda e: self.default_changed('m_shaders', e.control.value))], vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -1476,7 +2094,8 @@ class ConnectionPicker:
         self.seg = ft.SegmentedButton(selected={s.get('m_link', 'sd')}, allow_empty_selection=False, show_selected_icon=False,
                                       segments=[ft.Segment('sd', label=ft.Text(t('conn_sd')), icon=ft.Icon(ft.Icons.SD_CARD_OUTLINED)),
                                                 ft.Segment('ftp', label=ft.Text(t('conn_ftp')), icon=ft.Icon(ft.Icons.LAN_OUTLINED)),
-                                                ft.Segment('ttx', label=ft.Text(t('conn_ttx')), icon=ft.Icon(ft.Icons.BOLT))],
+                                                ft.Segment('ttx', label=ft.Text(t('conn_ttx')), icon=ft.Icon(ft.Icons.BOLT)),
+                                                ft.Segment('folder', label=ft.Text(t('conn_folder')), icon=ft.Icon(ft.Icons.FOLDER_OUTLINED))],
                                       on_change=lambda e: self.kind_changed(next(iter(e.control.selected))))
         self.desc = note('')
         self.drives = ft.Dropdown(label=t('conn_drive'), dense=True, width=300, text_size=13, options=[],
@@ -1497,8 +2116,12 @@ class ConnectionPicker:
         self.ttx_port = ft.TextField(label=t('conn_port'), value=str(s.get('m_ttx_port', core.TTX_PORT)), dense=True, width=110,
                                      border_radius=10, text_size=13, on_blur=lambda e: self.app.set('m_ttx_port', e.control.value.strip() or str(core.TTX_PORT)))
         self.ttx_row = ft.Row([self.ttx_host, self.ttx_port], spacing=10)
+        self.dest_name = soft('', size=12)
+        self.dest_row = ft.Row([ft.TextButton(t('conn_folder_pick'), icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                                              on_click=lambda e: app.pick_dir(self.dest_picked, t('conn_folder'))),
+                                ft.Container(self.dest_name, expand=True)], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.result = ft.Row([], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)
-        self.control = card(t('conn_title'), [self.seg, self.desc, self.sd_row, self.ftp_row, self.ttx_row,
+        self.control = card(t('conn_title'), [self.seg, self.desc, self.sd_row, self.ftp_row, self.ttx_row, self.dest_row,
                                               ft.Row([ft.FilledTonalButton(t('conn_test'), icon=ft.Icons.WIFI_TETHERING, on_click=lambda e: self.test()),
                                                       self.result], spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                             icon=ft.Icons.CABLE)
@@ -1517,12 +2140,19 @@ class ConnectionPicker:
         self.app.set('m_sd', p)
         self.refresh(True)
 
+    def dest_picked(self, p):
+        if p:
+            self.app.set('m_dest', p)
+        self.refresh()
+
     def refresh(self, scan=False, update=True):
         s = self.app.s
         kind = self.kind()
         self.seg.selected = {kind}
         self.desc.controls[1].value = t('conn_' + kind + '_desc')
         self.sd_row.visible, self.ftp_row.visible, self.ttx_row.visible = kind == 'sd', kind == 'ftp', kind == 'ttx'
+        self.dest_row.visible = kind == 'folder'
+        self.dest_name.value = s.get('m_dest') or t('conn_folder_none')
         self.ftp_host.value, self.ftp_port.value = s.get('ftp_host', ''), str(s.get('ftp_port', '5000'))
         self.ttx_host.value, self.ttx_port.value = s.get('m_ttx_host', ''), str(s.get('m_ttx_port', core.TTX_PORT))
         if kind == 'sd' and (scan or not self.drives.options):
@@ -1567,33 +2197,54 @@ def quote(a):
 
 
 # ---------------------------------------------------------------- --screenshot: example state, nothing real touched
-EXAMPLE_NAME, EXAMPLE_SHORT, EXAMPLE_TID, EXAMPLE_DUMP = 'Mi juego de 3DS', 'mijuego', '000400000F800100', 'D:/3DS/mi-juego.3ds'
+EXAMPLE_TID = '000400000F800100'
+
+
+def example_name():
+    return core.tr('My 3DS game', 'Mi juego de 3DS')
+
+
+def example_short():
+    return core.tr('mygame', 'mijuego')
+
+
+def example_dump():
+    return core.tr('D:/3DS/my-game.3ds', 'D:/3DS/mi-juego.3ds')
+
+
+def example_user():
+    return core.tr('C:/Users/you', 'C:/Users/tu')
 
 
 def example_settings():
     return {
-        'devkitpro': 'C:/devkitPro', 'm_games': 'C:/3ds-nx/games', 'm_work': '', 'm_3ds_keys': 'C:/Users/tu/.3ds',
-        'keys': 'C:/Users/tu/.3ds-nx/prod.keys', 'hacbrewpack': 'C:/3ds-nx/third_party/nxtools/hacbrewpack.exe',
-        'hbloader': 'C:/3ds-nx/third_party/nxtools/nx-hbloader', 'm_source': EXAMPLE_DUMP, 'm_name': EXAMPLE_SHORT,
-        'm_update': 'D:/3DS/mi-juego (update).cia', 'm_dlc': '', 'm_mod': '',
+        'devkitpro': 'C:/devkitPro', 'm_games': 'C:/3ds-nx/games', 'm_work': '', 'm_3ds_keys': f'{example_user()}/.3ds',
+        'keys': f'{example_user()}/.3ds-nx/prod.keys', 'hacbrewpack': 'C:/3ds-nx/third_party/nxtools/hacbrewpack.exe',
+        'hbloader': 'C:/3ds-nx/third_party/nxtools/nx-hbloader', 'm_source': example_dump(), 'm_name': example_short(),
+        'm_update': core.tr('D:/3DS/my-game (update).cia', 'D:/3DS/mi-juego (update).cia'), 'm_dlc': '', 'm_mod': '',
         'm_target': 'switch', 'm_backend': 'both', 'm_shaders': True, 'm_jobs': os.cpu_count() or 8, 'm_link': 'sd', 'm_sd': 'I:',
         'ftp_host': '192.168.1.20', 'ftp_port': '5000', 'm_ttx_host': '192.168.1.20', 'm_ttx_port': '28302',
-        'm_ready': f'C:/3ds-nx/build_switch/{EXAMPLE_SHORT}/sd', 'm_log_open': True, 'm_theme': 'system', 'm_sh_file': '',
+        'm_ready': f'C:/3ds-nx/build_switch/{example_short()}/sd', 'm_log_open': True, 'm_theme': 'system', 'm_sh_file': '',
     }
 
 
 def example_requirements():
+    tr = core.tr
     ok = lambda n, use, d: (n, use, True, d, [])  # noqa: E731
-    return [ok('Python 3.10 o más nuevo', 'todo', sys.version.split()[0]),
-            ok('devkitPro (devkitA64)', 'compilar', 'C:/devkitPro/devkitA64/bin/aarch64-none-elf-gcc.exe'),
-            ok('libnx y switch-tools', 'compilar', 'ok'), ok('switch-mesa, libdrm_nouveau, glad (OpenGL)', 'compilar', 'ok'),
-            ok('ounce-devkit (opcional)', 'el NRO de Switch 2', 'ok'), ok('Pillow (opcional)', 'el ícono del juego', 'ok'),
-            ('hacBrewPack (opcional)', 'el NSP', False, 'C:/3ds-nx/third_party/nxtools/hacbrewpack.exe',
-             [('Descargar', ('none',)), ('Elegir archivo…', ('none',)), ('Página', ('url', ''))]),
-            ok('nx-hbloader (opcional)', 'el NSP', 'C:/3ds-nx/third_party/nxtools/nx-hbloader'),
-            ('prod.keys de tu consola (opcional)', 'el NSP', False, 'C:/Users/tu/.3ds-nx/prod.keys',
-             [('Traer de la consola por FTP', ('none',)), ('Elegir archivo…', ('none',)), ('Lockpick_RCM', ('url', ''))]),
-            ok('Archivos de sistema del 3DS (opcional)', 'los juegos que usan la fuente o los Mii', '7 importados')]
+    opt, build, nsp = tr(' (optional)', ' (opcional)'), tr('building', 'compilar'), tr('the NSP', 'el NSP')
+    pick = tr('Choose file…', 'Elegir archivo…')
+    return [ok(tr('Python 3.10 or newer', 'Python 3.10 o más nuevo'), tr('everything', 'todo'), sys.version.split()[0]),
+            ok('devkitPro (devkitA64)', build, 'C:/devkitPro/devkitA64/bin/aarch64-none-elf-gcc.exe'),
+            ok(tr('libnx and switch-tools', 'libnx y switch-tools'), build, 'ok'), ok('switch-mesa, libdrm_nouveau, glad (OpenGL)', build, 'ok'),
+            ok('ounce-devkit' + opt, tr('the Switch 2 NRO', 'el NRO de Switch 2'), 'ok'),
+            ok('Pillow' + opt, tr("the game's icon", 'el ícono del juego'), 'ok'),
+            ('hacBrewPack' + opt, nsp, False, 'C:/3ds-nx/third_party/nxtools/hacbrewpack.exe',
+             [(tr('Download', 'Descargar'), ('none',)), (pick, ('none',)), (tr('Page', 'Página'), ('url', ''))]),
+            ok('nx-hbloader' + opt, nsp, 'C:/3ds-nx/third_party/nxtools/nx-hbloader'),
+            (tr("Your console's prod.keys", 'prod.keys de tu consola') + opt, nsp, False, f'{example_user()}/.3ds-nx/prod.keys',
+             [(tr('Get from the console by FTP', 'Traer de la consola por FTP'), ('none',)), (pick, ('none',)), ('Lockpick_RCM', ('url', ''))]),
+            ok(tr('3DS system files', 'Archivos de sistema del 3DS') + opt,
+               tr('games that use the shared font or Miis', 'los juegos que usan la fuente o los Mii'), tr('7 imported', '7 importados'))]
 
 
 def example_drives():
@@ -1601,7 +2252,8 @@ def example_drives():
 
 
 def example_known():
-    return {EXAMPLE_TID.lower(): (EXAMPLE_NAME, ''), '000400000f800200': ('Otro juego de 3DS', ''), '000400000f800300': ('Un tercer juego', '')}
+    return {EXAMPLE_TID.lower(): (example_name(), ''), '000400000f800200': (core.tr('Another 3DS game', 'Otro juego de 3DS'), ''),
+            '000400000f800300': (core.tr('A third game', 'Un tercer juego'), '')}
 
 
 def example_icon():
@@ -1634,19 +2286,28 @@ def example_icon():
 
 def example_game():
     """a made-up game for --screenshot: no real game's name, title id or art"""
-    return {'kind': 'dump', 'path': EXAMPLE_DUMP, 'name': EXAMPLE_NAME, 'publisher': 'Tu editor', 'title_id': EXAMPLE_TID,
-            'icon': example_icon(), 'encrypted': False, 'error': '', 'short': EXAMPLE_SHORT, 'extracted': False}, EXAMPLE_SHORT
+    return {'kind': 'dump', 'path': example_dump(), 'name': example_name(), 'publisher': core.tr('Your publisher', 'Tu editor'),
+            'title_id': EXAMPLE_TID, 'icon': example_icon(), 'encrypted': False, 'error': '', 'short': example_short(),
+            'extracted': False}, example_short()
 
 
 def apply_example_state(app, section):
     g, short = example_game()
     app.game = g
     app.s['m_name'] = short
-    app.s['m_source'] = EXAMPLE_DUMP
+    app.s['m_source'] = example_dump()
     app.extras = {'update': app.s['m_update']}
+    mods = [core.tr('D:/3DS/mods/my-code-mod.7z', 'D:/3DS/mods/mi-mod-de-codigo.7z'), core.tr('D:/3DS/mods/hd-textures.zip', 'D:/3DS/mods/texturas-hd.zip')]
+    app.s['m_mods'] = mods
+    app.mod_info[(mods[0], EXAMPLE_TID)] = {'ok': True, 'error': '', 'card': [],
+                                            'built': ['code.bps', 'exheader', core.tr('3 versions: the one made for your game is used',
+                                                                                      '3 versiones: se usa la hecha para tu juego')]}
+    app.mod_info[(mods[1], EXAMPLE_TID)] = {'ok': True, 'error': '', 'built': [],
+                                            'card': [core.tr(f'texture pack: 1624 files → 3ds-nx/textures/{EXAMPLE_TID}',
+                                                             f'texture pack: 1624 archivos → 3ds-nx/textures/{EXAMPLE_TID}')]}
     app.ready = app.s['m_ready']
     app.last_shaders = (1843, 1843)
-    for line in ['=== Compilar ' + short, '> python -u tools/switch/build_switch.py games/' + short + ' --backend both --target switch',
+    for line in ['=== ' + t('build_what', name=short), '> python -u tools/switch/build_switch.py games/' + short + ' --backend both --target switch',
                  '==== gl', 'runtime: 268 files', 'game code: 2311 files', '  200/2311', '  400/2311', '  600/2311', '  800/2311',
                  '  1000/2311', '  1200/2311', '  1400/2311']:
         app.pending.append(line)
@@ -1671,7 +2332,8 @@ def apply_example_state(app, section):
     else:
         app.pending.clear()
         app.st_icon.name = ft.Icons.CHECK_CIRCLE
-        app.status_set(t('done'), t('done_took', took='6 min 41 s'), 1.0, '')
+        app.st_words = lambda: (t('done'), t('done_took', took='6 min 41 s'))
+        app.status_set(*app.st_words(), 1.0, '')
 
 
 def fit_screen(page):
@@ -1773,6 +2435,7 @@ def main():
     ap.add_argument('--jobs', type=int)
     ap.add_argument('--work')
     ap.add_argument('--theme', choices=('light', 'dark'), help='(--screenshot) the theme')
+    ap.add_argument('--lang', choices=('en', 'es'), default='en', help='(--screenshot) the language, English by default')
     ap.add_argument('--size', help='(--screenshot) WxH of the window, 1240x860 by default')
     ap.add_argument('--scroll', type=int, default=0, help='(--screenshot) scroll the section down this many pixels first')
     args = ap.parse_args()
@@ -1792,7 +2455,7 @@ def main():
                 pass
 
     def start(page: ft.Page):
-        app = App(page, shot)
+        app = App(page, shot, args.lang if shot else None)
         page.update()
         if shot:
             if args.theme:

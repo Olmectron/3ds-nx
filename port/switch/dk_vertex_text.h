@@ -161,10 +161,39 @@ inline bool flatten_ifs(std::string &s) {
         s.replace(at, end - at, out);
     }
 }
+// The position computed as written: no multiply and add made one fused instruction. uam (and Mesa) fuse "a * b + c" only where the
+// product has one reader in the same block, so two vertex programs that compute a position with the same PICA instructions could round
+// it differently, and what a game draws twice over the same triangles with two programs (a ground and the light over it) fought for
+// the depth test: whole triangles of the second flickered in one game, and didn't with the vertex programs on the CPU (console, 2026-12-05;
+// checked on the PC: the compiled shader differs with it). "precise" on the position reaches everything it is computed from.
+// (Its depth is not held in range here: for a day it was, a vertex at a time, and a plane a game draws past the far end, which GL
+// clips away, came out bent through the ground it lies under, in stripes: console, 2026-12-05. The PICA clamps each pixel.)
+// A game can turn it off (dk_precise = 0: precise_position = 0 in its folder's render.txt, read by the console and by the build): one
+// that draws both screens into one target, the bottom first, showed the bottom screen's picture through the top one's, and its 3D
+// objects in parts, with it on, and didn't before it (console, 2026-12-05): the top screen's depth clear, a plane at the far end,
+// computed unfused, came out just past it and was clipped away.
+// 2: the same without the word "precise" (the test of 2026-12-06): uam's code for a "precise" program lost a vertex's y in two programs
+// of one game (the ground under its backdrop missing; checked with the in-game "Compare vertex shaders": every program right without
+// it), and without it the same game's ground and the light over it fought again. Here each product goes through an XOR with a
+// uniform's 0 (uDraw.z: 0 in every draw), which no compiler sees through, so none is fused into an add, which is what "precise" was for.
+inline int dk_precise = 1;
+inline const char *const k_position_line = "gl_Position = vec4(p.x, p.y, 2.0 * (p.z * uDraw.x + uDraw.y * p.w) - p.w, p.w);";
+inline void dk_precise_position(std::string &glsl) {
+    static const char *k_p = "    vec4 p = vec4(";
+    if (const size_t at = glsl.find(k_p); dk_precise == 1 && at != std::string::npos) glsl.insert(at + 4, "precise ");
+    static const char *k_mul = "vec4 vs_mul(vec4 a, vec4 b) { return a * b; }";
+    if (const size_t at = glsl.find(k_mul); dk_precise == 2 && at != std::string::npos)
+        glsl.replace(at, strlen(k_mul), "vec4 vs_mul(vec4 a, vec4 b) { return uintBitsToFloat(floatBitsToUint(a * b) ^ floatBitsToUint(uDraw.zzzz)); }");
+    // (a text the card kept from the build of 2026-12-05 that held the depth in range: its line as now)
+    static const std::string k_old = "float zc_ = 2.0 * (p.z * uDraw.x + uDraw.y * p.w) - p.w; zc_ = mix(zc_, clamp(zc_, -p.w, p.w), p.z <= 0.0 && p.z >= -p.w); "
+                                     "gl_Position = vec4(p.x, p.y, zc_, p.w);";
+    if (const size_t at = glsl.find(k_old); at != std::string::npos) glsl.replace(at, k_old.size(), k_position_line);
+}
 // a vertex program's GLSL as uam gets it: its tests as selects (flatten_ifs) and the helpers' branches too, in the form dk_sel_form
 inline std::string dk_shape(std::string glsl, int form, uint32_t entry, uint64_t key) {
     const int was = dk_sel_form;
     dk_sel_form = form;
+    dk_precise_position(glsl);
     if (dk_flatten_ifs && !(form & 4)) {
         std::string flat = glsl;
         if (flatten_ifs(flat)) glsl = std::move(flat);
@@ -267,7 +296,7 @@ inline std::string dk_vertex_text(std::string glsl, std::vector<uint8_t> &loop_i
     const std::string from = "gl_Position = vec4(p.x, -p.y, p.z * uDraw.x + uDraw.y * p.w, p.w);";
     const size_t p = glsl.find(from);
     if (p == std::string::npos) return std::string();
-    glsl.replace(p, from.size(), "gl_Position = vec4(p.x, p.y, 2.0 * (p.z * uDraw.x + uDraw.y * p.w) - p.w, p.w);");
+    glsl.replace(p, from.size(), k_position_line);
     if (gl_text) *gl_text = glsl;
     glsl = dk_vertex_glsl(glsl, loop_ints, nullptr, entry, key);
     return glsl.empty() ? glsl : shader_text::separable_vs(glsl);

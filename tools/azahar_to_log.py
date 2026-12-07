@@ -84,10 +84,12 @@ def key_from_config(c):
         t = dict(csrc=[(src >> 4 * k) & 15 for k in range(3)], asrc=[(src >> 16 + 4 * k) & 15 for k in range(3)],
                  cmod=[(mod >> 4 * k) & 15 for k in range(3)], amod=[(mod >> 12 + 4 * k) & 7 for k in range(3)],
                  cop=ops & 15, aop=(ops >> 16) & 15)
-        if s == 0:
+        if s == 0:  # (raster.cpp: the first stage's "previous" reads its third source, colour and alpha)
             for k in (0, 1):
                 if t['csrc'][k] == 15:
                     t['csrc'][k] = t['csrc'][2]
+                if t['asrc'][k] == 15:
+                    t['asrc'][k] = t['asrc'][2]
         cs, as_ = sc & 3, (sc >> 16) & 3
         t['cmul'], t['amul'] = (1 << cs if cs < 3 else 1), (1 << as_ if as_ < 3 else 1)
         t['upd_rgb'] = int(s < 4 and (bufin >> s) & 1)

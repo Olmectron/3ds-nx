@@ -23,6 +23,51 @@ def fname(key):
     return ('t_%08x' if key & 1 else 'f_%08x') % (key & ~1)
 
 
+_FUNCTION = re.compile(r'\b[ft]_[0-9a-f]{8}\b')  # (a name fname gives)
+
+
+def code_head(names):
+    """How a file of the program's C starts: the runtime's header and a prototype for each function the file names, in address order.
+    Not guest.h, which has a prototype for every function of the program: it changes whenever one function appears or goes, and
+    every file that included it was then compiled again (a large game's 557 files, 35 minutes, for 66 that had changed), besides
+    costing each compile the reading of them all (213,000 lines: 1.5 of its 20 seconds and 280 MB). The compiled code is the same,
+    byte for byte: a prototype nothing uses compiles to nothing."""
+    return '#include "cpu.h"\n\n' + ''.join('void %s(CPU *c, u32 entry);\n' % n for n in sorted(names, key=lambda n: (n[2:], n[0]))) + '\n'
+
+
+def setjmp_like(words, i):
+    """whether the ARM code at word i is a setjmp: it saves lr and sp through r0 (stm r0 with them, or str to [r0]), then mov(s) r0, #0
+    and bx lr with nothing between but more of the buffer (the VFP registers)"""
+    lr_saved = sp_saved = False
+    for j in range(i, min(i + 40, len(words))):
+        w = words[j]
+        if w >> 28 != 0xE:
+            continue
+        if w & 0x0E100000 == 0x08000000 and (w >> 16) & 0xF == 0:  # stm r0{!}, {...}
+            lr_saved |= bool(w & 0x4000)
+            sp_saved |= bool(w & 0x2000)
+        elif w & 0x0C100000 == 0x04000000 and (w >> 16) & 0xF == 0:  # str rX, [r0, ...]
+            rt = (w >> 12) & 0xF
+            sp_saved |= rt == 13
+            lr_saved |= rt == 14
+        elif w in (0xE3A00000, 0xE3B00000):  # mov(s) r0, #0
+            if not (lr_saved and sp_saved):
+                return False
+            for k in range(j + 1, min(j + 24, len(words))):
+                x = words[k]
+                if x == 0xE12FFF1E:  # bx lr
+                    return True
+                if x & 0x0E100000 == 0x08000000 and (x >> 16) & 0xF == 0 or x & 0x0F000000 == 0x0D000000 and (x >> 16) & 0xF == 0:
+                    continue  # more of the buffer (vstm r0 / vstr)
+                if x & 0x0E000000 == 0x0C000000 or x == 0xE1A00000:
+                    continue
+                return False
+            return False
+        elif w == 0xE12FFF1E or w & 0x0E000000 == 0x0A000000:  # bx lr or a branch before the zero: not it
+            return False
+    return False
+
+
 class Analyzer:
     def __init__(self, image, log=print):
         self.img = image
@@ -35,6 +80,32 @@ class Analyzer:
         self.rel_tables = set()
         self.pc_rel_ptrs = set()
         self.extra = set()
+        self.setjmp = set()      # the program's setjmp-like functions (find_setjmp)
+
+    def find_setjmp(self):
+        """The program's own setjmp (or its copies of it), by shape, and the return address of every direct call of one as an entry.
+        The game's longjmp puts the registers back and jumps to that return address. Fast code can't be entered there from the
+        dispatcher (the caller's saved registers and stack pointer are C locals of frames that are gone), so the rest of the calling
+        function is made a part of its own, which the runtime calls and comes back to with the host's setjmp and longjmp
+        (Emitter.emit_function's rt_jmp_tail, runtime/core.cpp). A fighting game stopped entering its fights without it (2026-12-05).
+        Calls through a register or from a module aren't found here: those still go the dispatcher's way."""
+        text = self.img.text
+        words = struct.unpack_from('<%dI' % (len(text.data) // 4), text.data)
+        # (a setjmp starts by storing registers through r0: stm r0{!}, {...} with lr or sp in it)
+        starts = [k for k, w in enumerate(words) if w & 0xFFDF0000 == 0xE8800000 and w & 0x6000 and setjmp_like(words, k)]
+        # the first of each run: the stores after the first one match the shape too
+        self.setjmp = {text.addr + 4 * k for n, k in enumerate(starts) if not n or k - starts[n - 1] > 8}
+        calls = 0
+        for k, w in enumerate(words):
+            if w & 0x0F000000 == 0x0B000000 and w >> 28 != 0xF:  # bl
+                off = w & 0xFFFFFF
+                if off & 0x800000:
+                    off -= 0x1000000
+                if text.addr + 4 * k + 8 + 4 * off in self.setjmp:
+                    self.extra.add(text.addr + 4 * k + 4)
+                    calls += 1
+        if self.setjmp:
+            self.log('setjmp-like functions: %s; %d direct calls of them' % (' '.join('%08x' % a for a in sorted(self.setjmp)), calls))
 
     def decode(self, addr, th):
         k = addr | th
@@ -56,7 +127,8 @@ class Analyzer:
                 if w is None:
                     return None
                 i = arm.decode(addr, w, self.ctx)
-                self.fixup_arm(i)
+                if i.kind != OP or (w & 0x0FEF0000) == 0x008F0000:  # (what fixup_arm looks at: most instructions are neither)
+                    self.fixup_arm(i)
             self.cache[k] = i
         return i
 
@@ -388,50 +460,50 @@ class Analyzer:
         insts = {}
         work = [start]
         ok = True
+        cache, funcs = self.cache, self.funcs
         while work:
             a = work.pop()
             if a in insts:
                 continue
-            i = self.decode(a, th)
+            i = cache.get(a | th)
             if i is None:
-                ok = False
-                continue
+                i = self.decode(a, th)
+                if i is None:
+                    ok = False
+                    continue
             insts[a] = i
             if limit and len(insts) > limit:
                 return insts, ok
-            if i.kind == UDF and not self.is_trap(i):
-                ok = False
-            if i.kind == B:
+            kind = i.kind
+            if kind == B:
                 tk = i.target
-                if (tk | th) not in self.funcs or tk == start:
+                if (tk | th) not in funcs or tk == start:
                     work.append(tk)
-            if i.kind == JMP and i.jt is None:
-                i.jt = self.jump_table(i, th)
-            if i.kind == JMP and i.jt:
-                for t in i.jt:
-                    if (t & 1) == th and t not in insts:
-                        work.append(t & ~1)
-            if i.falls_through:
+            elif kind == JMP:
+                if i.jt is None:
+                    i.jt = self.jump_table(i, th)
+                if i.jt:
+                    for t in i.jt:
+                        if (t & 1) == th and t not in insts:
+                            work.append(t & ~1)
+            elif kind == UDF and not self.is_trap(i):
+                ok = False
+            if i.cond != 14 or kind == OP or kind == CALL or kind == ICALL or kind == SVC:  # (Ins.falls_through)
                 nxt = a + i.size
-                if nxt != start and (nxt | th) in self.funcs:
+                if nxt != start and (nxt | th) in funcs:
                     continue  # tail call into the next function
                 work.append(nxt)
         return insts, ok
 
-    def gap_candidates(self):
+    def gap_candidates(self, cov, lits):
         """Code addresses suggested by the parts of .text no function covers: pointers into .text stored there
-        (tables), and whatever stands right after a function's last instruction."""
+        (tables), and whatever stands right after a function's last instruction. cov: the address of every instruction of
+        the ARM functions; lits: the literals they load.
+        discover gathers both as it explores each function. A function found later cuts an earlier one short, but what is
+        cut off is the later function's own (the walk goes on from where it stopped, and stops nowhere else), so all of them
+        together cover the same instructions as when each was explored; exploring every function again here to find that out
+        was a sixth of discover's time."""
         img = self.img
-        cov = set()
-        lits = set()
-        for k in self.funcs:
-            insts, _ = self.explore(k)
-            if k & 1:
-                continue
-            cov |= set(insts)
-            for i in insts.values():
-                if i.reads_pc_lit is not None:
-                    lits.add(i.reads_pc_lit & ~3)
         out = set()
         for text in img.texts:
             self.gap_scan(text, cov, lits, out)
@@ -492,6 +564,7 @@ class Analyzer:
 
     def discover(self):
         img = self.img
+        self.find_setjmp()
         queue = [img.entry]
         self.funcs[img.entry] = True
         for e in img.extra_entries:  # CRO OnLoad / OnExit / OnUnresolved
@@ -504,13 +577,13 @@ class Analyzer:
             if s in img.texts:
                 continue
             d = s.data
-            for off in range(0, len(d) - 3, 4):
-                v = struct.unpack_from('<I', d, off)[0]
+            for v in set(struct.unpack_from('<%dI' % (len(d) // 4), d)):
                 if img.in_text(v & ~1):
                     candidates.add(v)
         done = set()
         gap_done = False
         gaps = set()
+        cov, lits = set(), set()  # for gap_candidates, until it has run
         lit_candidates = set()
         rounds = 0
         while True:
@@ -521,6 +594,9 @@ class Analyzer:
                     continue
                 done.add(f)
                 insts, _ = self.explore(f)
+                covers = not gap_done and not f & 1
+                if covers:
+                    cov.update(insts)
                 for i in insts.values():
                     if i.kind == B:
                         # a branch to code that saves lr is a tail call to a function of its own (not code of this
@@ -540,6 +616,8 @@ class Analyzer:
                         v = img.read32(i.reads_pc_lit)
                         if v is not None and img.in_text(v & ~1):
                             lit_candidates.add(v)
+                        if covers:
+                            lits.add(i.reads_pc_lit & ~3)
                     adr = i.word & 0x0FFF0000 if i.kind == OP and not i.thumb else 0
                     if adr in (0x028F0000, 0x024F0000):  # ADR: add rX, pc, #imm, or sub for a target behind it (a callback defined above its use)
                         imm = arm.ror(i.word & 0xFF, ((i.word >> 8) & 15) * 2)
@@ -578,7 +656,8 @@ class Analyzer:
             self.log('discovery round %d: %d functions (+%d from pointers)' % (rounds, len(self.funcs), added))
             if not queue and not gap_done:
                 gap_done = True
-                g = self.gap_candidates()
+                g = self.gap_candidates(cov, lits)
+                del cov, lits
                 for v in sorted(g):
                     if v in self.funcs or v in self.rejected:
                         continue
@@ -615,6 +694,7 @@ class Emitter:
         self.entries = []  # (key, fname, entry index)
         self.stats = defaultdict(int)
         self.undefined = []
+        self.names = None  # every function's name (named: made when first asked for, the functions being all known by then)
         self.flag_opt = True
         self.flag_returning = set()
         self.flag_reading_entries = set()
@@ -662,7 +742,6 @@ class Emitter:
         finally:
             for a, (cond, _) in fused.items():  # the instructions are shared with other functions: put them back
                 insts[a].cond = cond
-                flags._cache.pop(id(insts[a]), None)
 
     # A signed condition (GE LT GT LE) right after the subtract or compare that set the flags, reached only from it, reads the
     # compare itself: "N != V" after a - b is "a < b" signed, which C can't see through the flag arithmetic, and N and V then
@@ -692,7 +771,6 @@ class Emitter:
                 continue
             fused[a] = (i.cond, (p.addr, pat))
             i.cond += 6  # 10..13 -> 16..19
-            flags._cache.pop(id(i), None)
         return fused
 
     def _emit_function(self, key, insts, addrs, th, start, out_mask, fused):
@@ -736,20 +814,26 @@ class Emitter:
             regs |= i.regs()
             vregs |= i.vregs()
             txt = ' '.join(i.code)
-            if i.cond != 14 or any(f in txt for f in ('nf', 'zf', 'cf', 'vf')):
+            if not uses_flags and (i.cond != 14 or 'nf' in txt or 'zf' in txt or 'cf' in txt or 'vf' in txt):
                 uses_flags = True
-            if 'qf' in txt:
+            if not uses_q and 'qf' in txt:
                 uses_q = True
-            if 'ge' in txt.replace('ge(', ''):
+            if not uses_ge and 'ge' in txt.replace('ge(', ''):
                 uses_ge = True
-            if 'fpsr' in txt:
+            if not uses_fpsr and 'fpsr' in txt:
                 uses_fpsr = True
         regs.discard(15)
+        # A piece that leaves by a branch into another one hands its registers on through c->r (SO before the tail call), so
+        # what its first instruction pushes isn't only its own: a code patch's hook (the game branches into it mid-function: push
+        # everything, call, pop everything, the instruction it replaced, branch back) loaded them as 0 and gave the rest of the
+        # game's function zeros in r4-r11. Project Restoration's characters stood still and the pad did nothing (2026-12-07).
+        leaves = abi and any((i.kind == B and ((i.target | th) in self.an.funcs) and i.target != start) or
+                             (i.falls_through and i.addr + i.size not in insts) for i in insts.values())  # (falls into the next one)
         if abi and any(i.kind in (CALL, ICALL) for i in insts.values()):
             # Callees leave c->r stale for what the ABI lets them change, so anything that calls keeps its own sp. A piece
             # of a split function (no prologue of its own) must also carry every callee-saved register on to the next piece.
             regs.add(13)
-            if not self.prologue_saved(start, th):
+            if leaves or not self.prologue_saved(start, th):
                 regs |= set(range(4, 12))
         regs |= mask_regs(out_mask)  # kept in locals, so whatever it calls can't disturb them on the way back
         vregs |= mask_vregs(out_mask)
@@ -777,7 +861,7 @@ class Emitter:
             si.append('S%d = c->s[%d];' % (v, v))
         out.append('void %s(CPU *c, u32 entry) {' % fn)
         decl = []
-        unloaded = self.prologue_saved(start, th) - mask_regs(self.custom_in.get(key, 0) | out_mask) if abi else set()
+        unloaded = self.prologue_saved(start, th) - mask_regs(self.custom_in.get(key, 0) | out_mask) if abi and not leaves else set()
         if regs:
             decl.append('u32 ' + ', '.join(('r%d = 0' % r) if r in unloaded else 'r%d = c->r[%d]' % (r, r) for r in regs) + ';')
         if uses_flags and abi and key not in self.flag_returning and key not in self.flag_reading_entries:
@@ -846,6 +930,12 @@ class Emitter:
                     # a tail call into the following function
                     if self.leaves_safe() and not self.is_safe(nxt):
                         out.append('  { SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(nxt | th), self.BACK))
+                    elif abi and i.kind == CALL and i.target in an.setjmp:
+                        # the game's setjmp has just returned: the rest of this function through the runtime, which comes back to it
+                        # when the game's longjmp asks for this return address (Analyzer.find_setjmp)
+                        out.append('  c->pad = lr0; SO(); { void rt_jmp_tail(CPU *, void (*)(CPU *, u32)); rt_jmp_tail(c, %s); } return;'
+                                   % fname(nxt | th))
+                        self.stats['setjmp_calls'] += 1
                     else:
                         out.append('  c->pad = lr0; SO(); __attribute__((musttail)) return %s(c, 0x80000000u);' % fname(nxt | th))
                     self.stats['fallthrough_tail'] += 1
@@ -964,168 +1054,234 @@ class Emitter:
             return {r for r in range(4, 8) if w & (1 << r)} if (w & 0xFE00) == 0xB400 else set()
         return {r for r in range(4, 12) if w & (1 << r)} if (w & 0xFFFF0000) == 0xE92D0000 else set()
 
-    def find_flag_returning(self, keys):
+    # ------------------------------------------------------------ whole-program analysis
+    # The steps below decide things about every function from every other one (which functions hand flags back, which read them on
+    # entry, which keep to no calling convention). What they need from one function is read from it once (function_facts), by any
+    # process, and the steps then work on those facts alone: nothing here explores a function a second time. Before 2026-12-05 each
+    # step explored every function again and the flag step ran its liveness over all of them five times or more, which was most of
+    # the hour the largest game took.
+
+    def head_reads_flags(self, a, th):
+        """whether the code at a reads a flag before it sets them, within four instructions"""
+        seq = []
+        for _ in range(4):
+            n = self.an.decode(a, th)
+            seq.append(n)
+            if n is None:
+                break
+            a += n.size
+        return flags.reads_flags_first(seq)
+
+    def function_facts(self, key):
+        """One function's part of the whole-program steps, from its code and the set of functions alone:
+        (the functions it calls and then reads flags from, where it leaves into another function, whether its entry reads flags,
+        flag_demand with nothing known yet, convention_facts with --abi)"""
         an = self.an
-        fr = set()
-        tails = {}
-        for k in keys:
-            th = k & 1
-            insts, _ = an.explore(k)
-            for i in insts.values():
-                if i.kind == CALL:
-                    seq = []
-                    a = i.link
-                    for _ in range(4):
-                        n = an.decode(a, th)
-                        seq.append(n)
-                        if n is None:
-                            break
-                        a += n.size
-                    if flags.reads_flags_first(seq):
-                        fr.add(i.target)
-                if i.kind == B and (i.target | th) in an.funcs and i.target != (k & ~1):
-                    tails.setdefault(k, set()).add(i.target | th)
-                if i.falls_through and (i.addr + i.size) not in insts:
-                    tails.setdefault(k, set()).add((i.addr + i.size) | th)
-        changed = True
-        while changed:
-            changed = False
-            for f in list(fr):
-                for t in tails.get(f, ()):
+        th = key & 1
+        start = key & ~1
+        insts, _ = an.explore(key)
+        returning = set()
+        tails = set()
+        for i in insts.values():
+            if i.kind == CALL and self.head_reads_flags(i.link, th):
+                returning.add(i.target)
+            if i.kind == B and (i.target | th) in an.funcs and i.target != start:
+                tails.add(i.target | th)
+            if i.falls_through and (i.addr + i.size) not in insts:
+                tails.add((i.addr + i.size) | th)
+        return (sorted(returning), sorted(tails), self.head_reads_flags(start, th), self.flag_demand(key, insts, False, ()),
+                self.convention_facts(key, insts) if self.abi else None)
+
+    def flag_demand(self, key, insts, returns_flags, reading_tails):
+        """What one function's flag liveness asks of the others: (the functions it calls with a flag live after the call, whether a
+        flag is live at its entry). returns_flags: its callers read flags after it; reading_tails: the functions it leaves into that
+        read flags on entry. Both only ever add to the answer, which is what lets solve_flags ask again only where one changed."""
+        an = self.an
+        start = key & ~1
+        lo = flags.liveness(insts, key & 1, start, an.funcs, returns_flags, reading_tails)
+        calls = sorted({i.target for a, i in insts.items() if i.kind == CALL and lo[a] and i.target in an.funcs})
+        first = insts.get(start)
+        entry = False
+        if first is not None:
+            r, w = flags.rw(first)
+            if first.kind in (CALL, ICALL):
+                entry = bool(flags.COND_READS[first.cond])
+            else:
+                entry = bool((lo[start] & ~(w if first.cond == 14 else 0)) | r)
+        return calls, entry
+
+    def solve_flags(self, keys, facts, ask):
+        """The functions that return flags and the entries that read them. Flags are computed and passed only for the functions
+        marked here, so the marks must be exact: a read of a flag can be any distance after the call or the entry, past the short
+        window function_facts looks at. RVCT's early-outs do this: cmp; bcs body; return, with the body testing the same flags
+        several instructions past its push.
+        Every rule only adds marks, and a mark only makes a function's liveness ask for more, so the marks are the smallest set
+        closed under the rules whatever the order they are applied in: a function is asked again (ask: flag_demand for a list of
+        (key, returns_flags, reading_tails)) only when one of the two things its answer depends on changed."""
+        funcs = self.an.funcs
+        fr, fre, tails = set(), set(), {}
+        users = defaultdict(list)  # a function -> the functions that leave into it
+        for k, f in zip(keys, facts):
+            fr.update(f[0])
+            if f[1]:
+                tails[k] = f[1]
+                for t in f[1]:
+                    users[t].append(k)
+            if f[2]:
+                fre.add(k)
+
+        def close(new):
+            """what a flag-returning function leaves into returns flags on its behalf"""
+            work = list(new)
+            while work:
+                for t in tails.get(work.pop(), ()):
                     if t not in fr:
                         fr.add(t)
-                        changed = True
-        self.flag_returning = fr
-        # entries that read flags first are mid-function code split off as a function: jumps into them keep flags
-        fre = set()
-        for k in an.funcs:
-            seq, a = [], k & ~1
-            for _ in range(4):
-                n = an.decode(a, k & 1)
-                seq.append(n)
-                if n is None:
-                    break
-                a += n.size
-            if flags.reads_flags_first(seq):
-                fre.add(k)
-        self.refine_flag_sets(keys, fr, fre, tails)
-        if self.abi:
-            self.find_custom_convention(keys, tails)
-        self.flag_reading_entries = fre
-        print('flag-returning functions: %d, entries reading flags: %d' % (len(fr), len(fre)))
+                        new.add(t)
+                        work.append(t)
 
-    def find_custom_convention(self, keys, tails):
+        def asked(k):
+            return k in fr, tuple(t for t in tails.get(k, ()) if t in fre)
+
+        new_fr, new_fre = set(fr), set(fre)
+        close(new_fr)
+        last = {}  # what each function was last asked with; (False, ()) if it isn't here
+        todo, answers = keys, [f[3] for f in facts]
+        while True:
+            for k, (calls, entry) in zip(todo, answers):
+                for t in calls:
+                    if t not in fr:
+                        fr.add(t)
+                        new_fr.add(t)
+                if entry and k not in fre:
+                    fre.add(k)
+                    new_fre.add(k)
+            close(new_fr)
+            again = {k for k in new_fr if k in funcs} | {k for t in new_fre for k in users.get(t, ())}
+            new_fr, new_fre = set(), set()
+            jobs = [(k,) + asked(k) for k in sorted(again)]
+            jobs = [j for j in jobs if j[1:] != last.get(j[0], (False, ()))]
+            if not jobs:
+                break
+            for j in jobs:
+                last[j[0]] = j[1:]
+            todo, answers = [j[0] for j in jobs], ask(jobs)
+        return fr, fre, tails
+
+    # the registers a function may read or change without it meaning anything (see solve_convention)
+    RESERVED = sum(1 << r for r in range(4, 12)) | sum(1 << (16 + v) for v in range(16, 32))
+    SCRATCH = (1 << 12) | sum(1 << (16 + v) for v in range(4, 16))
+    LOW_THUMB = ~sum(1 << r for r in range(8, 12))  # Thumb saves r8-r11 by moving them to low registers, and rarely uses them otherwise
+
+    def convention_facts(self, key, insts):
+        """One function's part of solve_convention: ((read before anything defines them, written, saved) as register masks, the
+        functions it calls, [(a function it calls, the scratch registers it reads right after the call before writing them)])"""
+        an = self.an
+        th, start = key & 1, key & ~1
+        defined = {start: 0}
+        work = [start]
+        reads = wrote = saved = 0
+        while work:
+            a = work.pop()
+            i = insts.get(a)
+            if i is None:
+                continue
+            st = defined[a]
+            rd, wr = reg_rw(i)
+            n = i.note
+            if n.startswith('stm r13!') or n.startswith('vstm sp!') or n == 'push' or (n.startswith('str ') and '[r13' in n):  # a save
+                # a save doesn't define the register: code that reads it after the push still reads its caller's value. A code
+                # patch's hooks do this (push everything, mov r0, r6, call): read as defined, r6 came in as 0 (2026-12-07)
+                saved |= rd
+            else:
+                reads |= rd & ~st
+            st |= wr
+            wrote |= wr
+            succ = []
+            if i.kind == B and not ((i.target | th) in an.funcs and i.target != start):
+                succ.append(i.target)
+            if i.kind == JMP and i.jt:
+                succ += [t & ~1 for t in i.jt if (t & 1) == th]
+            if i.falls_through:
+                succ.append(a + i.size)
+            for b in succ:
+                if b in insts:
+                    old = defined.get(b)
+                    new = st if old is None else old & st
+                    if new != old:
+                        defined[b] = new
+                        work.append(b)
+        if th:
+            reads &= self.LOW_THUMB
+            wrote &= self.LOW_THUMB
+        called = set()
+        after = {}
+        for i in insts.values():
+            if i.kind != CALL or i.target not in an.funcs:
+                continue
+            called.add(i.target)
+            a, have, read = i.link, 0, 0
+            for _ in range(24):
+                n = insts.get(a & ~1)
+                if n is None or n.kind != OP:
+                    break
+                rd, wr = reg_rw(n)
+                read |= rd & self.SCRATCH & ~have
+                if n.cond == 14:
+                    have |= wr
+                a = n.addr + n.size
+            if read:
+                after[i.target] = after.get(i.target, 0) | read
+        return (reads, wrote, saved), sorted(called), sorted(after.items())
+
+    def solve_convention(self, keys, facts, tails):
         """Hand-written code doesn't always keep to the calling convention: RVCT's soft float helpers, for one, pass values in r4-r8. --abi
         keeps those registers in the caller's locals, so the call sites of such a function pass what it reads and take back what it changes.
         Only those: a function's other registers in c->r may be stale, as ordinary callees leave them. A false alarm costs a load or a store."""
-        an = self.an
-        reg_write = re.compile(r'(?<![\w>\[])(r|S)(\d+) = ')
-        reg_any = re.compile(r'(?<![\w>\[])(r|S)(\d+)\b')
-        bit = lambda kind, n: 1 << (int(n) + (16 if kind == 'S' else 0))
-        reserved = sum(1 << r for r in range(4, 12)) | sum(1 << (16 + v) for v in range(16, 32))
-        scratch = (1 << 12) | sum(1 << (16 + v) for v in range(4, 16))
-        low_thumb = ~sum(1 << r for r in range(8, 12))  # Thumb saves r8-r11 by moving them to low registers, and rarely uses them otherwise
-
-        def rw(i):
-            txt = ' '.join(i.code)
-            wr = rd = 0
-            for m in reg_write.finditer(txt):
-                wr |= bit(m.group(1), m.group(2))
-            for m in reg_any.finditer(txt):
-                if txt[m.end():m.end() + 3] != ' = ':
-                    rd |= bit(m.group(1), m.group(2))
-            return rd, wr
-
-        def is_save(i):
-            n = i.note
-            return n.startswith('stm r13!') or n.startswith('vstm sp!') or n == 'push' or (n.startswith('str ') and '[r13' in n)
-
-        def summary(k):
-            """(read before anything defines them, written, saved) as register masks, for one function"""
-            insts, _ = an.explore(k)
-            th, start = k & 1, k & ~1
-            defined = {start: 0}
-            work = [start]
-            reads = wrote = saved = 0
-            while work:
-                a = work.pop()
-                i = insts.get(a)
-                if i is None:
-                    continue
-                st = defined[a]
-                rd, wr = rw(i)
-                if is_save(i):
-                    saved |= rd
-                    st |= rd
-                else:
-                    reads |= rd & ~st
-                st |= wr
-                wrote |= wr
-                succ = []
-                if i.kind == B and not ((i.target | th) in an.funcs and i.target != start):
-                    succ.append(i.target)
-                if i.kind == JMP and i.jt:
-                    succ += [t & ~1 for t in i.jt if (t & 1) == th]
-                if i.falls_through:
-                    succ.append(a + i.size)
-                for b in succ:
-                    if b in insts:
-                        old = defined.get(b)
-                        new = st if old is None else old & st
-                        if new != old:
-                            defined[b] = new
-                            work.append(b)
-            if th:
-                reads &= low_thumb
-                wrote &= low_thumb
-            return reads, wrote, saved
-
-        called = {}
-        for k in keys:
-            insts, _ = an.explore(k)
-            for i in insts.values():
-                if i.kind == CALL and i.target in an.funcs:
-                    called.setdefault(i.target, []).append(k)
-        sums = {k: summary(k) for k in keys}
+        reserved = self.RESERVED
+        sums = {k: f[4][0] for k, f in zip(keys, facts)}
+        called = set()
+        after = {}
+        for f in facts:
+            called.update(f[4][1])
+            for t, read in f[4][2]:
+                after[t] = after.get(t, 0) | read
         eff_in = {k: v[0] & reserved for k, v in sums.items()}
         eff_out = {k: v[1] & ~v[2] & reserved for k, v in sums.items()}
         eff_wrote = {k: v[1] for k, v in sums.items()}
-        changed = True
-        while changed:
-            changed = False
-            for k, ts in tails.items():
-                if k not in sums:
-                    continue
-                r, w, sv = sums[k]
+        # what a function leaves into reads, returns and writes on its behalf: a function is looked at again when one it leaves
+        # into changed (going over all of them until nothing changed was seconds for a large game: its chains of pieces are long)
+        users = defaultdict(list)
+        for k, ts in tails.items():
+            if k in sums:
                 for t in ts:
-                    if t not in sums:
-                        continue
-                    ni = eff_in[k] | (eff_in[t] & ~w & ~sv)
-                    no = eff_out[k] | (eff_out[t] & ~sv)
-                    nw = eff_wrote[k] | eff_wrote[t]
-                    if ni != eff_in[k] or no != eff_out[k] or nw != eff_wrote[k]:
-                        eff_in[k], eff_out[k], eff_wrote[k] = ni, no, nw
-                        changed = True
+                    if t in sums:
+                        users[t].append(k)
+        work = [k for k in tails if k in sums]
+        queued = set(work)
+        while work:
+            k = work.pop()
+            queued.discard(k)
+            r, w, sv = sums[k]
+            ni, no, nw = eff_in[k], eff_out[k], eff_wrote[k]
+            for t in tails[k]:
+                if t in sums:
+                    ni |= eff_in[t] & ~w & ~sv
+                    no |= eff_out[t] & ~sv
+                    nw |= eff_wrote[t]
+            if ni != eff_in[k] or no != eff_out[k] or nw != eff_wrote[k]:
+                eff_in[k], eff_out[k], eff_wrote[k] = ni, no, nw
+                for u in users.get(k, ()):
+                    if u not in queued:
+                        queued.add(u)
+                        work.append(u)
         cin = {k: eff_in[k] for k in called if eff_in[k]}
         cout = {k: eff_out[k] for k in called if eff_out[k]}
         # results in scratch registers: the caller reads one right after the call, and the callee writes it
-        for k in keys:
-            insts, _ = an.explore(k)
-            for i in insts.values():
-                if i.kind != CALL or i.target not in an.funcs:
-                    continue
-                a, have = i.link, 0
-                for _ in range(24):
-                    n = insts.get(a & ~1)
-                    if n is None or n.kind != 'op':
-                        break
-                    rd, wr = rw(n)
-                    got = rd & scratch & ~have & eff_wrote[i.target]
-                    if got:
-                        cout[i.target] = cout.get(i.target, 0) | got
-                    if n.cond == 14:
-                        have |= wr
-                    a = n.addr + n.size
+        for t, read in after.items():
+            got = read & eff_wrote[t]
+            if got:
+                cout[t] = cout.get(t, 0) | got
         # what they tail-call returns on their behalf
         work = list(cout)
         while work:
@@ -1134,51 +1290,62 @@ class Emitter:
                 if t in sums and cout[k] & ~cout.get(t, 0):
                     cout[t] = cout.get(t, 0) | cout[k]
                     work.append(t)
-        self.custom_in, self.custom_out = cin, cout
-        print('functions outside the calling convention: %d take registers, %d hand them back' % (len(cin), len(cout)))
+        return cin, cout
 
-    def refine_flag_sets(self, keys, fr, fre, tails):
-        """Flags are computed and passed only for the functions marked here, so the marks must be exact: a read of a flag can be any
-        distance after the call or the entry, past the short window find_flag_returning looks at. RVCT's early-outs do this: cmp; bcs body;
-        return, with the body testing the same flags several instructions past its push."""
-        an = self.an
-        changed = True
-        while changed:
-            changed = False
-            for k in keys:
-                insts, _ = an.explore(k)
-                start = k & ~1
-                lo = flags.liveness(insts, k & 1, start, an.funcs, k in fr, fre)
-                for a, i in insts.items():
-                    if i.kind == CALL and lo[a] and i.target in an.funcs and i.target not in fr:
-                        fr.add(i.target)
-                        changed = True
-                first = insts.get(start)
-                if first is None or k in fre:
-                    continue
-                r, w = flags.rw(first)
-                if first.kind in (CALL, ICALL):
-                    live = set(flags.COND_READS[first.cond])
-                else:
-                    live = (lo[start] - (w if first.cond == 14 else set())) | r
-                if live:
-                    fre.add(k)
-                    changed = True
-            for f in list(fr):
-                for t in tails.get(f, ()):
-                    if t not in fr:
-                        fr.add(t)
-                        changed = True
+    # ------------------------------------------------------------ the work one process does for a batch of functions
+    # (tools/recomp/par.py runs these in other processes; with one process, run() calls them here)
+    def do_facts(self, keys):
+        return [self.function_facts(k) for k in keys]
 
-    def run(self, keys):
+    def do_demand(self, jobs):
+        return [self.flag_demand(k, self.an.explore(k)[0], returns_flags, reading_tails) for k, returns_flags, reading_tails in jobs]
+
+    def do_marks(self, marks):
+        self.flag_returning, self.flag_reading_entries, self.custom_in, self.custom_out = marks
+
+    def named(self, src):
+        """the program's functions that a piece of C names (the ones it defines among them), for its file's prototypes"""
+        if self.names is None:
+            self.names = {fname(k) for k in self.an.funcs}
+        return sorted(self.names.intersection(_FUNCTION.findall(src)))
+
+    def do_emit(self, keys):
+        """(the functions' C with an empty line between them, each one's length, the functions each one names, the table entries,
+        the counts, the undefined instructions) of a batch: one text, not one per function, is much less for the process that puts
+        the files together to take in"""
+        self.entries, self.stats, self.undefined = [], defaultdict(int), []
+        srcs = [self.emit_function(k) for k in keys]
+        return '\n\n'.join(srcs), [len(s) for s in srcs], [self.named(s) for s in srcs], self.entries, dict(self.stats), self.undefined
+
+    BATCH = 48  # functions a process takes at a time
+
+    def run(self, keys, pool=None):
+        """Writes the program's C. pool: par.Pool with processes to share the per-function work with (None: all of it here). The
+        files are the same either way, byte for byte: every function's part is a function of the program and the marks alone, and
+        the parts are put together here in the functions' order."""
+        if pool is None:
+            from . import par
+            pool = par.Local(self)
+        def batches(items):
+            return [items[n:n + self.BATCH] for n in range(0, len(items), self.BATCH)]
         if self.flag_opt:
-            self.find_flag_returning(keys)
+            facts = [f for part in pool.run('facts', batches(keys)) for f in part]
+            fr, fre, tails = self.solve_flags(keys, facts, lambda jobs: [a for part in pool.run('demand', batches(jobs)) for a in part])
+            cin, cout = {}, {}
+            if self.abi:
+                cin, cout = self.solve_convention(keys, facts, tails)
+                print('functions outside the calling convention: %d take registers, %d hand them back' % (len(cin), len(cout)))
+            print('flag-returning functions: %d, entries reading flags: %d' % (len(fr), len(fre)))
+            del facts
+            self.do_marks((fr, fre, cin, cout))
+            pool.tell('marks', (fr, fre, cin, cout))
         os.makedirs(self.outdir, exist_ok=True)
         for f in os.listdir(self.outdir):
             if f.startswith('code_') and f.endswith('.c'):
                 os.remove(os.path.join(self.outdir, f))
         files = []
         chunk = []
+        uses = set()  # the functions the file being put together names
         n = 0
         def flush():
             nonlocal chunk, n
@@ -1186,21 +1353,40 @@ class Emitter:
                 return
             path = os.path.join(self.outdir, 'code_%03d.c' % n)
             with open(path, 'w') as f:
-                f.write('#include "guest.h"\n\n')
+                f.write(code_head(uses))
                 f.write('\n\n'.join(chunk))
                 f.write('\n')
             files.append(path)
             n += 1
             chunk = []
+            uses.clear()
         size = 0
-        for k in keys:
-            src = self.emit_function(k)
-            chunk.append(src)
-            size += len(src)
-            if size > 1_500_000:
-                flush()
-                size = 0
+        entries, stats, undefined = [], defaultdict(int), []
+        for text, lengths, names, part_entries, part_stats, part_undefined in pool.run('emit', batches(keys)):
+            entries += part_entries
+            undefined += part_undefined
+            for name, count in part_stats.items():
+                stats[name] += count
+            # a file ends after the function that takes it past 1.5 MB: the batch's text is cut there, and only there.
+            # (So a function that appears or goes moves the ends of the files after it, until one falls where it was: with a large
+            # program's real lengths, 1 file changed in half the cases, 5 on average, 17 of 556 or fewer in 95%. Ends tied to
+            # address lines would make that 1, but put every function in other company, so every file would compile again once.)
+            start = at = 0
+            for length, named in zip(lengths, names):
+                at += length
+                size += length
+                uses.update(named)
+                if size > 1_500_000:
+                    chunk.append(text[start:at])
+                    flush()
+                    size = 0
+                    start = at + 2
+                at += 2  # (the empty line between two functions)
+            if start < len(text):
+                chunk.append(text[start:])
         flush()
+        self.entries, self.stats, self.undefined = entries, stats, undefined
+        # every function's prototype, for table.c, which names them all (the code files have their own: code_head)
         with open(os.path.join(self.outdir, 'guest.h'), 'w') as f:
             f.write('#pragma once\n#include "cpu.h"\n\n')
             for k in keys:
@@ -1237,6 +1423,34 @@ class Emitter:
         return files
 
 
+_REG = re.compile(r'(?<![\w>\[])(r|S)(\d+)\b')
+
+
+def reg_rw(i):
+    """(registers and VFP registers an instruction's C reads, those it writes) as masks: r0-r15 in bits 0-15, S0-S31 above them"""
+    m = i.regrw
+    if m is None:
+        txt = ' '.join(i.code)
+        wr = rd = 0
+        for m in _REG.finditer(txt):
+            bit = 1 << (int(m.group(2)) + (16 if m.group(1) == 'S' else 0))
+            if txt[m.end():m.end() + 3] == ' = ':  # the left side of an assignment
+                wr |= bit
+            else:
+                rd |= bit
+        m = i.regrw = (rd, wr)
+    return m
+
+
+def jobs_wanted(arg):
+    """how many processes: --jobs, else RECOMP_JOBS, else every logical CPU"""
+    n = arg or int(os.environ.get('RECOMP_JOBS') or 0)
+    if not n:
+        # (a packaged app's "python" is the app itself, which may not start as a helper process: one process there unless asked)
+        n = 1 if getattr(sys, 'frozen', False) else os.cpu_count() or 1
+    return max(1, n)
+
+
 def main():
     import argparse
     from .image import Image
@@ -1249,9 +1463,16 @@ def main():
     ap.add_argument('--abi', action='store_true', help='Wii U mode: trust the calling convention, drop resume points')
     ap.add_argument('--safe-range', action='append', default=[], metavar='LO-HI',
                     help='with --abi: generate the functions in this address range (hex) the safe way; may be given more than once')
+    ap.add_argument('--jobs', type=int, default=0,
+                    help='processes to share the work with (default: RECOMP_JOBS, else every logical CPU); the output is the same for any number')
     args = ap.parse_args()
     if args.lazy:
         return lazy(args)
+    pool = None
+    if jobs_wanted(args.jobs) > 1:
+        # (started first: they read the program while this process finds its functions)
+        from . import par
+        pool = par.Pool(jobs_wanted(args.jobs), args.gamedir)
     img = Image(args.gamedir)
     an = Analyzer(img)
     for path in args.extra:
@@ -1264,7 +1485,12 @@ def main():
     em = Emitter(an, args.outdir)
     em.abi = args.abi
     em.safe_ranges = [tuple(int(x, 16) for x in r.split('-')) for r in args.safe_range]
-    files = em.run(keys)
+    if pool:
+        pool.tell('program', (keys, sorted(an.setjmp), em.abi, em.safe_ranges, em.flag_opt))
+        an.cache.clear()  # (the other processes decode what they are given: this one is done with its instructions)
+    files = em.run(keys, pool)
+    if pool:
+        pool.close()
     with open(os.path.join(args.outdir, 'funcs.txt'), 'w') as f:
         for k in keys:
             f.write('%x\n' % k)

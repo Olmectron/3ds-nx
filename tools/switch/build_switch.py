@@ -26,8 +26,13 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card_copy  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).replace('\\', '/')
 RT = ROOT + '/third_party/3dsrecomp/runtime'
@@ -121,9 +126,13 @@ def set_backend(backend):
 RUNTIME_SKIP = {'frontend.cpp', 'main.cpp', 'host_sdl.cpp', 'watch.cpp'}
 
 
+ONE = False  # --backend both on the Switch: one NRO with both renderers (one_nro_objects)
+
+
 def renderer_id():
-    """which renderer this build is, for the screen before the game (port/switch/launch_switch.cpp's k_renderers): its file alone gets it"""
-    return 'dk' if BACKEND == 'deko3d' else 'gl'
+    """which renderer this build is, for the screen before the game (port/switch/launch_switch.cpp's k_renderers): its file alone gets
+    it. The NRO with both says deko3d's, the first chosen when the game has no choice saved"""
+    return 'dk' if BACKEND == 'deko3d' or ONE else 'gl'
 
 
 def runtime_flags(game_name=None):
@@ -148,21 +157,76 @@ def stamp(cmd):
     return hashlib.sha1('\0'.join(cmd).encode()).hexdigest()
 
 
-def compile_one(src, obj, cmd):
-    """recompiles when the source, a header it read (the .d file) or the command line changed"""
-    dep, key = obj[:-2] + '.d', obj + '.cmd'
+_digests = {}
+
+
+def digest(path):
+    """a file's sha1, read once a run for each date it has"""
+    st = os.stat(path)
+    k = (path, st.st_mtime_ns, st.st_size)
+    d = _digests.get(k)
+    if d is None:
+        with open(path, 'rb') as f:
+            d = _digests[k] = hashlib.sha1(f.read()).hexdigest()
+    return d
+
+
+def read_deps(dep):
+    text = open(dep, errors='replace').read().replace('\\\n', ' ')
+    # (the target's own path has a colon on Windows, C:/...: what follows the first colon AND a space or a line's end are the files)
+    return [d for d in re.split(r':(?=\s)', text, maxsplit=1)[-1].split() if d != '\\']
+
+
+def note_sums(sums, deps, before):
+    """obj.sums: the hash of each file the object was made from, for the ones not changed since `before` (a file saved during the
+    compile is left out: its date alone then decides, and it is compiled again)"""
+    out = {}
+    for d in deps:
+        try:
+            if os.path.getmtime(d) <= before:
+                out[d] = digest(d)
+        except OSError:
+            pass
+    tmp = sums + '.new'
+    with open(tmp, 'w') as f:
+        f.write('\n'.join(f'{h} {d}' for d, h in out.items()))
+    os.replace(tmp, sums)
+
+
+def compile_one(src, obj, cmd, not_deps=()):
+    """recompiles when the source, a header it read (the .d file) or the command line changed. not_deps: headers whose date doesn't
+    count (lower case, forward slashes).
+    A file dated after the object counts as changed only when its text did (obj.sums, the hash of each one the object was made
+    from): a header written again as it was (the runtime's cpu.h, 2026-12-06, an edit undone) had every game compiled again, the
+    largest for 42 minutes, eight games for three hours."""
+    dep, key, sums = obj[:-2] + '.d', obj + '.cmd', obj + '.sums'
     full = cmd + ['-MMD', '-MF', dep, '-c', src, '-o', obj]
     if os.path.exists(obj) and os.path.exists(key) and open(key).read() == stamp(full) and os.path.exists(dep):
         t = os.path.getmtime(obj)
-        text = open(dep, errors='replace').read().replace('\\\n', ' ')
-        # (the target's own path has a colon on Windows, C:/...: what follows the first colon AND a space or a line's end are the files)
-        deps = re.split(r':(?=\s)', text, maxsplit=1)[-1].split()
-        if all(os.path.exists(d) and os.path.getmtime(d) <= t for d in deps if d != '\\'):
+        deps = read_deps(dep)
+        newer = [d for d in deps if d.replace('\\', '/').lower() not in not_deps and not (os.path.exists(d) and os.path.getmtime(d) <= t)]
+        if not newer:
+            if not os.path.exists(sums):  # (an object made before obj.sums: everything it read is older than it, so as it read it)
+                note_sums(sums, deps, t)
             return None
+        try:
+            noted = dict(line.split(' ', 1)[::-1] for line in open(sums).read().splitlines() if ' ' in line)
+        except OSError:
+            noted = {}
+        if all(os.path.exists(d) and noted.get(d) == digest(d) for d in newer):
+            return None
+    began = time.time()
+    if os.path.exists(sums):
+        os.remove(sums)
     r = subprocess.run(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     if r.returncode:
         return f'{os.path.basename(src)}:\n{r.stdout[-3000:]}'
+    # the object is as old as its compile's start: a source saved while it compiled is newer than it, and is compiled again by the
+    # next build (dated at its end, an object made of the text before the edit passed for current: one renderer's builds of a day
+    # went out without that edit, 2026-12-05)
+    os.utime(obj, (began, began))
     open(key, 'w').write(stamp(full))
+    note_sums(sums, read_deps(dep), began)
     return None
 
 
@@ -232,13 +296,105 @@ def build_runtime(name, jobs):
             os.makedirs(os.path.dirname(o), exist_ok=True)
             f = runtime_flags(name)
         elif os.path.basename(s) == 'launch_switch.cpp':  # (its objects are each backend's own already: WORK is)
-            f = flags + [f'-DRENDERER_ID="{renderer_id()}"']
+            f = flags + [f'-DRENDERER_ID="{renderer_id()}"'] + (['-DRENDERER_BOTH'] if ONE else [])
         items.append((s, o, f))
     if BACKEND == 'deko3d':  # uam, the deko3d shader compiler, built in: dkgl.cpp compiles on the console what the card doesn't have
         items += uam_items(f'{WORK}/uam')
         items += deko3d_items(f'{WORK}/deko3d')
     compile_all(items, jobs, 'runtime')
     return [o for _, o, _ in items]
+
+
+def one_nro_objects(objs, jobs):
+    """--backend both on the Switch: the deko3d renderer added to the OpenGL build's objects, so one NRO has both and the screen before
+    the game chooses (launch_switch.cpp, RENDERER_BOTH). Only gl_backend.cpp and dkgl.cpp differ between the two builds (-DDKGL), so:
+    - deko3d's gl_backend.cpp, dkgl.cpp, its fixed shaders, uam and deko3d (the deko3d build's own objects, <work>/dk) are linked into
+      one object (ld -r) where everything but gl_backend.cpp's own functions and variables is made local: its glad pointers and EGL
+      calls, uam's Mesa and the C++ templates stay its own, apart from Mesa's in the OpenGL half;
+    - gl_backend.cpp's functions, in both builds, are renamed __gl_<name> and __dk_<name>, and <name> itself is a thunk
+      (renderer_thunks.S) that jumps to one or the other by nx_renderer_dk; its variables are the OpenGL build's, shared by both (the
+      deko3d build's are made weak). Nothing else in the runtime calls OpenGL or EGL (checked here: every other object's undefined
+      symbols). Returns the objects to link, the OpenGL gl_backend.cpp's replaced."""
+    global DEFS
+    one = f'{WORK}/one'
+    os.makedirs(one, exist_ok=True)
+    dk_defs = DEFS + ['-DDKGL', f'-I{ROOT}/third_party/deko3d/include']
+    saved = DEFS
+    DEFS = dk_defs
+    try:
+        flags = runtime_flags()
+    finally:
+        DEFS = saved
+    dk_rt = f'{WORK}/dk/rt'
+    os.makedirs(dk_rt, exist_ok=True)
+    items = [(f'{PORT}/switch/{f}', obj_for(dk_rt, f'{PORT}/switch/{f}', ROOT), flags) for f in ('gl_backend.cpp', 'dkgl.cpp')]
+    items.append((write_fixed_shaders(f'{dk_rt}/dk_fixed_shaders.cpp'), f'{dk_rt}/dk_fixed_shaders.cpp.o', flags))
+    items += uam_items(f'{WORK}/dk/uam') + deko3d_items(f'{WORK}/dk/deko3d')
+    compile_all(items, jobs, 'deko3d renderer (for the NRO with both)')
+    dk_objs = [o for _, o, _ in items]
+    gl_obj = next(o for o in objs if o.endswith('/switch_gl_backend.cpp.o'))
+    dk_gl = dk_objs[0]
+
+    def run(cmd):
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        if r.returncode:
+            sys.exit(f'{os.path.basename(cmd[0])} failed:\n' + r.stdout[-3000:])
+        return r.stdout
+
+    def exported(obj):  # gl_backend.cpp's own: global, defined, not weak. {name: 'T'|'B'|'D'|...}
+        out = {}
+        for line in run([A64 + 'nm' + EXE, '-g', '--defined-only', obj]).splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[1] not in 'WVwvu':
+                out[parts[2]] = parts[1]
+        return out
+    gl_syms, dk_syms = exported(gl_obj), exported(dk_gl)
+    if set(gl_syms) != set(dk_syms):
+        sys.exit('the two builds of gl_backend.cpp export different symbols: ' + ' '.join(sorted(set(gl_syms) ^ set(dk_syms))[:10]))
+    funcs = sorted(n for n, t in gl_syms.items() if t in 'Tt')
+    data = sorted(n for n, t in gl_syms.items() if t not in 'Tt')
+    # nothing but gl_backend.cpp may call OpenGL or EGL itself: in the NRO with both, such a call would always reach Mesa's
+    for o in objs:
+        if o == gl_obj:
+            continue
+        for line in run([A64 + 'nm' + EXE, '-u', o]).splitlines():
+            n = line.split()[-1] if line.split() else ''
+            if n.startswith(('glad_', 'egl', 'gladLoad')):
+                sys.exit(f'{os.path.basename(o)} calls {n} itself: the NRO with both renderers needs every OpenGL call in gl_backend.cpp')
+    newest = max(os.path.getmtime(o) for o in dk_objs + [gl_obj])
+    part, gl_new, thunks_s, thunks_o = f'{one}/dk_part.o', f'{one}/gl_backend_gl.o', f'{one}/renderer_thunks.S', f'{one}/renderer_thunks.o'
+    key = stamp(dk_objs + [gl_obj] + funcs + data)
+    if not (os.path.exists(thunks_o) and os.path.exists(thunks_o + '.cmd') and open(thunks_o + '.cmd').read() == key
+            and os.path.getmtime(thunks_o) >= newest):
+        if os.path.exists(thunks_o + '.cmd'):
+            os.remove(thunks_o + '.cmd')
+        with open(f'{one}/dk_objs.rsp', 'w', newline='\n') as f:
+            f.write('\n'.join('"' + o + '"' for o in dk_objs))
+        # (--force-group-allocation: no COMDAT groups left in it. uam's Mesa and the C++ templates are in groups named as Mesa's own are
+        # in the OpenGL half, and the final link kept only one of each name: Mesa's vtables went with the deko3d half's, made local)
+        run([A64 + 'ld' + EXE, '-r', '--force-group-allocation', '-o', f'{one}/dk_whole.o', f'@{one}/dk_objs.rsp'])
+        with open(f'{one}/dk_rename.txt', 'w', newline='\n') as f:
+            f.write(''.join(f'{n} __dk_{n}\n' for n in funcs))
+        with open(f'{one}/dk_keep.txt', 'w', newline='\n') as f:
+            f.write(''.join(f'__dk_{n}\n' for n in funcs) + ''.join(f'{n}\n' for n in data))
+        with open(f'{one}/gl_rename.txt', 'w', newline='\n') as f:
+            f.write(''.join(f'{n} __gl_{n}\n' for n in funcs))
+        oc = A64 + 'objcopy' + EXE
+        run([oc, f'--redefine-syms={one}/dk_rename.txt', f'{one}/dk_whole.o', f'{one}/dk_renamed.o'])
+        run([oc, f'--keep-global-symbols={one}/dk_keep.txt'] + [f'--weaken-symbol={n}' for n in data] + [f'{one}/dk_renamed.o', part])
+        run([oc, f'--redefine-syms={one}/gl_rename.txt', gl_obj, gl_new])
+        lines = ['// made by tools/switch/build_switch.py (one_nro_objects): gl_backend.cpp\'s functions, each to the renderer chosen',
+                 '    .section .data.nx_renderer_dk, "aw", %progbits', '    .global nx_renderer_dk', '    .type nx_renderer_dk, %object',
+                 'nx_renderer_dk:', '    .byte 1', '    .size nx_renderer_dk, 1']
+        for i, n in enumerate(funcs):
+            lines += [f'    .section .text.nx_thunk_{i}, "ax", %progbits', '    .balign 4', f'    .global "{n}"', f'    .type "{n}", %function',
+                      f'"{n}":', '    adrp x16, nx_renderer_dk', '    ldrb w16, [x16, :lo12:nx_renderer_dk]', f'    cbz w16, 1f',
+                      f'    b "__dk_{n}"', f'1:  b "__gl_{n}"', f'    .size "{n}", . - "{n}"']
+        open(thunks_s, 'w', newline='\n').write('\n'.join(lines) + '\n')
+        run([A64 + 'gcc' + EXE] + ARCH + ['-c', thunks_s, '-o', thunks_o])
+        open(thunks_o + '.cmd', 'w').write(key)
+    print(f'deko3d renderer added: {len(funcs)} functions through thunks, {len(data)} variables shared', flush=True)
+    return [gl_new if o == gl_obj else o for o in objs] + [part, thunks_o]
 
 
 def deko3d_items(obj_dir):
@@ -275,10 +431,16 @@ def build_game(name, gen_dir, jobs, opt):
     obj_dir = f'{GAME_WORK or WORK}/{name}/code'
     os.makedirs(obj_dir, exist_ok=True)
     flags = game_flags(gen_dir, opt)
-    items = [(c.replace('\\', '/'), f'{obj_dir}/{os.path.basename(c)[:-2]}.o', flags) for c in sorted(glob.glob(gen_dir + '/*.c'))]
+    # guest.h has a prototype for every function of the game and nothing else, so its date changes whenever one function appears or
+    # goes; a file is compiled again when its own text changes, which it does when a function it names appears or goes. Counting
+    # guest.h's date compiled the whole game again each time (the largest: 557 files, 35 minutes, for 66 that had changed). The code
+    # files no longer read it (gen.py's code_head); objects made when they did still name it in their .d, and table.c reads it, but
+    # names every function itself.
+    guest_h = (f'{gen_dir}/guest.h'.replace('\\', '/').lower(),)
+    items = [(c.replace('\\', '/'), f'{obj_dir}/{os.path.basename(c)[:-2]}.o', flags, guest_h) for c in sorted(glob.glob(gen_dir + '/*.c'))]
     if not items:
         sys.exit(f'no C in {gen_dir}: run  python tools/win/build3ds.py gen <game>  first')
-    wanted = {o for _, o, _ in items}
+    wanted = {it[1] for it in items}
     for o in glob.glob(obj_dir + '/*.o'):  # a new generation can come in fewer files
         if o.replace('\\', '/') not in wanted:
             os.remove(o)
@@ -286,18 +448,40 @@ def build_game(name, gen_dir, jobs, opt):
     return sorted(wanted)
 
 
+def link_inputs(cmd, objs):
+    """what a link is made of besides what its objects hold: the command, the objects' names, and the compiler, the libraries and the
+    specs file the command names, each by size and date"""
+    files = [cmd[0]] + [a.split('=', 1)[1] for a in cmd if a.startswith('-specs=')]
+    dirs = [a[2:] for a in cmd if a.startswith('-L')]
+    for a in cmd:
+        if a.startswith('-l'):
+            files += [p for p in (f'{d}/lib{a[2:]}.a' for d in dirs) if os.path.exists(p)][:1]
+    return stamp(cmd + objs + [f'{f} {os.path.getsize(f)} {os.path.getmtime(f)}' for f in files])
+
+
 def link(name, objs):
     out = f'{WORK}/{name}'
     elf = f'{out}/{name}.elf'
     rsp = f'{out}/link.rsp'
-    open(rsp, 'w', newline='\n').write('\n'.join('"' + o + '"' for o in objs))
     cmd = [A64 + 'g++' + EXE, f'-specs={LIBNX}/switch.specs', '-g0'] + ARCH + ['-Wl,--gc-sections', f'@{rsp}'] + LIBDIRS + GL_LIBS + [
                                                                            '-lnx', '-lm',
                                                                            f'-Wl,-Map,{out}/{name}.map', '-o', elf]
+    # Nothing to link when the last link was of these objects, with this command and these libraries, and no object was compiled
+    # since (compile_one dates an object at its compile's start, so one made after the ELF is newer than it). A build that changed
+    # nothing then leaves the ELF and the NRO as they are, and nothing goes to the card again.
+    key = link_inputs(cmd, objs)
+    if os.path.exists(elf) and os.path.exists(elf + '.cmd') and open(elf + '.cmd').read() == key:
+        t = os.path.getmtime(elf)
+        if all(os.path.getmtime(o) <= t for o in objs):
+            return elf
+    if os.path.exists(elf + '.cmd'):  # (a link that fails or is stopped halfway leaves no ELF that passes for the last one)
+        os.remove(elf + '.cmd')
+    open(rsp, 'w', newline='\n').write('\n'.join('"' + o + '"' for o in objs))
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     if r.returncode:
         undefined = sorted({l.strip() for l in r.stdout.splitlines() if 'undefined reference' in l})
         sys.exit('the link failed:\n' + '\n'.join(undefined[:40] or r.stdout.splitlines()[-40:]))
+    open(elf + '.cmd', 'w').write(key)
     return elf
 
 
@@ -348,19 +532,72 @@ def game_names(game_dir):
     return make_game_title.smdh_names(smdh)
 
 
+def game_version(game_dir):
+    """the game's version text for the Homebrew Menu, such as "1.1.7":
+    - the game folder's version.txt (its first line), when the user wrote one: the 3DS keeps no version text of its own;
+    - else, with an update in the folder (update_title.bin, am's title info, the title version at byte 16), that number split
+      the way the 3DS splits it: major (6 bits), minor (6 bits), micro (4 bits). Nintendo's updates seldom follow it
+      (an update's version can read 34.30.0), so version.txt is the way to the version the game shows;
+    - else 1.0.0, the base game"""
+    try:
+        with open(f'{game_dir}/version.txt', encoding='utf-8-sig') as f:
+            t = f.readline().strip()
+        if t:
+            return t[:15]  # (the NACP's display version holds 16 bytes with its end)
+    except OSError:
+        pass
+    try:
+        d = open(f'{game_dir}/update_title.bin', 'rb').read()
+        if len(d) >= 18:
+            v = struct.unpack_from('<H', d, 16)[0]
+            return '%d.%d.%d' % (v >> 10, (v >> 4) & 0x3F, v & 0xF)
+    except OSError:
+        pass
+    return '1.0.0'
+
+
+def own_icon(path, out_jpg):
+    """a picture of the user's for the Homebrew Menu (JPEG, PNG, BMP, WebP, any size): a 256x256 JPEG, the picture scaled to fill it and
+    cut to the middle. One that is a 256x256 JPEG already goes as it is"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return path  # (no PIL: as given; elf2nro takes a 256x256 JPEG)
+    im = Image.open(path)
+    if im.format == 'JPEG' and im.size == (256, 256) and im.mode == 'RGB':
+        return path
+    im = im.convert('RGBA')
+    back = Image.new('RGBA', im.size, (0, 0, 0, 255))
+    im = Image.alpha_composite(back, im).convert('RGB')
+    k = 256 / min(im.size)
+    im = im.resize((max(256, round(im.width * k)), max(256, round(im.height * k))), Image.LANCZOS)
+    x, y = (im.width - 256) // 2, (im.height - 256) // 2
+    im.crop((x, y, x + 256, y + 256)).save(out_jpg, 'JPEG', quality=95)
+    return out_jpg
+
+
 def make_nro(name, elf, title, icon, version, author='3ds-nx'):
     out = f'{WORK}/{name}'
     nacp, nro = f'{out}/{name}.nacp', f'{out}/{name}.nro'
+    icon = icon or (LIBNX + '/default_icon.jpg' if os.path.exists(LIBNX + '/default_icon.jpg') else None)
+    # (made of the ELF, by its date, the names and the icon's picture: the same ones give the NRO there is)
+    with open(icon, 'rb') if icon else open(os.devnull, 'rb') as f:
+        key = stamp([title, author, version, str(os.path.getmtime(elf)), hashlib.sha1(f.read()).hexdigest()])
+    if os.path.exists(nro) and os.path.exists(nro + '.cmd') and open(nro + '.cmd').read() == key:
+        print(f'{nro}: {os.path.getsize(nro) >> 20} MB (the one there was: nothing it is made of changed)')
+        return nro
+    if os.path.exists(nro + '.cmd'):
+        os.remove(nro + '.cmd')
     r = subprocess.run([TOOLS + 'nacptool' + EXE, '--create', title, author, version, nacp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if r.returncode:
         sys.exit(r.stdout)
     cmd = [TOOLS + 'elf2nro' + EXE, elf, nro, f'--nacp={nacp}']
-    icon = icon or (LIBNX + '/default_icon.jpg' if os.path.exists(LIBNX + '/default_icon.jpg') else None)
     if icon:
         cmd.append(f'--icon={icon}')
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if r.returncode:
         sys.exit(r.stdout)
+    open(nro + '.cmd', 'w').write(key)
     print(f'{nro}: {os.path.getsize(nro) >> 20} MB')
     return nro
 
@@ -380,12 +617,14 @@ def lay_out_sd(sd, name, nro, game_dir):
     """the card's folders: the NRO for the Homebrew Menu, and the game's own files where the frontend looks for them"""
     os.makedirs(f'{sd}/switch/3ds-nx', exist_ok=True)
     # (the Switch 2's beside the Switch's, under its own name: the game's files are the same for both)
-    shutil.copy2(nro, f'{sd}/switch/3ds-nx/{name}{"-switch2" if TARGET == "switch2" else "-dk" if BACKEND == "deko3d" else ""}.nro')
-    if BACKEND == 'deko3d':  # the shaders every game needs, compiled (tools/switch/dk_shaders.py fixed): dkgl.cpp finds them by their text's hash
-        os.makedirs(f'{sd}/3ds-nx/dksh', exist_ok=True)
+    # Only what changed is written (card_copy.py): the NRO is 20 to 200 MB, and a card takes that at a few MB a second
+    card_copy.copy(nro, f'{sd}/switch/3ds-nx/{name}{"-switch2" if TARGET == "switch2" else "-dk" if BACKEND == "deko3d" else ""}.nro')
+    if BACKEND == 'deko3d' or ONE:  # the shaders every game needs, compiled (tools/switch/dk_shaders.py fixed): dkgl.cpp finds them by their text's hash
+        import dk_shaders
+        dk_shaders.card_folder(sd)  # (one another compiler filled moved aside: 3ds-nx/dksh-old-<n>)
         fixed = glob.glob(f'{PORT}/switch/dksh/*.dksh')
         for f in fixed:
-            shutil.copy2(f, f'{sd}/3ds-nx/dksh/{os.path.basename(f)}')
+            card_copy.copy(f, f'{sd}/3ds-nx/dksh/{os.path.basename(f)}')
         if not fixed:
             print(f'  (no compiled shaders in {PORT}/switch/dksh: run  python tools/switch/dk_shaders.py fixed  first, or the screen stays black)')
     gd = f'{sd}/3ds-nx/games/{name}'
@@ -393,7 +632,7 @@ def lay_out_sd(sd, name, nro, game_dir):
     # the game's files, an update's RomFS (update_romfs.bin) and DLC (dlc_contents.bin, dlc_<n>...): flat, as fs.cpp opens them
     for f in glob.glob(game_dir + '/*'):
         b = os.path.basename(f)
-        if os.path.isfile(f) and (b.endswith(('.bin', '.romfs')) or b.startswith('dlc_') or b == 'info.json'):
+        if os.path.isfile(f) and (b.endswith(('.bin', '.romfs')) or b.startswith('dlc_') or b in ('info.json', 'render.txt')):
             link_or_copy(f, f'{gd}/{b}')
     for f in glob.glob(f'{game_dir}/exefs/*'):
         if os.path.isfile(f):
@@ -409,6 +648,17 @@ def lay_out_sd(sd, name, nro, game_dir):
     # the runtime reads the title and regions from exefs/icon.bin (loader.cpp); tools/extract_game.py leaves it beside code.bin
     if os.path.exists(f'{game_dir}/icon.bin') and not os.path.exists(f'{gd}/exefs/icon.bin'):
         link_or_copy(f'{game_dir}/icon.bin', f'{gd}/exefs/icon.bin')
+    # what a mod gave for the card rather than the build (builder/mods.py: a texture pack under 3ds-nx/textures/<title id>/)
+    extra = 0
+    for base, _dirs, files in os.walk(f'{game_dir}/card'):
+        for f in files:
+            src = os.path.join(base, f)
+            dst = os.path.join(sd, os.path.relpath(src, f'{game_dir}/card'))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            link_or_copy(src, dst)
+            extra += 1
+    if extra:
+        print(f'  mods for the card: {extra} files (texture packs: 3ds-nx/textures/)')
     os.makedirs(f'{sd}/3ds-nx/saves', exist_ok=True)
     print(f'SD card layout in {sd}: copy its switch/ and 3ds-nx/ folders to the card\'s root')
     if not os.path.isdir(f'{gd}/system_archives'):
@@ -416,10 +666,97 @@ def lay_out_sd(sd, name, nro, game_dir):
               f'"3DS system files" (3ds-nx.bat), or put <title id>.romfs files in {shared})')
 
 
-def regenerate(game_dir, name, gen):
+def learn_missing(game_dir, sd):
+    """the code the console met and had no recompiled code for (core.cpp's dispatch_miss writes <card>/3ds-nx/saves/<title id>/
+    missing_functions.txt), added to the game's functions.txt: this build then recompiles to C with it, so each address costs one run.
+    Returns how many were new."""
+    import json
+    try:
+        tid = json.load(open(f'{game_dir}/info.json'))['program_id'].lower()
+        size = struct.unpack_from('<I', open(f'{game_dir}/exheader.bin', 'rb').read(0x40), 0x18)[0]
+    except (OSError, KeyError, ValueError, struct.error):
+        return 0
+    root = os.path.abspath(sd + os.sep if len(sd) == 2 and sd[1] == ':' else sd)
+    met = os.path.join(root, '3ds-nx', 'saves', tid, 'missing_functions.txt')
+    if not os.path.isfile(met):
+        return 0
+    path = f'{game_dir}/functions.txt'
+    known = set()
+    if os.path.isfile(path):
+        known = {int(x, 16) for x in open(path).read().split()}
+    got = set()
+    for x in open(met).read().split():
+        try:
+            a = int(x, 16)
+        except ValueError:
+            continue
+        if 0x100000 <= a < 0x100000 + size or 0x100000 <= a & ~1 < 0x100000 + size:  # the program's text (CRO code goes through cro_entries.py)
+            got.add(a)
+    new = got - known
+    if new:
+        with open(path, 'w', newline='\n') as f:
+            f.writelines(f'0x{a:08x}\n' for a in sorted(known | new))
+        print(f'{len(new)} addresses the console met without code, from {met}, added to functions.txt: ' +
+              ' '.join(f'{a:08x}' for a in sorted(new)[:12]) + (' ...' if len(new) > 12 else ''), flush=True)
+    return len(new)
+
+
+_step_at = time.time()
+
+
+def step_done(what):
+    """one line a step with the seconds it took, so a build's log says where its time went"""
+    global _step_at
+    now = time.time()
+    print(f'[time] {what}: {now - _step_at:.1f} s', flush=True)
+    _step_at = now
+
+
+FIRST_FUNCTION = re.compile(rb'^void [ft]_[0-9a-f]{8}\(CPU \*c, u32 entry\) \{', re.M)
+
+
+def what_compiles(name, data):
+    """the hash of what a generated file compiles to code from: a code file's functions, from the first one on. What stands before
+    them is its include and prototypes, which compile to nothing: a file made when each began with guest.h (every function's
+    prototype) and the same file with its own prototypes (gen.py's code_head) give the same object, byte for byte (checked on
+    every file of a small game and a spread of a large one's, 2026-12-05). Any other file: all of it."""
+    m = FIRST_FUNCTION.search(data) if name.startswith('code_') and name.endswith('.c') else None
+    return hashlib.sha1(data[m.start():] if m else data).digest()
+
+
+def c_files(gen_dir):
+    """each C file and header of a generated folder: its date and the hash of what it compiles from (what_compiles)"""
+    out = {}
+    for f in glob.glob(gen_dir + '/*.[ch]'):
+        with open(f, 'rb') as fh:
+            out[os.path.basename(f)] = (os.stat(f).st_mtime_ns, what_compiles(os.path.basename(f), fh.read()))
+    return out
+
+
+def keep_dates(gen_dir, before):
+    """The recompiler writes every file again; one that came out as it was gets its date back, so gcc doesn't compile it again (the
+    game's code is most of a build's time: compile_one goes by dates). Not table.c: its date says when the C was last made (need_gen).
+    Returns (files the same, files in all)."""
+    same = n = 0
+    for f in glob.glob(gen_dir + '/*.[ch]'):
+        n += 1
+        was = before.get(os.path.basename(f))
+        if not was or os.path.basename(f) == 'table.c':
+            continue
+        with open(f, 'rb') as fh:
+            if what_compiles(os.path.basename(f), fh.read()) != was[1]:
+                continue
+        os.utime(f, ns=(was[0], was[0]))
+        same += 1
+    return same, n
+
+
+def regenerate(game_dir, name, gen, full=False):
     """The game's C made again when its entries (functions.txt) or the recompiler are newer than it: build3ds.py's own steps (Game,
     need_gen, do_gen), without its check for the PC's toolchain, which recompiling to C doesn't need (only Python). The Switch build
-    uses the mixed C (fast code, the video decoder's range the safe way), as build3ds.py --mixed makes it."""
+    uses the mixed C (fast code, the video decoder's range the safe way), as build3ds.py --mixed makes it.
+    When only the entries changed, and by a few, just those functions are written (patch_entries.py): one new file and the table to
+    compile instead of the whole game again. `full` (--full-gen) makes everything again regardless."""
     sys.path.insert(0, ROOT + '/tools/win')
     saved = dict(os.environ)
     import build3ds
@@ -431,10 +768,21 @@ def regenerate(game_dir, name, gen):
         g.mixed()
     if gen and g.gen != gen:  # an explicit --gen that this game's analysis wouldn't pick: use it as it is
         return
-    if not build3ds.need_gen(g):
+    if not full and not build3ds.need_gen(g):
         return
+    table = f'{g.gen_dir}/table.c'
+    if not full and os.path.isfile(table) and not any(os.path.getmtime(f) > os.path.getmtime(table) for f in build3ds.recompiler_sources()):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import patch_entries
+        if patch_entries.patch(game_dir, log=lambda m: print(m, flush=True)) is not None:
+            return
     print(f'recompiling the game to C ({g.gen}): its entries or the recompiler changed', flush=True)
+    before = c_files(g.gen_dir) if os.path.isdir(g.gen_dir) else {}
+    t = time.time()
     build3ds.do_gen(g, None)
+    took = time.time() - t
+    same, n = keep_dates(g.gen_dir, before)
+    print(f'[time] the recompiler alone: {took:.1f} s; {same} of {n} files came out as they were (not compiled again)', flush=True)
 
 
 def ask(prompt):
@@ -453,8 +801,9 @@ def main():
     ap.add_argument('--opt', default='-O2', help='optimisation for the game code (default -O2; the A57 has 48 KB of instruction cache a core)')
     ap.add_argument('--sd', help='also lay the files out for the SD card in this folder')
     ap.add_argument('--title', help="the Homebrew Menu's name (default: the game's own, from its icon)")
-    ap.add_argument('--icon', help='a 256x256 JPEG for the Homebrew Menu')
-    ap.add_argument('--version', default='0.1.0')
+    ap.add_argument('--icon', help="a picture for the Homebrew Menu, JPEG, PNG, BMP or WebP of any size, made 256x256 (default: the game's own icon)")
+    ap.add_argument('--version', help="(not for releases) the Homebrew Menu's version text instead of the game's: its version.txt, "
+                                      "else its update's title version as major.minor.micro, else 1.0.0; and the renderer")
     ap.add_argument('--work', help='where objects go (default build_switch/; THREEDS_NX_WORK too)')
     ap.add_argument('--target', default='switch', choices=('switch', 'switch2'),
                     help='switch (the default), or switch2: an NRO for the Switch 2, built with ounce-devkit (objects in <work>/switch2)')
@@ -464,6 +813,8 @@ def main():
                          'chooses between them. Switch 2: gl, zink and both are one NRO, <name>-switch2.nro, with both of its '
                          'renderers in it (Zink on the GPU, the software rasterizer)')
     ap.add_argument('--no-gen', action='store_true', help="don't recompile the game to C even if its entries changed")
+    ap.add_argument('--full-gen', action='store_true',
+                    help="recompile the whole game to C again even when only a few entries are new (those alone are added otherwise)")
     ap.add_argument('--no-shaders', action='store_true',
                     help="deko3d: don't compile the game's shaders on this PC (dk_shaders.py prepare): the console then compiles each the "
                          "first time it appears, a stutter each")
@@ -475,7 +826,11 @@ def main():
     if args.backend == 'both' and args.target == 'switch2':
         print('--backend both: the Switch 2 has one NRO, with both of its renderers in it (the GPU through Zink, and the software rasterizer)', flush=True)
         args.backend = 'gl'
-    if args.backend == 'both':  # each renderer's NRO, OpenGL's first; the game's code is compiled once for both
+    global ONE
+    if args.backend == 'both' and args.target == 'switch' and not os.environ.get('THREEDS_NX_TWO_NROS'):
+        ONE = True  # one NRO with both renderers (one_nro_objects): the OpenGL build, deko3d's renderer added
+        args.backend = 'gl'
+    if args.backend == 'both':  # (THREEDS_NX_TWO_NROS=1: each renderer's NRO, as before; the game's code compiled once for both)
         rest = [a for a in sys.argv[1:] if a != 'both']
         i = rest.index('--backend')
         del rest[i]
@@ -504,8 +859,11 @@ def main():
     for f in ('exheader.bin', 'code.bin'):
         if not os.path.exists(f'{game_dir}/{f}'):
             sys.exit(f'no {f} in {game_dir}: extract the game first (tools/extract_game.py)')
+    if args.sd and not args.no_gen:
+        learn_missing(game_dir, args.sd)
     if not args.no_gen:
-        regenerate(game_dir, name, args.gen)
+        regenerate(game_dir, name, args.gen, args.full_gen)
+    step_done('the game to C (entries learnt, recompiled or patched)')
     gen = args.gen or next((g for g in ('gen_mixed', 'gen_abi', 'gen_safe') if os.path.isdir(f'{game_dir}/{g}')), 'gen_abi')
     gen_dir = f'{game_dir}/{gen}'
     if not os.path.isdir(gen_dir):
@@ -515,17 +873,25 @@ def main():
         print(f'warning: no functions.txt in {game_dir}: code reached only by hand-written jumps (video decoders) will be missing, and the '
               f'game stops there. Run  tools/find_entries.py {game_dir} --write  and  tools/cro_entries.py {game_dir}  (this build recompiles to C again by itself).', flush=True)
     os.makedirs(f'{WORK}/{name}', exist_ok=True)
-    objs = build_runtime(name, args.jobs) + build_game(name, gen_dir, args.jobs, args.opt)
+    objs = build_runtime(name, args.jobs)
+    if ONE:
+        objs = one_nro_objects(objs, args.jobs)
+    step_done('runtime compiled')
+    objs += build_game(name, gen_dir, args.jobs, args.opt)
+    step_done("the game's C compiled")
     elf = link(name, objs)
     long_name, publisher = game_names(game_dir)
-    icon = args.icon or game_icon(game_dir, f'{WORK}/{name}/icon.jpg')
-    nro = make_nro(name, elf, args.title or long_name or smdh_title(game_dir) or name, icon, args.version,
-                   f'{publisher} (3ds-nx)' if publisher else '3ds-nx')
+    icon = own_icon(args.icon, f'{WORK}/{name}/own_icon.jpg') if args.icon else game_icon(game_dir, f'{WORK}/{name}/icon.jpg')
+    # The version: the game's, and on the Switch which renderer this NRO is (each its own NRO there), so the Homebrew Menu tells them
+    # apart. The author: the game's publisher as its icon names it, never changed (the title and icon can be).
+    version = args.version or game_version(game_dir) + ('' if ONE or TARGET == 'switch2' else ' (deko3d)' if BACKEND == 'deko3d' else ' (OpenGL)')
+    nro = make_nro(name, elf, args.title or long_name or smdh_title(game_dir) or name, icon, version, publisher or '3ds-nx')
+    step_done('linked, the NRO made')
     def card(got):  # ("I:" alone would be that drive's current folder: a bare drive is its root)
         return os.path.abspath(got + os.sep if len(got) == 2 and got[1] == ':' else got).replace('\\', '/')
     sd = card(args.sd) if args.sd else None
     shaders = None
-    if BACKEND == 'deko3d' and not args.no_shaders:
+    if (BACKEND == 'deko3d' or ONE) and not args.no_shaders:
         # every shader the game's files show, compiled here once: the console then finds them in its pack instead of compiling each
         # as it first appears (a stutter each). Kept in the work folder between builds: a later build compiles only what changed.
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -533,6 +899,7 @@ def main():
         print("shaders: making and compiling what the game's files show (the first time for a game takes several minutes)", flush=True)
         shaders = f'{WORK}/{name}/dksh'
         dk_shaders.prepare(game_dir, shaders, jobs=max(args.jobs, 4), card=sd)  # (a card's runs add what they met: fs_keys.bin)
+        step_done('shaders made and compiled')
     # Everything for the card, laid out as it is, on this PC: pasted onto the card's root it's ready. The game's files are hard links
     # (no second copy of a romfs); the shaders are the game's own pack (3ds-nx/cache/<title id>/shaders.bin), so pasting it over a card
     # replaces nothing the console compiled itself, or another game's. One folder for both renderers' NROs (--backend both).
@@ -550,6 +917,7 @@ def main():
         lay_out_sd(sd, name, nro, game_dir)
         if shaders:
             dk_shaders.install(shaders, sd, game_dir)
+    step_done('laid out for the card' + (' and copied onto it' if sd else ''))
     if shaders:
         print(dk_shaders.STUTTER_NOTE)
 

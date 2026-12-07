@@ -25,8 +25,9 @@ import gui_core  # noqa: E402  (what this window shares with gui_material.py: se
 from gui_core import (ARCHIVES, DKP_PACKAGES, HOME, LINKS, NXTOOLS, ROOT, SETTINGS, WIN, check_items, clock, default_settings,  # noqa: E402,F401
                       dkp_path, load_settings, save_settings)
 
-BACKENDS = {'OpenGL': 'gl', 'deko3d (experimental)': 'deko3d'}  # the Game tab's "Gráficos": build_switch.py's --backend (Switch only)
-TARGETS = {'Switch': ['switch'], 'Switch 2': ['switch2'], 'Las dos': ['switch', 'switch2']}  # the Game tab's choice: build_switch.py's --target
+BACKENDS = {'OpenGL': 'gl', 'deko3d (experimental)': 'deko3d'}  # the Game tab's "Graphics": build_switch.py's --backend (Switch only)
+TARGETS = {'Switch': ['switch'], 'Switch 2': ['switch2'], 'Both': ['switch', 'switch2']}  # the Game tab's choice: build_switch.py's --target
+OLD_TARGETS = {'Las dos': 'Both'}  # (what older versions of this window saved)
 
 # the looks: nx2-recomp's window (light, white cards, an indigo head), so the two tools read as one family
 BG, CARD, INK, SOFT, LINE = '#F3F4F8', '#FFFFFF', '#1F2330', '#667085', '#E3E6EE'
@@ -74,7 +75,7 @@ class App(tk.Tk):
         head = tk.Frame(self, bg=PRIMARY)
         head.pack(fill='x')
         tk.Label(head, text='3ds-nx', bg=PRIMARY, fg='white', font=(FONT, 16, 'bold')).pack(side='left', padx=(20, 10), pady=12)
-        tk.Label(head, text='tus juegos de 3DS, como homebrew para Switch y Switch 2', bg=PRIMARY, fg='#C5CAE9', font=(FONT, 10)).pack(side='left')
+        tk.Label(head, text='your 3DS games, as homebrew for Switch and Switch 2', bg=PRIMARY, fg='#C5CAE9', font=(FONT, 10)).pack(side='left')
         self.tabs_bar = tk.Frame(self, bg=PRIMARY_DARK)
         self.tabs_bar.pack(fill='x')
         self.pages, self.tab_labels, self.canvases, self.current = {}, {}, {}, 'req'
@@ -82,7 +83,7 @@ class App(tk.Tk):
         self.body = tk.Frame(self, bg=BG)
         self.body.pack(fill='both', expand=True)
         inner = {}
-        for key, text in (('req', '1. Requisitos'), ('game', '2. Juego'), ('console', '3. Consola')):
+        for key, text in (('req', '1. Requirements'), ('game', '2. Game'), ('console', '3. Console')):
             lab = tk.Label(self.tabs_bar, text=text, bg=PRIMARY_DARK, fg='#C5CAE9', font=(FONT, 10, 'bold'), padx=18, pady=9, cursor='hand2')
             lab.pack(side='left')
             lab.bind('<Button-1>', lambda e, k=key: self.show(k))
@@ -93,7 +94,7 @@ class App(tk.Tk):
         self.build_console_tab()
         self.refresh_requirements()
         self.show('req')
-        self.idle('Revisa los requisitos, elige tu dump y sigue los pasos.')
+        self.idle('Check the requirements, choose your dump and follow the steps.')
         self.bind_all('<MouseWheel>', self.wheel)
         self.bind_all('<Button-4>', self.wheel)
         self.bind_all('<Button-5>', self.wheel)
@@ -181,7 +182,7 @@ class App(tk.Tk):
     def label(self, parent, text, soft=False, **kw):
         return tk.Label(parent, text=text, bg=CARD, fg=SOFT if soft else INK, font=(FONT, 9 if soft else 10), **kw)
 
-    # -- what is being done, always in view: the step of how many, a bar, and the output (under "Ver detalles")
+    # -- what is being done, always in view: the step of how many, a bar, and the output (under "Show details")
     def status_panel(self):
         outer = tk.Frame(self, bg=LINE, pady=1)
         outer.pack(side='bottom', fill='x')
@@ -201,9 +202,9 @@ class App(tk.Tk):
         row.pack(fill='x')
         self.status = tk.Label(row, text='', bg=CARD, fg=SOFT, font=(FONT, 9), anchor='w')
         self.status.pack(side='left')
-        self.more = ttk.Button(row, text='Ver detalles', style='Text.TButton', command=self.toggle_log)
+        self.more = ttk.Button(row, text='Show details', style='Text.TButton', command=self.toggle_log)
         self.more.pack(side='right')
-        ttk.Button(row, text='Limpiar', style='Text.TButton', command=self.clear_log).pack(side='right', padx=(0, 6))
+        ttk.Button(row, text='Clear', style='Text.TButton', command=self.clear_log).pack(side='right', padx=(0, 6))
         self.log_frame = tk.Frame(p, bg=CARD)
         self.log = tk.Text(self.log_frame, height=9, wrap='word', state='disabled', font=('Consolas', 9), bg='#FAFBFD', fg=INK, relief='flat',
                            highlightthickness=1, highlightbackground=LINE, padx=8, pady=6)
@@ -220,10 +221,10 @@ class App(tk.Tk):
         self.log_open = (not self.log_open) if want is None else want
         if self.log_open:
             self.log_frame.pack(fill='both', expand=True, pady=(8, 0))
-            self.more.configure(text='Ocultar detalles')
+            self.more.configure(text='Hide details')
         else:
             self.log_frame.pack_forget()
-            self.more.configure(text='Ver detalles')
+            self.more.configure(text='Show details')
 
     def clear_log(self):
         self.log.configure(state='normal')
@@ -235,7 +236,7 @@ class App(tk.Tk):
             self.log_auto = False
             self.toggle_log(True)
         mark = text.lstrip('\n')
-        tag = ('bad',) if mark.startswith('***') or '¡TAMAÑO DISTINTO!' in mark else ('head',) if mark.startswith('===') else ()
+        tag = ('bad',) if mark.startswith('***') or 'SIZE MISMATCH!' in mark else ('head',) if mark.startswith('===') else ()
         self.log.configure(state='normal')
         self.log.insert('end', text, tag)
         self.log.see('end')
@@ -276,7 +277,7 @@ class App(tk.Tk):
         self.busy = True
         self.step_names, self.step_i, self.doing, self.began, self.log_auto = [], 0, what, time.time(), True
         self.draw_steps([], 0)
-        self.headline.configure(text=(what or 'Empezando') + '…', fg=INK)
+        self.headline.configure(text=(what or 'Starting') + '…', fg=INK)
         self.percent.configure(text='')
         self.status.configure(text='')
         self.bar.configure(style='Bar.Horizontal.TProgressbar', value=0)
@@ -302,15 +303,15 @@ class App(tk.Tk):
         if ok:
             self.draw_steps(self.step_names, len(self.step_names) + 1)
             if more:
-                return  # the next task follows at once (Todo: the upload)
-            self.headline.configure(text='Listo.' if len(self.step_names) > 1 or not self.doing else f'{self.doing}: listo.', fg=GOOD)
+                return  # the next task follows at once (All: the upload)
+            self.headline.configure(text='Done.' if len(self.step_names) > 1 or not self.doing else f'{self.doing}: done.', fg=GOOD)
             self.bar.configure(style='Good.Horizontal.TProgressbar', mode='determinate', value=1000)
-            self.status.configure(text=f'Tardó {took}.')
+            self.status.configure(text=f'Took {took}.')
         else:
             self.draw_steps(self.step_names, self.step_i, failed=True)
-            self.headline.configure(text=f'No se pudo terminar: {self.doing or "falló al empezar"}.', fg=BAD)
+            self.headline.configure(text=f'Could not finish: {self.doing or "failed to start"}.', fg=BAD)
             self.bar.configure(style='Bad.Horizontal.TProgressbar', mode='determinate', value=1000)
-            self.status.configure(text='Mira los detalles.')
+            self.status.configure(text='See the details.')
             self.toggle_log(True)
 
     # -- settings
@@ -324,18 +325,18 @@ class App(tk.Tk):
     def refresh_requirements(self):
         for w in self.req_tab.winfo_children():
             w.destroy()
-        c = self.card(self.req_tab, None, 'Lo que hace falta', 'lo opcional solo sirve para lo que dice su fila')
+        c = self.card(self.req_tab, None, 'What is needed', 'optional items are only needed for what their row says')
         row = tk.Frame(c, bg=CARD)
         row.pack(fill='x')
-        self.label(row, 'devkitPro en:').pack(side='left')
+        self.label(row, 'devkitPro in:').pack(side='left')
         ttk.Entry(row, textvariable=self.vars['devkitpro'], width=40).pack(side='left', padx=10)
-        ttk.Button(row, text='Volver a revisar', style='Soft.TButton', command=self.refresh_requirements).pack(side='left')
+        ttk.Button(row, text='Check again', style='Soft.TButton', command=self.refresh_requirements).pack(side='left')
         grid = tk.Frame(c, bg=CARD)
         grid.pack(fill='x', pady=(12, 0))
         grid.columnconfigure(3, weight=1)
         all_ok = True
         for r, (name, use, ok, detail, fixes) in enumerate(check_items(self.s)):
-            required = '(opcional)' not in name
+            required = not gui_core.is_optional(name)
             all_ok &= ok or not required
             short = detail if len(detail) < 60 else '…' + detail[-57:]
             tk.Frame(grid, bg=LINE, height=1).grid(row=2 * r, column=0, columnspan=4, sticky='ew')
@@ -344,7 +345,7 @@ class App(tk.Tk):
             nf = tk.Frame(grid, bg=CARD)
             nf.grid(row=2 * r + 1, column=1, sticky='w')
             self.label(nf, name).pack(anchor='w')
-            self.label(grid, f'para {use}', soft=True).grid(row=2 * r + 1, column=2, sticky='w', padx=12)
+            self.label(grid, f'for {use}', soft=True).grid(row=2 * r + 1, column=2, sticky='w', padx=12)
             if ok:
                 self.label(grid, short, soft=True).grid(row=2 * r + 1, column=3, sticky='w')
             else:
@@ -355,13 +356,13 @@ class App(tk.Tk):
                     ttk.Button(bf, text=label, style='Text.TButton' if i or action[0] == 'url' else 'Soft.TButton',
                                command=lambda a=action: self.fix(a)).pack(side='left', padx=(0, 4))
         tk.Frame(grid, bg=LINE, height=1).grid(row=2 * r + 2, column=0, columnspan=4, sticky='ew')
-        msg = ('Todo lo necesario para compilar está instalado.' if all_ok else
-               'Falta algo necesario (✕): usa el botón de su fila y luego «Volver a revisar».')
+        msg = ('Everything needed to build is installed.' if all_ok else
+               'Something required is missing (✕): use the button on its row, then "Check again".')
         tk.Label(c, text=msg, bg=CARD, fg=GOOD if all_ok else BAD, font=(FONT, 10, 'bold')).pack(anchor='w', pady=(10, 0))
         row = tk.Frame(c, bg=CARD)
         row.pack(fill='x', pady=(2, 0))
-        self.label(row, 'El dump debe estar descifrado (.3ds/.cci). Para descifrarlo: Batch CIA 3DS Decryptor o GodMode9.', soft=True).pack(side='left')
-        ttk.Button(row, text='Descifrador de dumps (página)', style='Text.TButton',
+        self.label(row, 'The dump must be decrypted (.3ds/.cci). To decrypt it: Batch CIA 3DS Decryptor or GodMode9.', soft=True).pack(side='left')
+        ttk.Button(row, text='Dump decryptor (page)', style='Text.TButton',
                    command=lambda: webbrowser.open(LINKS['decrypt'])).pack(side='left', padx=8)
         tk.Frame(self.req_tab, bg=BG, height=14).pack()
 
@@ -370,17 +371,17 @@ class App(tk.Tk):
         if kind == 'url':
             webbrowser.open(action[1])
         elif kind == 'pick_file':
-            p = filedialog.askopenfilename(title='Elegir archivo')
+            p = filedialog.askopenfilename(title='Choose file')
             if p:
                 self.vars[action[1]].set(p)
                 self.refresh_requirements()
         elif kind == 'pick_dir':
-            p = filedialog.askdirectory(title='Elegir carpeta')
+            p = filedialog.askdirectory(title='Choose folder')
             if p:
                 self.vars[action[1]].set(p)
                 self.refresh_requirements()
         elif kind == 'pip':
-            self.run_steps([('Instalando ' + action[1], [sys.executable, '-m', 'pip', 'install', '--user', action[1]])], then=self.refresh_requirements)
+            self.run_steps([('Installing ' + action[1], [sys.executable, '-m', 'pip', 'install', '--user', action[1]])], then=self.refresh_requirements)
         elif kind == 'devkitpro':
             self.background('devkitPro', self.get_devkitpro)
         elif kind == 'pacman':
@@ -394,22 +395,22 @@ class App(tk.Tk):
         elif kind == 'keys_ftp':
             self.background('prod.keys', self.get_keys)
         elif kind == 'sysarc':
-            src = filedialog.askdirectory(title='La carpeta 0004009b que GodMode9 copió de tu 3DS (o la carpeta de usuario de Azahar)')
+            src = filedialog.askdirectory(title="The 0004009b folder GodMode9 copied from your 3DS (or Azahar's user folder)")
             if src:
-                self.background('Archivos de sistema', lambda: self.import_archives(src))
+                self.background('System files', lambda: self.import_archives(src))
 
     def install_packages(self):
         bash = dkp_path(self.s, 'msys2', 'usr', 'bin', 'bash.exe' if WIN else 'bash')
         cmd = f'pacman -S --needed --noconfirm {DKP_PACKAGES}'
         if WIN and os.path.isfile(bash):
             # in a console of its own: pacman may ask, and its progress is easier to follow there
-            subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {cmd}; echo; read -p "Listo. Enter para cerrar"'],
+            subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {cmd}; echo; read -p "Done. Press Enter to close"'],
                              creationflags=subprocess.CREATE_NEW_CONSOLE)
-            self.out(f'Se abrió una consola con: {cmd}\nCuando termine, pulsa «Volver a revisar».\n')
+            self.out(f'A console opened with: {cmd}\nWhen it finishes, press "Check again".\n')
         elif not WIN:
-            self.out(f'En una terminal:  sudo dkp-pacman -S --needed {DKP_PACKAGES}\n')
+            self.out(f'In a terminal:  sudo dkp-pacman -S --needed {DKP_PACKAGES}\n')
         else:
-            messagebox.showinfo('devkitPro', 'Primero instala devkitPro (fila de arriba); su instalador trae la consola para los paquetes.')
+            messagebox.showinfo('devkitPro', 'Install devkitPro first (the row above); its installer brings the console for the packages.')
 
     def install_ounce(self):
         """ounce-devkit's own install.sh (it adds its package repository and signing key to devkitPro's pacman, then installs libounce,
@@ -417,17 +418,17 @@ class App(tk.Tk):
         bash = dkp_path(self.s, 'msys2', 'usr', 'bin', 'bash.exe' if WIN else 'bash')
         cmd = f'curl -fsSL {LINKS["ounce_install"]} -o /tmp/ounce-install.sh && sh /tmp/ounce-install.sh'
         if WIN and os.path.isfile(bash):
-            if not messagebox.askokcancel('ounce-devkit', 'Se va a descargar y ejecutar el instalador de ounce-devkit (github.com/ouncebrew/ounce-devkit): '
-                                          'agrega su repositorio de paquetes y su llave de firma al pacman de devkitPro, e instala libounce, ouncevk y '
-                                          'libkaihen.\n\n¿Continuar?'):
+            if not messagebox.askokcancel('ounce-devkit', 'This downloads and runs the ounce-devkit installer (github.com/ouncebrew/ounce-devkit): '
+                                          "it adds its package repository and signing key to devkitPro's pacman, and installs libounce, ouncevk and "
+                                          'libkaihen.\n\nContinue?'):
                 return
-            subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {cmd}; echo; read -p "Listo. Enter para cerrar"'],
+            subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {cmd}; echo; read -p "Done. Press Enter to close"'],
                              creationflags=subprocess.CREATE_NEW_CONSOLE)
-            self.out(f'Se abrió una consola con: {cmd}\nCuando termine, pulsa «Volver a revisar».\n')
+            self.out(f'A console opened with: {cmd}\nWhen it finishes, press "Check again".\n')
         elif not WIN:
-            self.out(f'En una terminal (con dkp-pacman instalado):  {cmd}\n')
+            self.out(f'In a terminal (with dkp-pacman installed):  {cmd}\n')
         else:
-            messagebox.showinfo('devkitPro', 'Primero instala devkitPro (fila de arriba); su instalador trae la consola para los paquetes.')
+            messagebox.showinfo('devkitPro', 'Install devkitPro first (the row above); its installer brings the console for the packages.')
 
     def import_archives(self, src):
         gui_core.import_archives(src, self.out)
@@ -452,7 +453,7 @@ class App(tk.Tk):
 
     # -- the game tab
     def build_game_tab(self):
-        c = self.card(self.game_tab, None, 'El juego', 'tu propio dump, descifrado, y la consola para la que se compila')
+        c = self.card(self.game_tab, None, 'The game', 'your own dump, decrypted, and the console it is built for')
         f = tk.Frame(c, bg=CARD)
         f.pack(fill='x')
         f.columnconfigure(1, weight=1)
@@ -461,42 +462,44 @@ class App(tk.Tk):
             self.label(f, label).grid(row=r, column=0, sticky='w', pady=3)
             ttk.Entry(f, textvariable=self.vars[key]).grid(row=r, column=1, sticky='ew', padx=(12, 0))
             if browse:
-                ttk.Button(f, text='Elegir…', style='Text.TButton', command=browse).grid(row=r, column=2, padx=(6, 0))
+                ttk.Button(f, text='Choose…', style='Text.TButton', command=browse).grid(row=r, column=2, padx=(6, 0))
 
-        row(0, 'Dump descifrado (.3ds/.cci)', 'dump',
-            lambda: self.vars['dump'].set(filedialog.askopenfilename(filetypes=[('Dump de 3DS', '*.3ds *.cci'), ('Todo', '*.*')]) or self.s['dump']))
-        row(1, 'Nombre corto (games/<nombre>)', 'name')
-        row(2, 'Carpeta de compilación', 'work', lambda: self.vars['work'].set(filedialog.askdirectory() or self.s['work']))
-        self.label(f, '(una ruta corta: Windows no deja pasar de 260 caracteres)', soft=True).grid(row=3, column=1, sticky='w', padx=(12, 0))
+        row(0, 'Decrypted dump (.3ds/.cci)', 'dump',
+            lambda: self.vars['dump'].set(filedialog.askopenfilename(filetypes=[('3DS dump', '*.3ds *.cci'), ('All', '*.*')]) or self.s['dump']))
+        row(1, 'Short name (games/<name>)', 'name')
+        row(2, 'Build folder', 'work', lambda: self.vars['work'].set(filedialog.askdirectory() or self.s['work']))
+        self.label(f, "(a short path: Windows doesn't allow more than 260 characters)", soft=True).grid(row=3, column=1, sticky='w', padx=(12, 0))
 
-        self.label(f, 'Consola').grid(row=4, column=0, sticky='w', pady=(8, 0))
+        self.label(f, 'Console').grid(row=4, column=0, sticky='w', pady=(8, 0))
         tf = tk.Frame(f, bg=CARD)
         tf.grid(row=4, column=1, columnspan=2, sticky='w', padx=(12, 0), pady=(8, 0))
+        if self.vars['target'].get() in OLD_TARGETS:
+            self.vars['target'].set(OLD_TARGETS[self.vars['target'].get()])
         if self.vars['target'].get() not in TARGETS:
             self.vars['target'].set('Switch')
         Segmented(tf, self.vars['target'], [(t, t) for t in TARGETS]).pack(side='left')
-        self.label(tf, 'Switch 2 necesita ounce-devkit (pestaña Requisitos); su NRO queda como <nombre>-switch2.nro', soft=True,
+        self.label(tf, 'Switch 2 needs ounce-devkit (Requirements tab); its NRO is named <name>-switch2.nro', soft=True,
                    wraplength=380, justify='left').pack(side='left', padx=12)
 
-        self.label(f, 'Gráficos (Switch)').grid(row=5, column=0, sticky='w', pady=(8, 0))
+        self.label(f, 'Graphics (Switch)').grid(row=5, column=0, sticky='w', pady=(8, 0))
         bf = tk.Frame(f, bg=CARD)
         bf.grid(row=5, column=1, columnspan=2, sticky='w', padx=(12, 0), pady=(8, 0))
         if self.vars['backend'].get() not in BACKENDS:
             self.vars['backend'].set('OpenGL')
         Segmented(bf, self.vars['backend'], [(b, b) for b in BACKENDS]).pack(side='left')
-        self.label(bf, 'deko3d: sin compilar shaders en la consola (se compilan aquí: pestaña Consola); su NRO queda como <nombre>-dk.nro',
+        self.label(bf, 'deko3d: no shader compiling on the console (they are compiled here: Console tab); its NRO is named <name>-dk.nro',
                    soft=True, wraplength=380, justify='left').pack(side='left', padx=12)
 
-        c = self.card(self.game_tab, None, 'Pasos', 'uno por uno, o «Todo»: extrae si aún no se hizo, busca entradas, compila y envía')
-        ttk.Button(c.winfo_children()[0], text='Todo (1 a 3 y 5)', style='Primary.TButton', command=self.step_all).pack(side='right')
+        c = self.card(self.game_tab, None, 'Steps', 'one by one, or "All": extracts if not done yet, finds entries, builds and sends')
+        ttk.Button(c.winfo_children()[0], text='All (1 to 3 and 5)', style='Primary.TButton', command=self.step_all).pack(side='right')
         steps = tk.Frame(c, bg=CARD)
         steps.pack(fill='x')
         buttons = [
-            ('1. Extraer el dump', self.step_extract, 'copia el código y los datos del juego a games/<nombre>'),
-            ('2. Buscar entradas', self.step_entries, 'código que solo se alcanza a mano (videos): sin esto el juego se detiene ahí'),
-            ('3. Compilar el NRO', self.step_build, 'traduce a C si hace falta, compila y arma la carpeta para la SD'),
-            ('4. Forwarder NSP', self.step_nsp, 'ícono en el menú HOME (necesita hacBrewPack, nx-hbloader y tus prod.keys)'),
-            ('5. Enviar a la consola', self.step_upload, 'por FTP: el NRO, los datos del juego y el NSP si lo hay'),
+            ('1. Extract the dump', self.step_extract, "copies the game's code and data to games/<name>"),
+            ('2. Find entries', self.step_entries, 'code only reached by hand (videos): without this the game stops there'),
+            ('3. Build the NRO', self.step_build, 'translates to C if needed, builds and lays out the folder for the SD'),
+            ('4. NSP forwarder', self.step_nsp, 'an icon on the HOME menu (needs hacBrewPack, nx-hbloader and your prod.keys)'),
+            ('5. Send to the console', self.step_upload, "by FTP: the NRO, the game's data and the NSP if there is one"),
         ]
         for r, (label, cmd, help_) in enumerate(buttons):
             ttk.Button(steps, text=label, style='Step.TButton', command=cmd, width=22).grid(row=r, column=0, sticky='w', pady=1)
@@ -508,18 +511,18 @@ class App(tk.Tk):
 
     def need_name(self):
         if not re.fullmatch(r'[a-z0-9_]+', self.s['name'] or ''):
-            messagebox.showwarning('Nombre', 'Pon un nombre corto: minúsculas, números o _ (por ejemplo game Z3).')
+            messagebox.showwarning('Name', 'Enter a short name: lowercase, digits or _ (for example mygame).')
             return False
         return True
 
     def cmds_extract(self):
         if not os.path.isfile(self.s['dump']):
-            raise RuntimeError('elige el dump descifrado primero')
-        return [('Extrayendo', [sys.executable, os.path.join(ROOT, 'tools', 'extract_game.py'), self.s['dump'], self.game_dir()])]
+            raise RuntimeError('choose the decrypted dump first')
+        return [('Extracting', [sys.executable, os.path.join(ROOT, 'tools', 'extract_game.py'), self.s['dump'], self.game_dir()])]
 
     def cmds_entries(self):
-        return [('Buscando entradas', [sys.executable, os.path.join(ROOT, 'tools', 'find_entries.py'), self.game_dir(), '--write']),
-                ('Entradas de los módulos CRO', [sys.executable, os.path.join(ROOT, 'tools', 'cro_entries.py'), self.game_dir()])]
+        return [('Finding entries', [sys.executable, os.path.join(ROOT, 'tools', 'find_entries.py'), self.game_dir(), '--write']),
+                ('CRO module entries', [sys.executable, os.path.join(ROOT, 'tools', 'cro_entries.py'), self.game_dir()])]
 
     def cmds_build(self):
         names = {'switch': 'Switch', 'switch2': 'Switch 2'}
@@ -527,7 +530,7 @@ class App(tk.Tk):
         steps = []
         for t in TARGETS.get(self.s.get('target'), ['switch']):
             b = backend if t == 'switch' else 'gl'  # (the Switch 2 has no deko3d)
-            steps.append((f'Compilando para {names[t]}' + (' (deko3d)' if b == 'deko3d' else ''),
+            steps.append((f'Building for {names[t]}' + (' (deko3d)' if b == 'deko3d' else ''),
                           [sys.executable, os.path.join(ROOT, 'tools', 'switch', 'build_switch.py'), self.game_dir(), '--work', self.s['work'],
                            '--sd', os.path.join(self.s['work'], 'sd'), '--target', t, '--backend', b]))
         return steps
@@ -557,42 +560,42 @@ class App(tk.Tk):
         if not os.path.isfile(os.path.join(self.s['hbloader'], 'source', 'main.c')):
             miss.append('nx-hbloader')
         if miss:
-            messagebox.showwarning('NSP', 'Falta: ' + ', '.join(miss) + '. Consíguelos en la pestaña de requisitos.')
+            messagebox.showwarning('NSP', 'Missing: ' + ', '.join(miss) + '. Get them in the Requirements tab.')
             return
-        self.run_steps([('Haciendo el NSP', [sys.executable, os.path.join(ROOT, 'tools', 'switch', 'make_forwarder.py'), self.game_dir(),
+        self.run_steps([('Making the NSP', [sys.executable, os.path.join(ROOT, 'tools', 'switch', 'make_forwarder.py'), self.game_dir(),
                                              '--keys', self.s['keys'], '--hbloader', self.s['hbloader'], '--hacbrewpack', self.s['hacbrewpack'],
                                              '--out', os.path.join(self.s['work'], 'nsp'), '--work', self.s['work']])])
 
     # -- the console tab
     def build_console_tab(self):
-        c = self.card(self.console_tab, None, 'FTP de la consola', 'ftpd o sys-ftpd abierto en ella')
+        c = self.card(self.console_tab, None, "The console's FTP", 'ftpd or sys-ftpd open on it')
         row = tk.Frame(c, bg=CARD)
         row.pack(fill='x')
         self.label(row, 'IP').pack(side='left')
         ttk.Entry(row, textvariable=self.vars['ftp_host'], width=18).pack(side='left', padx=(8, 16))
-        self.label(row, 'Puerto').pack(side='left')
+        self.label(row, 'Port').pack(side='left')
         ttk.Entry(row, textvariable=self.vars['ftp_port'], width=8).pack(side='left', padx=(8, 16))
-        ttk.Button(row, text='Probar conexión', style='Soft.TButton', command=lambda: self.background('FTP', self.test_ftp)).pack(side='left')
-        ttk.Button(row, text='ftpd (página)', style='Text.TButton', command=lambda: webbrowser.open(LINKS['ftpd'])).pack(side='left', padx=6)
+        ttk.Button(row, text='Test connection', style='Soft.TButton', command=lambda: self.background('FTP', self.test_ftp)).pack(side='left')
+        ttk.Button(row, text='ftpd (page)', style='Text.TButton', command=lambda: webbrowser.open(LINKS['ftpd'])).pack(side='left', padx=6)
 
-        c = self.card(self.console_tab, None, 'El juego en la consola', 'el de la pestaña Juego')
+        c = self.card(self.console_tab, None, 'The game on the console', 'the one in the Game tab')
         row = tk.Frame(c, bg=CARD)
         row.pack(fill='x')
-        ttk.Button(row, text='Leer el log del juego', style='Soft.TButton', command=lambda: self.background('log', self.read_log)).pack(side='left')
-        self.label(row, '(sdmc:/3ds-nx/saves/<title id>/log.txt, las últimas 200 líneas)', soft=True).pack(side='left', padx=12)
+        ttk.Button(row, text="Read the game's log", style='Soft.TButton', command=lambda: self.background('log', self.read_log)).pack(side='left')
+        self.label(row, '(sdmc:/3ds-nx/saves/<title id>/log.txt, the last 200 lines)', soft=True).pack(side='left', padx=12)
         row = tk.Frame(c, bg=CARD)
         row.pack(fill='x', pady=(8, 0))
-        ttk.Button(row, text='Enviar a la consola', style='Soft.TButton', command=self.step_upload).pack(side='left')
-        self.label(row, '(lo mismo que el paso 5: el NRO, los datos del juego y el NSP si lo hay)', soft=True).pack(side='left', padx=12)
+        ttk.Button(row, text='Send to the console', style='Soft.TButton', command=self.step_upload).pack(side='left')
+        self.label(row, "(the same as step 5: the NRO, the game's data and the NSP if there is one)", soft=True).pack(side='left', padx=12)
         row = tk.Frame(c, bg=CARD)
         row.pack(fill='x', pady=(8, 0))
-        ttk.Button(row, text='Compilar shaders nuevos (deko3d)', style='Soft.TButton', command=self.step_dk_shaders).pack(side='left')
-        self.label(row, '(los que el juego pidió y aún no tenía: se bajan por FTP, se compilan aquí y se regresan; al abrir el juego otra vez ya '
-                        'los usa)', soft=True, wraplength=520, justify='left').pack(side='left', padx=12)
+        ttk.Button(row, text='Compile new shaders (deko3d)', style='Soft.TButton', command=self.step_dk_shaders).pack(side='left')
+        self.label(row, "(the ones the game asked for and didn't have yet: fetched by FTP, compiled here and sent back; the next time the game "
+                        'opens it uses them)', soft=True, wraplength=520, justify='left').pack(side='left', padx=12)
         tk.Frame(self.console_tab, bg=BG, height=14).pack()
 
     def step_dk_shaders(self):
-        self.run_steps([('Compilando los shaders nuevos', [sys.executable, os.path.join(ROOT, 'tools', 'switch', 'dk_shaders.py'), 'sync', '--ftp',
+        self.run_steps([('Compiling the new shaders', [sys.executable, os.path.join(ROOT, 'tools', 'switch', 'dk_shaders.py'), 'sync', '--ftp',
                                                            f"{self.s['ftp_host']}:{self.s['ftp_port']}"])])
 
     def ftp(self):
@@ -603,7 +606,7 @@ class App(tk.Tk):
 
     def test_ftp(self):
         ftp = self.ftp()
-        self.out('Conectado: ' + ', '.join(ftp.nlst('/')[:8]) + '\n')
+        self.out('Connected: ' + ', '.join(ftp.nlst('/')[:8]) + '\n')
         ftp.quit()
 
     def read_log(self):
@@ -618,7 +621,7 @@ class App(tk.Tk):
 
     def step_upload(self):
         if self.need_name():
-            self.background('Enviando', self.upload)
+            self.background('Sending', self.upload)
 
     def upload(self):
         name, sd = self.s['name'], os.path.join(self.s['work'], 'sd')
@@ -637,7 +640,7 @@ class App(tk.Tk):
         if os.path.isdir(nsp_dir):
             files += [(os.path.join(nsp_dir, n), f'/3ds-nx/nsp/{name}.nsp') for n in os.listdir(nsp_dir) if n.startswith(name + ' [')]
         if not files:
-            raise RuntimeError('no hay nada que enviar: compila el NRO primero (paso 3)')
+            raise RuntimeError('nothing to send: build the NRO first (step 3)')
         ftp = self.ftp()
         ftp.voidcmd('TYPE I')
         made = set()
@@ -655,7 +658,7 @@ class App(tk.Tk):
             size = os.path.getsize(local)
             try:
                 if ftp.size(remote) == size and not remote.endswith('.nro'):
-                    self.out(f'ya está: {remote}\n')
+                    self.out(f'already there: {remote}\n')
                     continue
             except ftplib.error_perm:
                 pass
@@ -668,10 +671,10 @@ class App(tk.Tk):
             with open(local, 'rb') as fh:
                 ftp.storbinary('STOR ' + remote, fh, blocksize=1 << 16, callback=progress)
             ok = ftp.size(remote) == size
-            self.out(f'{"enviado" if ok else "¡TAMAÑO DISTINTO!"}: {remote} ({size >> 10} KB)\n')
+            self.out(f'{"sent" if ok else "SIZE MISMATCH!"}: {remote} ({size >> 10} KB)\n')
         ftp.quit()
         self.q.put(('status', ''))
-        self.out('Listo. En la consola: Homebrew Menu (abriendo un juego con R) o el NSP instalado.\n')
+        self.out('Done. On the console: Homebrew Menu (open a game holding R) or the installed NSP.\n')
 
     # -- running things
     def out(self, text):
@@ -679,7 +682,7 @@ class App(tk.Tk):
 
     def background(self, what, fn):
         if self.busy:
-            messagebox.showinfo('Ocupado', 'Espera a que termine lo que está corriendo.')
+            messagebox.showinfo('Busy', 'Wait for the running task to finish.')
             return
         self.begin(what)
 
@@ -698,7 +701,7 @@ class App(tk.Tk):
     def run_steps(self, steps, then=None):
         """steps: (title, argv) pairs, or functions returning such lists (evaluated as they're reached); stops at the first failure"""
         if self.busy:
-            messagebox.showinfo('Ocupado', 'Espera a que termine lo que está corriendo.')
+            messagebox.showinfo('Busy', 'Wait for the running task to finish.')
             return
         if callable(steps):
             steps = [steps]
@@ -720,7 +723,7 @@ class App(tk.Tk):
                     for line in p.stdout:
                         self.out(line)
                     if p.wait():
-                        self.out(f'*** {title}: terminó con error ({p.returncode})\n')
+                        self.out(f'*** {title}: ended with an error ({p.returncode})\n')
                         ok = False
                         break
             except Exception as e:

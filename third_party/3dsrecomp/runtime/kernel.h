@@ -185,6 +185,9 @@ void sleep_current(u64 ns, Lock &lk);  // (lock held) the current thread sleeps 
 // (lock held, from a guest thread) Runs work with the lock released and the CPU given to the other guest threads, as a thread waiting on a
 // service leaves it to them on a 3DS; back once work is done and this thread has the CPU again.
 void run_blocked(Lock &lk, const std::function<void()> &work);
+// The frontend, about to end the process: the game's threads kept out of host calls (run_blocked) and of the kernel, whose lock this
+// takes and keeps. True once no such call is in flight; false after wait_ms without that (the frontend ends the process anyway).
+bool stop_for_exit(int wait_ms);
 u64 now_ns();   // the guest clock: real time scaled by the game speed
 u64 real_ns();
 void set_clock_speed(u32 percent);

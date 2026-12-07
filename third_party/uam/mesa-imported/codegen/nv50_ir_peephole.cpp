@@ -4001,6 +4001,8 @@ DeadCodeElim::checkSplitLoad(Instruction *ld1)
 // the PASS checks for every instruction A,B with A->next == B and
 // !canDualIssue(A,B), if there is a Instruction C in the same BB which can be
 // moved between A and B and canDualIssue(A,C) is true
+extern int g_uam_gm107_test;  // (3ds-nx) nv50_ir_target_gm107.cpp
+
 class PostRADualIssue : public Pass
 {
 private:
@@ -4056,7 +4058,15 @@ PostRADualIssue::visit(BasicBlock *bb)
       n pass;                                   \
       if (!pass.f(this))                        \
          return false;                          \
+      UAM_DBG_STAGE(this, #n);                  \
    }
+
+#ifdef UAM_HOST_DEBUG  // (3ds-nx: uam's PC debug build, to find code-generation bugs; not in the console's)
+extern void uam_dbg_stage(Program *, const char *);
+#define UAM_DBG_STAGE(p, n) uam_dbg_stage(p, n)
+#else
+#define UAM_DBG_STAGE(p, n)
+#endif
 
 bool
 Program::optimizeSSA(int level)
@@ -4085,7 +4095,11 @@ Program::optimizePostRA(int level)
 {
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
-   RUN_PASS(2, PostRADualIssue, run);
+   // 3ds-nx: only when dual issue is on (a test: nv50_ir_target_gm107.cpp's g_uam_gm107_test bit 1). It moves an instruction only
+   // where canDualIssue says yes, so with dual issue off it changes nothing, and it was nine tenths of a large vertex program's
+   // compile (1.6 s of 1.7 s, 2026-12-06).
+   if (g_uam_gm107_test & 1)
+      RUN_PASS(2, PostRADualIssue, run);
 
    return true;
 }

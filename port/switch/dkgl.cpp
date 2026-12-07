@@ -28,6 +28,7 @@
 
 #include <EGL/egl.h>
 #include <glad/glad.h>
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -861,6 +862,54 @@ const DkglFixedShader *embedded_shader(u64 h, bool vertex) {
 // PC first: a card that had none ran game K at 5 fps, nearly every draw a stand-in (console, 2026-11-27).
 extern "C" int uam_compile_file(int vertex, const char *glsl, const char *dksh_path);
 extern "C" int uam_compile_mem(int vertex, const char *glsl, void **data, unsigned *size);  // (the .dksh's bytes, malloc'd)
+extern "C" const char *uam_id(void);  // (uam_lib.cpp) what this compiler is
+
+// The card's folder of shaders, made by this compiler: one another compiler filled (its uam_id.txt says another, or there is none) is
+// moved aside whole to sdmc:/3ds-nx/dksh-old-<n>, so neither its pack.bin nor a loose .dksh is read again. The uam before 2026-12-06
+// dual-issued, and some vertex programs it compiled lost a vertex's x, y or w on the GPU (a game's floor in blue stripes); the PC's
+// dk_shaders.py (card_folder) does the same to a card it writes to. Nothing is deleted.
+void own_compiler_folder() {
+    char mark[96], was[160] = "";
+    snprintf(mark, sizeof mark, "%s/uam_id.txt", k_shader_dir);
+    if (FILE *f = fopen(mark, "r")) {
+        if (!fgets(was, sizeof was, f)) was[0] = 0;
+        fclose(f);
+    }
+    was[strcspn(was, "\r\n")] = 0;
+    const char *id = uam_id();
+    if (!strcmp(was, id)) return;
+    bool any = false;
+    if (DIR *d = opendir(k_shader_dir)) {
+        while (dirent *e = readdir(d)) {
+            const size_t n = strlen(e->d_name);
+            if ((n > 5 && !strcmp(e->d_name + n - 5, ".dksh")) || (n > 4 && !strcmp(e->d_name + n - 4, ".bin"))) {
+                any = true;
+                break;
+            }
+        }
+        closedir(d);
+    }
+    if (any) {
+        char old[96];
+        struct stat st;
+        for (int n = 1; n < 1000; n++) {
+            snprintf(old, sizeof old, "%s-old-%d", k_shader_dir, n);
+            if (stat(old, &st) != 0) break;
+        }
+        if (rename(k_shader_dir, old) == 0) {
+            LOG("[dk] %s was compiled by another uam (%s): moved to %s\n", k_shader_dir, was[0] ? was : "devkitPro's", old);
+            mkdir(k_shader_dir, 0777);
+        } else {
+            LOG("[dk] %s was compiled by another uam (%s) and could not be moved aside: its shaders are used\n", k_shader_dir,
+                was[0] ? was : "devkitPro's");
+            return;
+        }
+    }
+    if (FILE *f = fopen(mark, "w")) {
+        fprintf(f, "%s\n", id);
+        fclose(f);
+    }
+}
 }  // namespace
 extern "C" {
 int dkgl_compile_here = 1;           // (dkgl.txt: compile) 0: shaders only from the PC
@@ -907,17 +956,33 @@ bool compiler_self_test() {
                 (unsigned long long)h);
             return false;
         }
-        const u64 t0 = armTicksToNs(armGetSystemTick());
-        void *mem = nullptr;
-        unsigned msize = 0;
-        const bool made = uam_compile_mem(t.vertex, text.c_str(), &mem, &msize) != 0;
-        std::string got;
-        if (made) got.assign((const char *)mem, msize);
-        free(mem);
-        const bool same = got.size() == ref->size && !memcmp(got.data(), ref->data, ref->size);
-        LOG("[dk] compiler check: %c_%016llx compiled here in %llu ms, %zu bytes, %s the PC's (%u bytes)\n", t.vertex ? 'v' : 'f',
-            (unsigned long long)h, (unsigned long long)((armTicksToNs(armGetSystemTick()) - t0) / 1000000), got.size(),
-            same ? "the same as" : "DIFFERENT from", ref->size);
+        // Up to three tries. One start in about fourteen had the first shader differ from the PC's at the same size, the same build
+        // passing before and after: that session compiled nothing, and every new state stayed on the general shader, a results screen at
+        // 6 fps with its panels in stripes (console, 2026-12-05). What differed wasn't known, so it is logged now.
+        bool same = false;
+        for (int attempt = 0; attempt < 3 && !same; attempt++) {
+            const u64 t0 = armTicksToNs(armGetSystemTick());
+            void *mem = nullptr;
+            unsigned msize = 0;
+            const bool made = uam_compile_mem(t.vertex, text.c_str(), &mem, &msize) != 0;
+            std::string got;
+            if (made) got.assign((const char *)mem, msize);
+            free(mem);
+            same = got.size() == ref->size && !memcmp(got.data(), ref->data, ref->size);
+            LOG("[dk] compiler check: %c_%016llx compiled here in %llu ms, %zu bytes, %s the PC's (%u bytes)\n", t.vertex ? 'v' : 'f',
+                (unsigned long long)h, (unsigned long long)((armTicksToNs(armGetSystemTick()) - t0) / 1000000), got.size(),
+                same ? "the same as" : "DIFFERENT from", ref->size);
+            if (!same && got.size() == ref->size) {
+                size_t first = 0, last = 0, count = 0;
+                for (size_t i = 0; i < got.size(); i++)
+                    if ((u8)got[i] != ref->data[i]) {
+                        if (!count) first = i;
+                        last = i, count++;
+                    }
+                LOG("[dk] compiler check: %zu bytes differ, from %zu to %zu (try %d of 3); at the first, here %02x and the PC's %02x\n", count, first,
+                    last, attempt + 1, (u8)got[first], ref->data[first]);
+            }
+        }
         if (!same) return false;
     }
     return true;
@@ -925,14 +990,27 @@ bool compiler_self_test() {
 
 // uam, checked once (compiler_self_test), from the compile thread or the GPU thread (the loading bar), one at a time
 std::mutex uam_mu;
-int uam_state = -1;  // -1: not checked yet, 0: it differs from the PC's (never used), 1: in use
+// A check that fails is made again with a later shader, up to k_uam_checks times, before the compiler is given up for the session: the
+// difference comes and goes (one byte of a register field, the first shader different at one try and the same at the next, the third
+// different three times running), and the one session it failed in compiled nothing: 14 vertex programs left to the CPU and every new
+// state on the general shader, 7 game frames a second (console, 2026-12-05). The PC's uam made each the same 150 times of 150.
+std::atomic<int> uam_state{-1};  // -1: not checked yet (or a check failed: tried again), 0: it differs from the PC's (never used), 1: in use
+int uam_check_fails;
+constexpr int k_uam_checks = 6;
 bool uam_compile(bool vertex, const std::string &text, std::string &out) {
     std::lock_guard<std::mutex> lk(uam_mu);
     if (uam_state < 0) {
-        uam_state = compiler_self_test() ? 1 : 0;
-        LOG(uam_state ? "[dk] the console's compiler makes what the PC's makes: shaders the card doesn't have are compiled here\n"
-                      : "[dk] the console's compiler differs from the PC's: shaders only from the PC (tools/switch/dk_shaders.py)\n");
-        if (!uam_state) ::dkgl_compile_here = 0;
+        if (compiler_self_test()) {
+            uam_state = 1;
+            LOG("[dk] the console's compiler makes what the PC's makes: shaders the card doesn't have are compiled here\n");
+        } else if (++uam_check_fails >= k_uam_checks) {
+            uam_state = 0;
+            ::dkgl_compile_here = 0;
+            LOG("[dk] the console's compiler differs from the PC's: shaders only from the PC (tools/switch/dk_shaders.py)\n");
+        } else {
+            LOG("[dk] compiler check failed (%d of %d): checked again with a later shader\n", uam_check_fails, k_uam_checks);
+            return false;
+        }
     }
     if (!uam_state) return false;
     void *mem = nullptr;
@@ -967,6 +1045,14 @@ void compile_main(void *) {
         const u64 t0 = armTicksToNs(armGetSystemTick());
         std::string bytes;
         const bool ok = uam_compile(j.vertex, j.text, bytes);
+        if (!ok && uam_state < 0) {  // (the check failed this time: the shader waits its turn again)
+            {
+                std::lock_guard<std::mutex> lk(cj_mutex);
+                cj_queue.push_back(std::move(j));
+            }
+            svcSleepThread(2000000000ull);
+            continue;
+        }
         if (!::dkgl_compile_here) {  // (the compiler differs from the PC's: nothing more here)
             std::lock_guard<std::mutex> lk(cj_mutex);
             cj_failed.insert(j.key);
@@ -1017,7 +1103,7 @@ bool compile_inline(u64 key, bool vertex, const char *src, size_t len, std::stri
     inline_ns += armTicksToNs(armGetSystemTick()) - t0;
     if (ok && (++inline_n % 500) == 0)
         LOG("[dk] %u shaders compiled behind the loading bar, %.1f ms each\n", inline_n, inline_ns / 1e6 / inline_n);
-    if (!ok) {
+    if (!ok && uam_state >= 0) {  // (not when the check failed this time: the shader is asked for again)
         std::lock_guard<std::mutex> lk(cj_mutex);
         cj_failed.insert(key);
     }
@@ -1608,6 +1694,7 @@ void APIENTRY dk_Enable(GLenum cap) {
     case GL_STENCIL_TEST: gs.stencil_test = true, gs.dirty |= D_STENCIL; break;
     case GL_BLEND: gs.blend = true, gs.dirty |= D_COLOR; break;
     case GL_CULL_FACE: gs.cull = true, gs.dirty |= D_RASTER; break;
+    case 0x864F: depth_clamp = 1, gs.dirty |= D_RASTER; break;  // GL_DEPTH_CLAMP (gl_backend.cpp's gl_depth_clamp)
     case GL_COLOR_LOGIC_OP: gs.logic = true, gs.dirty |= D_COLOR; break;
     case GL_RASTERIZER_DISCARD: gs.discard = true; break;
     }
@@ -1619,6 +1706,7 @@ void APIENTRY dk_Disable(GLenum cap) {
     case GL_STENCIL_TEST: gs.stencil_test = false, gs.dirty |= D_STENCIL; break;
     case GL_BLEND: gs.blend = false, gs.dirty |= D_COLOR; break;
     case GL_CULL_FACE: gs.cull = false, gs.dirty |= D_RASTER; break;
+    case 0x864F: depth_clamp = 0, gs.dirty |= D_RASTER; break;
     case GL_COLOR_LOGIC_OP: gs.logic = false, gs.dirty |= D_COLOR; break;
     case GL_RASTERIZER_DISCARD: gs.discard = false; break;
     }
@@ -2252,6 +2340,24 @@ extern "C" void *dkgl_vertex_storage(unsigned bytes) {
 }
 // (the test) a shader the card doesn't have, compiled now: dkgl_compile_inline around one glCreateShaderProgramv
 extern "C" void dkgl_set_compile_inline(int on) { ::dkgl_compile_inline = on; }
+// (the vertex compare) switches of uam's Maxwell scheduling for the compiles until it's called with 0 (uam_lib.cpp's uam_set_test), set
+// under the compile lock; only once the console's compiler passed its check (the check compiles with none)
+extern "C" void uam_set_test(int flags);
+extern "C" int dkgl_uam_test(int flags) {
+    std::lock_guard<std::mutex> lk(uam_mu);
+    if (flags && uam_state != 1) return 0;
+    uam_set_test(flags);
+    return 1;
+}
+// the shaders the console is compiling while the game runs: how many wait (the one being compiled included), and how many it has made
+// so far (refused ones too): gl_backend.cpp's gl_runtime_shaders, for the frontend's bar
+extern "C" void dkgl_compile_status(unsigned *waiting, unsigned *made) {
+    {
+        std::lock_guard<std::mutex> lk(cj_mutex);
+        *waiting = (unsigned)cj_queued.size();
+    }
+    *made = cj_compiled + cj_bad;
+}
 namespace {
 // ---- fences
 GLsync APIENTRY dk_FenceSync(GLenum, GLbitfield) {
@@ -2333,6 +2439,7 @@ bool dk_start() {
     if (dk_ready) return true;
     mkdir(k_shader_dir, 0777);
     read_knobs();
+    own_compiler_folder();
     if (trace < 0) {
         trace = 0;
         if (FILE *t = fopen(TRACE_FLAG, "r")) {

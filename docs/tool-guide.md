@@ -1,0 +1,64 @@
+# Using the tool
+
+Open it with **`3ds-nx.bat`**. The sections are on the left; the bottom bar always shows what is running, with
+**Cancel** and **Show log**. The language (English or Spanish) is in **Settings**.
+
+## 1. Home: requirements
+
+![Home](images/en-home.png)
+
+The list shows what is ready and what is missing: Python, devkitPro (devkitA64), libnx and switch-tools, switch-mesa
+(OpenGL), deko3d, and the optional items (hacBrewPack and `prod.keys` for the NSP forwarder, your 3DS keys for encrypted
+dumps). Optional items are only needed for what their row says. Use the button on a row to fix it, then
+**Check again**.
+
+## 2. Game: build a port
+
+![Game](images/en-game.png)
+
+1. **Choose dump…** (`.3ds`, `.cci`, `.cia`), or an already extracted folder. Name, publisher, icon and title ID come
+   from the dump.
+2. **Short name:** used for the NRO and its folders (lowercase letters, digits, `_`).
+3. **Update, DLC and mods:** found automatically when they sit next to the dump; otherwise **Choose…**. See
+   [Mods and texture packs](mods-and-textures.md).
+4. **Console:** Switch or Switch 2. **Renderer** (Switch): *Both* (recommended: one NRO, chosen at start), *deko3d* or
+   *OpenGL*.
+5. **Build.** The steps and the percentage show at the bottom.
+
+The result is a folder ready for the card, with `switch/` and `3ds-nx/`. A second build of the same game, or of another
+game, is much faster: everything already compiled is reused.
+
+Build time depends mostly on the CPU: more cores, faster builds (all cores are used by default).
+
+## 3. Console: send the port
+
+![Console](images/en-console.png)
+
+Choose the connection (see [Sending to the console](sending.md)), **Test connection**, then **Send port**. The
+game appears in the Homebrew Menu. Open it in application mode (hold R while opening a game) for all the memory.
+
+## 4. Textures: texture packs
+
+![Textures](images/en-textures.png)
+
+Send texture packs to the console and turn them on or off per game, without rebuilding. Details in
+[Mods and texture packs](mods-and-textures.md#texture-packs-no-rebuild).
+
+## 5. Shaders: share them between your consoles (deko3d only)
+
+![Shaders](images/en-shaders.png)
+
+Export the shaders a console compiled while you played with deko3d, and import them into your other console so it
+doesn't compile them again. Details in [Sharing shaders](shaders.md).
+
+## 6. Settings
+
+![Settings](images/en-settings.png)
+
+Paths (devkitPro, games, work folder, your 3DS keys, `prod.keys`, hacBrewPack), language, theme, and the defaults
+(console, renderer). Keys stay where they are: they are only read locally and are never copied or uploaded.
+
+## Without the window
+
+Everything the window does can be done with `tools/switch/build_switch.py`; see the
+[Switch port reference](../port/switch/README.md) (Spanish).

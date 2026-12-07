@@ -319,6 +319,20 @@ void make_index(const std::string &dir, bool has_config, std::unordered_map<std:
 }
 
 // ---------------------------------------------------------------- decoding
+void downsample(const TexReplLevel &a, TexReplLevel &b);
+
+// The longest side a picture is kept at (RECOMP_TEXTURE_MAX_SIDE, default 4096): bigger ones are halved as they load. A pack for game Z3's
+// Mask 3D scales the 1024x1024 font to 8192x8192, 256 MB as RGBA8: the whole budget, more than the Switch's GL makes a texture of, and
+// the text came out as garbage (2026-12-07). 4096 still gives the font 4x its size.
+u32 max_side() {
+    static u32 m = 0;
+    if (!m) {
+        const char *e = getenv("RECOMP_TEXTURE_MAX_SIDE");
+        m = e && atoi(e) >= 256 ? (u32)atoi(e) : 4096;
+    }
+    return m;
+}
+
 bool decode_png(const std::string &path, TexReplLevel &out) {
     std::vector<u8> file;
     if (!read_file(path, file) || file.empty()) return false;
@@ -335,6 +349,15 @@ bool decode_png(const std::string &path, TexReplLevel &out) {
         for (u32 x = 0; x < out.w; x++, src += 4) dst[x] = rgba(src[0], src[1], src[2], src[3]);
     }
     stbi_image_free(px);
+    if (out.w > max_side() || out.h > max_side()) {
+        static u32 told;
+        if (told++ < 16) LOG("[tex] %s is %ux%u: halved until its sides are at most %u\n", path.c_str(), out.w, out.h, max_side());
+        while (out.w > max_side() || out.h > max_side()) {
+            TexReplLevel half;
+            downsample(out, half);
+            out = std::move(half);
+        }
+    }
     return true;
 }
 

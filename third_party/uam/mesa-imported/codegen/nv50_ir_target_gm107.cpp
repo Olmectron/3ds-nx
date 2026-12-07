@@ -288,9 +288,21 @@ getDualIssueClass(const Instruction *insn)
    }
 }
 
+// 3ds-nx: switches for a test of uam's Maxwell scheduling, set by uam_set_test (uam_lib.cpp) around one compile: 1 dual issue back on
+// (uam's own, below), 2 no operand reuse flags, 4 uam's own stall counts back (a normal compile sets them as Mesa 24 does: its
+// setDelay and the end of a block; with uam's, one more program of the same game gave wrong texture coordinates on the console,
+// 2026-12-06). 0 in every normal compile.
+int g_uam_gm107_test = 0;
+
+// 3ds-nx: no dual issue. Mesa's own GM107 target never dual-issues (its canDualIssue is a TODO that returns false); uam added the code
+// below, and with it some vertex programs lost a vertex's x, y or w on the GPU (a fused multiply-add chain on the position, the TGSI and
+// every IR stage right when run on the PC). Measured on a Switch 1 (2026-12-06, the in-game "Compare vertex shaders"): the 5 programs
+// that differed from the CPU in one game's title scene all matched with dual issue off, and none with operand reuse off.
 bool
 TargetGM107::canDualIssue(const Instruction *a, const Instruction *b) const
 {
+   if (!(g_uam_gm107_test & 1))
+      return false;
    if (!a->canCommuteDefDef(b) || !a->canCommuteDefSrc(b))
       return false;
 

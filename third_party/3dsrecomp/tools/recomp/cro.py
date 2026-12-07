@@ -88,11 +88,16 @@ class Module:
         return self.seg_addr[idx] + off
 
     def named_exports(self):
-        h = self.h
-        out = {}
-        for k in range(h(0xD4)):
-            no, tag = struct.unpack_from('<II', self.d, h(0xD0) + 8 * k)
-            out[self.cstr(no)] = tag
+        # read once: linking asks every module for this at every named import (416,125 times for one game with 190 modules, which
+        # was ten minutes of each recompiler start, 2026-12-04). Nothing writes the export table (patches go to CroSet.patches).
+        out = getattr(self, '_named_exports', None)
+        if out is None:
+            h = self.h
+            out = {}
+            for k in range(h(0xD4)):
+                no, tag = struct.unpack_from('<II', self.d, h(0xD0) + 8 * k)
+                out[self.cstr(no)] = tag
+            self._named_exports = out
         return out
 
 

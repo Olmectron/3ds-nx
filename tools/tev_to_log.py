@@ -136,10 +136,12 @@ def stage(i, w, upd):
     src, mod, ops, _konst, sc = w
     t = dict(csrc=[(src >> 4 * k) & 15 for k in range(3)], asrc=[(src >> 16 + 4 * k) & 15 for k in range(3)],
              cmod=[(mod >> 4 * k) & 15 for k in range(3)], amod=[(mod >> 12 + 4 * k) & 7 for k in range(3)], cop=ops & 15, aop=(ops >> 16) & 15)
-    if i == 0:
+    if i == 0:  # (raster.cpp: the first stage's "previous" reads its third source, colour and alpha)
         for k in (0, 1):
             if t['csrc'][k] == 15:
                 t['csrc'][k] = t['csrc'][2]
+            if t['asrc'][k] == 15:
+                t['asrc'][k] = t['asrc'][2]
     cs, als = sc & 3, (sc >> 16) & 3
     t['cmul'], t['amul'] = (1 << cs if cs < 3 else 1), (1 << als if als < 3 else 1)
     t['urgb'], t['ua'] = int(i < 4 and (upd >> (8 + i)) & 1), int(i < 4 and (upd >> (12 + i)) & 1)
@@ -469,7 +471,9 @@ def main():
         (held if holdout and 'console' in b else keys).update(records(f))
     for k in keys:
         assert encode(decode(k)) == k, 'key layout changed: update decode() and encode() from fs_key.inc'
-    states = [normal(decode(k)) for k in keys]
+    # (in the keys' order, not the set's: that one changes with every run of Python, and with it which of the equally common settings
+    # come before the limit: the same game and logs gave 3854 to 4177 states, a different pack each build, 2026-12-05)
+    states = [normal(decode(k)) for k in sorted(keys)]
     states = [s for s in states if s['head'] & 1]
     keys = {encode(normal(decode(k))) for k in keys}
     uses = {}

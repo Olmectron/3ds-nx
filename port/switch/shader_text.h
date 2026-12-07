@@ -22,6 +22,9 @@ inline std::string for_gl(std::string s, bool fragment, bool gl45) {
 
 // the pass-through vertex shader's position: y as the PICA has it (GX2's window goes down), and depth from 0..w to GL's -w..w.
 // False: the line isn't there (shadergen changed).
+// The PICA clips a vertex by its own z (-w to 0) and then clamps the depth it makes of it (z / w * scale + offset) to 0..1, each pixel's
+// (raster.cpp does the same); GL clips by the depth made. Holding a vertex's depth in range instead is wrong for a triangle that crosses
+// the range: tried for a day, a plane one game draws past the far end showed through its ground in stripes (console, 2026-12-05).
 inline bool passthrough_position(std::string &s) {
     const std::string from = "gl_Position = vec4(aPos.x, -aPos.y, aPos.z * uDraw.x + uDraw.y * aPos.w, aPos.w);";
     const size_t p = s.find(from);
@@ -92,6 +95,25 @@ inline const char *const stencil_colour_fs = R"(#version 430
 layout(location = 0) out vec4 FragColor;
 layout(binding = 0) uniform usampler2D uStencil;
 void main() { FragColor = vec4(float(texelFetch(uStencil, ivec2(gl_FragCoord.xy), 0).r) / 255.0, 0.0, 0.0, 0.0); }
+)";
+// A colour target's pixels from another target's over the same memory (gl_backend.cpp's alias_blit): a pixel of the destination is in an
+// 8x8 tile of memory, counted from the source's start; the source has that tile at another place when its width differs. Both are
+// drawn S times their size. uA: the source's tiles a row, its height, its tiles in all, S; uB: the destination's tiles a row, its
+// height, its first tile's number in the source (negative: it starts before the source).
+inline const char *const alias_fs = R"(#version 430
+layout(location = 0) out vec4 FragColor;
+layout(binding = 0) uniform sampler2D uSrc;
+layout(std140, binding = 2) uniform Alias { ivec4 uA; ivec4 uB; };
+void main() {
+    ivec2 f = ivec2(gl_FragCoord.xy);
+    ivec2 px = f / uA.w, sub = f - px * uA.w;
+    int ym = uB.y - 1 - px.y;  // the pixel's row in memory (the texture's rows go up)
+    int tile = (ym >> 3) * uB.x + (px.x >> 3) + uB.z;
+    if (tile < 0 || tile >= uA.z) discard;
+    int ty = tile / uA.x, tx = tile - ty * uA.x;
+    ivec2 sp = ivec2(tx * 8 + (px.x & 7), uA.y - 1 - (ty * 8 + (ym & 7)));
+    FragColor = texelFetch(uSrc, sp * uA.w + sub, 0);
+}
 )";
 // dkgl.cpp's own (deko3d): a depth and stencil image filled by draws, since nothing else reaches one there. The depth from another
 // depth image, or from a colour image holding the same as bytes (uMode.x); the stencil a bit at a time (uMode.y), a fragment discarded

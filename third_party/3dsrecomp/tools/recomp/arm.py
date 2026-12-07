@@ -895,13 +895,53 @@ def decode_cp15(i, w):
 
 # ---------------------------------------------------------------- top level
 
+class Located(Ins):
+    """An instruction while it is lowered for the first time: it notes whether the decoder asked for its address."""
+    __slots__ = ('at', 'asked')
+
+    def _addr(self):
+        self.asked = True
+        return self.at
+
+    def _set_addr(self, v):
+        self.at = v
+
+    addr = property(_addr, _set_addr)
+
+
+# What an instruction lowers to depends on its word alone unless the decoder asks where it is (a branch, anything with pc as an
+# operand, a literal load). A program repeats its words a great deal (the 10,000 most frequent ones are near three quarters of a
+# game's code), and lowering is most of the time spent finding a program's functions, so the lowering of a word that didn't ask
+# is kept and handed to the next instruction with the same word. The code list and the note are shared between them: nothing
+# changes a decoded instruction's code in place (gen.py replaces the list where it rewrites one).
+_same = {}
+SAME_MAX = 1 << 15  # words kept: the first ones met, which the frequent ones are among
+
+
 def decode(addr, w, ctx):
+    t = _same.get(w)
+    if t is not None:
+        i = Ins(addr, 4, False, w)
+        i.cond, i.kind, i.code, i.target, i.link, i.ret, i.imm, i.reads_pc_lit, i.note, i.setflags, i.readflags, i.pair = t
+        return i
+    p = Located(addr, 4, False, w)
+    p.asked = False
+    lower(p, w, ctx)
+    t = (p.cond, p.kind, p.code, p.target, p.link, p.ret, p.imm, p.reads_pc_lit, p.note, p.setflags, p.readflags, p.pair)
+    if not p.asked and len(_same) < SAME_MAX:
+        _same[w] = t
     i = Ins(addr, 4, False, w)
+    i.cond, i.kind, i.code, i.target, i.link, i.ret, i.imm, i.reads_pc_lit, i.note, i.setflags, i.readflags, i.pair = t
+    return i
+
+
+def lower(i, w, ctx):
+    """fills in the instruction i from its word"""
     cond = w >> 28
     i.cond = cond
     if cond == 15:
         decode_uncond(i, w)
-        return i
+        return
     t = (w >> 25) & 7
     if t == 0:
         if (w & 0x90) == 0x90:
@@ -939,6 +979,7 @@ def decode(addr, w, ctx):
         decode_ldm(i, w)
     elif t == 5:
         off = sx(w & 0xFFFFFF, 24) << 2
+        addr = i.addr
         i.target = (addr + 8 + off) & 0xFFFFFFFF
         if (w >> 24) & 1:
             i.kind = CALL
@@ -976,7 +1017,6 @@ def decode(addr, w, ctx):
                 i.kind = UDF
                 i.note = 'cdp/mcr p%d' % cp
     i.code = [c for c in i.code if c]
-    return i
 
 
 def decode_uncond(i, w):

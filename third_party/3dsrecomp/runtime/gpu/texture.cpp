@@ -158,9 +158,16 @@ void dma_written(u32 paddr, u32 size) {
 // targets lie) was sampled as the old frame copy, and once written back, overwrote the texture: a sky in stripes (Switch, 2026-11-21).
 void dma_reading(u32 src_paddr, u32 dst_paddr, u32 size) {
     raster_flush();
-    static u32 told;  // (which copies: game B's menus copy 800 KB over a render target every frame, 2026-12-03)
-    if (size >= 0x10000 && told < 16) {
-        told++;
+    // (which copies: game B's menus copy 800 KB over a render target every frame, 2026-12-03. Out of video memory, each kind once more:
+    // a game's loading used up the first sixteen, and whether one read a render target every frame couldn't be told, 2026-12-05)
+    static u32 told, told_vram;
+    static u32 seen_vram[8];
+    const bool from_vram = src_paddr >= 0x18000000u && src_paddr < 0x18600000u;
+    bool fresh = from_vram && told_vram < 8;
+    for (u32 i = 0; i < told_vram && fresh; i++) fresh = seen_vram[i] != (src_paddr ^ size);
+    if (fresh) seen_vram[told_vram++] = src_paddr ^ size;
+    if ((size >= 0x10000 && told < 16) || fresh) {
+        if (!fresh) told++;
         LOG("gpu: DMA %08x -> %08x, %x bytes\n", src_paddr, dst_paddr, size);
     }
     if (src_paddr) metal_guest_read(src_paddr, size);

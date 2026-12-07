@@ -3,14 +3,19 @@
 // shader up by; the text comes from the code the console runs (shadergen.cpp's gen_vs_glsl, port/switch/dk_vertex_text.h), so the hashes
 // are the console's.
 //
-//   vertex_shaders <out folder> [--texts <folder>] <log>...    logs of "VS  " records (tools/dvlb_to_log.py's dvlb.bin: every program
-//                                                              in the game's files). --texts: each one's text as the card keeps it
+//   vertex_shaders <out folder> [--texts <folder>] [--card <folder>] <log>...
+//       logs of "VS  " records (tools/dvlb_to_log.py's dvlb.bin: every program in the game's files). --texts: each one's text as the
+//       card keeps it. --card: a card's folder for the game (3ds-nx/cache/<title id>): the vertex programs its runs drew with, kept
+//       there as vs_<key>.glsl, shaped as the console shapes them at its start (gl_backend.cpp's gl_start), so the ones the game's
+//       files didn't show are compiled here too. Without it the console compiled each again after every change of the texts' form:
+//       65 of one game's at a start of 188 s, and where its compiler check failed they were left to the CPU (console, 2026-12-05).
 //
 // For each record, every set of the bools its flow control reads (up to shadergen.h's kVsBoolsMade of them), as shadergen_main.cpp
 // does. A draw whose output map or integer uniforms differ from the record's makes another text: the console compiles that one itself.
 // Also writes <out folder>/vertex_keys.txt: "<vs_variant_key> <text hash>" for each, to check against a run's dkmap.txt.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <string>
@@ -78,9 +83,12 @@ int main(int argc, char **argv) {
         return 2;
     }
     const std::string out = argv[1];
-    std::string raw_dir;
+    std::string raw_dir, card_dir;
     for (int a = 2; a < argc; a++) {
         if (!strcmp(argv[a], "--texts") && a + 1 < argc) raw_dir = argv[++a];
+        else if (!strcmp(argv[a], "--card") && a + 1 < argc) card_dir = argv[++a];
+        else if (!strcmp(argv[a], "--exact-alt")) dk_precise = 2;  // (precise_position = 2: exact, another way)
+        else if (!strcmp(argv[a], "--imprecise")) dk_precise = 0;  // (the game's render.txt: precise_position = 0, as the console reads it)
         else read_log(argv[a]);
     }
     std::set<unsigned long long> written;
@@ -146,11 +154,46 @@ int main(int argc, char **argv) {
             texts++;
         }
     }
+    u32 card_texts = 0, card_new = 0;
+    if (!card_dir.empty()) {
+        std::error_code ec;
+        for (const auto &e : std::filesystem::directory_iterator(card_dir, ec)) {
+            const std::string name = e.path().filename().string();
+            if (name.size() != 24 || name.compare(0, 3, "vs_") != 0 || name.compare(19, 5, ".glsl") != 0) continue;
+            const unsigned long long vkey = strtoull(name.substr(3, 16).c_str(), nullptr, 16);
+            const std::vector<u8> d = read_file(e.path().string().c_str());
+            std::string src(d.begin(), d.end());
+            // (as gl_start: a text kept already shaped is not shaped again)
+            if (src.empty() || src.find("{ bool fl") != std::string::npos || src.find("bool far") != std::string::npos ||
+                src.find("vs_negi") != std::string::npos)
+                continue;
+            std::vector<uint8_t> ints;
+            std::string text = dk_vertex_glsl(src, ints, nullptr, 0, vkey);
+            if (text.empty()) continue;
+            text = shader_text::separable_vs(text);
+            if (text.compare(0, 12, "#version 430") == 0) text[10] = '5';
+            const unsigned long long h = fnv64(text);
+            card_texts++;
+            keys[vkey] = h;
+            if (!written.insert(h).second) continue;
+            char path[600];
+            snprintf(path, sizeof path, "%s/v_%016llx.glsl", out.c_str(), h);
+            FILE *f = fopen(path, "wb");
+            if (!f) {
+                fprintf(stderr, "can't write %s\n", path);
+                return 1;
+            }
+            fwrite(text.data(), 1, text.size(), f);
+            fclose(f);
+            card_new++;
+        }
+    }
     FILE *k = fopen((out + "/vertex_keys.txt").c_str(), "w");
     if (k) {
         for (const auto &[key, h] : keys) fprintf(k, "%016llx %016llx\n", (unsigned long long)key, h);
         fclose(k);
     }
-    printf("%zu vertex programs: %u shaders written, %u sets not translated, %u left to the CPU (a loop)\n", records.size(), texts, failed, cpu);
+    printf("%zu vertex programs: %u shaders written, %u sets not translated, %u left to the CPU (a loop); the card's runs: %u, %u of them not among those\n",
+           records.size(), texts, failed, cpu, card_texts, card_new);
     return 0;
 }

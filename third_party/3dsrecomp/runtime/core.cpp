@@ -14,6 +14,8 @@
 
 #include <TargetConditionals.h>
 
+#include <setjmp.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -420,10 +422,13 @@ static bool lazy_compile(u32 addr) {
 static const GuestEntry *dispatch_miss(CPU *c) {
     u32 addr = c->pc;
     if (auto e = lazy_lookup(addr)) return e;
-    FILE *f = fopen((g_save_base + "/missing_functions.txt").c_str(), "a");
-    if (f) {
-        fprintf(f, "0x%08x\n", addr);
-        fclose(f);
+    // in the game's own folder (the next build reads it from there), and in the shared one older tools read
+    const std::string own = kernel::save_root() + "/missing_functions.txt";
+    for (const std::string &path : {own, g_save_base + "/missing_functions.txt"}) {
+        if (FILE *f = fopen(path.c_str(), "a")) {
+            fprintf(f, "0x%08x\n", addr);
+            fclose(f);
+        }
     }
     LOG("[lazy] no code at %08x (lr=%08x)\n", addr, c->r[14]);
     if (addr < mem::CODE_BASE)  // a null (or near-null) function pointer: nothing to recompile
@@ -432,9 +437,9 @@ static const GuestEntry *dispatch_miss(CPU *c) {
     if (lazy_compile(addr) || ((addr & 1) && lazy_compile(addr & ~1u))) {
         if (auto e = lazy_lookup(addr)) return e;
     }
-    FATAL("no recompiled code at 0x%08x (lr=%08x sp=%08x r0-r12 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x); added to %s/missing_functions.txt\n",
+    FATAL("no recompiled code at 0x%08x (lr=%08x sp=%08x r0-r12 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x); added to %s\n",
           addr, c->r[14], c->r[13], c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7], c->r[8], c->r[9], c->r[10], c->r[11], c->r[12],
-          g_save_base.c_str());
+          own.c_str());
 }
 
 static int trace_left = -1;
@@ -480,8 +485,66 @@ u32 rt_guest_call(CPU *c, u32 fn, u32 a0, u32 a1, u32 a2, u32 a3) {
     return r;
 }
 
+// ---- the game's own setjmp / longjmp
+// A game's longjmp puts the registers back and jumps to where its setjmp returned. Here that jump reached the dispatcher from deep
+// inside the calls made since, and the code after the setjmp ran again as a new call on top of them. That can't work in fast code:
+// the function that called setjmp and every caller above it keep their saved registers and stack pointer in C locals, and those
+// were in frames the jump never went back to (a fighting game stopped entering its fights: a jump to a data address, 2026-12-05).
+// So the generated code calls the rest of the function that called setjmp through rt_jmp_tail (gen.py), which marks the place with
+// the host's setjmp; when the dispatcher is asked for that return address with that stack pointer, it is the game's longjmp, and
+// the host's longjmp goes back to the mark: the C frames in between are dropped, the callers above are as they were.
+// A jump back to a function that has already returned (coroutines that copy their stack) finds no mark and goes the old way.
+struct JumpMark {
+    CPU *c;
+    u32 pc, sp, lr0;
+    jmp_buf env;
+};
+constexpr int kJumpMarks = 16;
+#ifdef __WIIU__  // (no thread-local storage there; one guest thread runs at a time, and a mark names its thread's CPU)
+static JumpMark jump_marks[kJumpMarks];
+static int jump_mark_count;
+#else
+static thread_local JumpMark jump_marks[kJumpMarks];
+static thread_local int jump_mark_count;
+#endif
+
+extern "C" void rt_jmp_tail(CPU *c, GuestFn rest) {
+    if (jump_mark_count == kJumpMarks) {  // (deeper than any game has gone: this one's jump back goes the old way)
+        rt_log("[jmp] more than %d setjmp frames at once (%08x)\n", kJumpMarks, c->pc);
+        rest(c, 0x80000000u);
+        return;
+    }
+    const int at = jump_mark_count;
+    JumpMark *const m = &jump_marks[at];
+    m->c = c, m->pc = c->pc, m->sp = c->r[13], m->lr0 = c->pad;
+    setjmp(m->env);  // the game's longjmp comes back here from the dispatcher (jump_back), the registers put back by the game
+    for (;;) {
+        jump_mark_count = at + 1;  // (the marks of the frames a jump dropped go with them)
+        c->pad = m->lr0;
+        rest(c, 0x80000000u);
+        // Returned to the caller, or the game's longjmp seen another way: fast code leaves a call that came back somewhere else by
+        // returning itself, so the calls since the setjmp may all have returned up to here without the dispatcher being asked.
+        if (c->pc != m->pc || c->r[13] != m->sp) break;
+        static std::atomic<int> said;
+        if (said < 8 && said.fetch_add(1) < 8) rt_log("[jmp] the game's longjmp to %08x (sp %08x, value %u), by returns\n", m->pc, m->sp, c->r[0]);
+    }
+    jump_mark_count = at;
+}
+
+static void jump_back(CPU *c) {
+    for (int i = jump_mark_count - 1; i >= 0; i--) {
+        JumpMark &m = jump_marks[i];
+        if (m.c == c && m.pc == c->pc && m.sp == c->r[13]) {
+            static std::atomic<int> said;
+            if (said < 8 && said.fetch_add(1) < 8) rt_log("[jmp] the game's longjmp to %08x (sp %08x, value %u): back to its setjmp's frame\n", m.pc, m.sp, c->r[0]);
+            longjmp(m.env, 1);
+        }
+    }
+}
+
 extern "C" void rt_dispatch(CPU *c, u32) {
     trace(c, "dispatch");
+    if (__builtin_expect(jump_mark_count, 0)) jump_back(c);
     if (const int n = hook_count.load(std::memory_order_acquire); __builtin_expect(n, 0))
         for (int i = 0; i < n; i++)
             if (c->pc == hooks[i].addr) hooks[i].fn(c);
@@ -495,6 +558,7 @@ extern "C" void rt_dispatch(CPU *c, u32) {
 }
 
 void run_guest(CPU *c) {
+    jump_mark_count = 0;
     while (c->pc != EXIT_MAGIC) {
         trace(c, "top");
         const GuestEntry *e = lookup_cached(c->pc);

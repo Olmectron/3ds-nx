@@ -21,7 +21,7 @@ _VREG_RE = re.compile(r'\bS(\d+)\b')
 
 class Ins:
     __slots__ = ('addr', 'size', 'thumb', 'word', 'cond', 'kind', 'code', 'target', 'link', 'ret',
-                 'imm', 'jt', 'reads_pc_lit', 'note', 'setflags', 'readflags', 'pair')
+                 'imm', 'jt', 'reads_pc_lit', 'note', 'setflags', 'readflags', 'pair', 'regrw', 'flagrw')
 
     def __init__(self, addr, size, thumb, word):
         self.addr = addr
@@ -41,6 +41,8 @@ class Ins:
         self.setflags = False
         self.readflags = False
         self.pair = False       # Thumb BL/BLX pair: the instruction is 4 bytes
+        self.regrw = None       # (registers read, registers written) by .code, as masks (gen.py reg_rw, filled on first use)
+        self.flagrw = None      # (flags read, flags written) by .code, as masks (flags.py rw, filled on first use)
 
     @property
     def cond_c(self):

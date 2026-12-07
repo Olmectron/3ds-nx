@@ -327,6 +327,23 @@ void sleep_current(u64 ns, Lock &lk) {
 
 // Storage is what this is for. A read used to keep the CPU: every other thread of the game, its sound thread among them, stood still for as
 // long as the storage took, which on a console is most of a transition between scenes, and the sound stuttered through each one (2026-11-10).
+// (and the process ending: stop_for_exit. A thread of the game was reading a file here when the frontend's _exit unmounted the card under
+// it, a data abort in the C library's lseek that the console reported as an error on closing: crash report, 2026-12-05)
+static std::atomic<bool> g_exiting{false};
+static std::atomic<int> g_blocked_work{0};
+static void park_for_exit() {
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(3600));
+}
+bool stop_for_exit(int wait_ms) {
+    g_exiting = true;
+    bool locked = false;
+    for (int i = 0; i < wait_ms; i++) {
+        if (!locked) locked = kmutex.try_lock();  // (kept: nothing of the game's runs under it from here on)
+        if (locked && !g_blocked_work) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
 void run_blocked(Lock &lk, const std::function<void()> &work) {
     Thread *cur = current_thread();
     cur->status = TStatus::WaitSleep;  // with no timeout set: nothing resumes it but the end of this
@@ -338,7 +355,14 @@ void run_blocked(Lock &lk, const std::function<void()> &work) {
         running->cv.notify_one();
     }
     lk.unlock();
+    g_blocked_work++;
+    if (g_exiting) {
+        g_blocked_work--;
+        park_for_exit();
+    }
     work();
+    g_blocked_work--;
+    if (g_exiting) park_for_exit();
     lk.lock();
     make_ready(cur, true);
     schedule_async();  // takes the CPU if it's free, and asks a thread of lower priority for it otherwise
@@ -981,7 +1005,8 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
     }
     case 0x22: c->r[0] = svc_arbitrate(c, lk); break;
     case 0x23:
-        c->r[0] = close_handle(c->r[0]) ? RES_OK : RES_INVALID_HANDLE;
+        // (0xFFFF8001, this process, as OpenProcess gives it: closing it is fine)
+        c->r[0] = c->r[0] == 0xFFFF8001 || close_handle(c->r[0]) ? RES_OK : RES_INVALID_HANDLE;
         break;
     case 0x24: {  // WaitSynchronization1(handle=r0, ns=r2:r3)
         auto o = waitable(c->r[0]);
@@ -1124,8 +1149,18 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
         reschedule(lk);
         break;
     }
+    case 0x33:  // OpenProcess(process id=r1): only ever the game's own here, as the pseudo-handle for it
+        c->r[1] = 0xFFFF8001;
+        c->r[0] = RES_OK;
+        break;
     case 0x35:  // GetProcessId
         c->r[1] = 0x28;
+        c->r[0] = RES_OK;
+        break;
+    case 0x70:  // ControlProcessMemory(process=r0, addr0=r1, addr1=r2, size=r3, type=r4, perm=r5)
+        // A code patch that runs from the data segment (one makes its code there executable at start): that code was
+        // recompiled with the rest (3dsrecomp's image.py "extra_texts"), and guest memory is plain host memory, so nothing to change
+        LOG("[svc] ControlProcessMemory %08x size %x type %u perm %u: nothing to do (recompiled code)\n", c->r[1], c->r[3], c->r[4], c->r[5]);
         c->r[0] = RES_OK;
         break;
     case 0x37: {  // GetThreadId(r1)
@@ -1289,6 +1324,28 @@ static std::string guest_backtrace(Thread *t) {
 }
 #endif
 
+// Return addresses on a thread's guest stack, innermost first: words above its stack pointer that point into the program's text just
+// after a call (bl, or blx to a register). The recompiled code keeps the game's pushes in guest memory, so this names the functions a
+// thread that spins without SVCs is inside, where the host's stack can't be read (one game's main thread ran at 100% with no frames
+// after a level, 17 of 24 samples at one stale pc: console log, 2026-12-05). A guess: a stale word that looks like one is listed too.
+static std::string guest_stack_scan(const Thread *t) {
+    const u32 sp = t->cpu.r[13] & ~3u, lo = g_game.text_addr, hi = g_game.text_addr + g_game.text_size;
+    if (!hi || sp < 0x1000 || sp >= 0x1fffe000u) return "";
+    std::string out;
+    int found = 0;
+    for (u32 i = 0; i < 1024 && found < 12; i++) {
+        const u32 v = r32(sp + 4 * i);
+        if (v < lo + 4 || v >= hi || (v & 3)) continue;
+        const u32 w = r32(v - 4);
+        if ((w & 0x0f000000) != 0x0b000000 && (w & 0x0ffffff0) != 0x012fff30) continue;
+        char b[16];
+        snprintf(b, sizeof b, "%s%08x", found ? " < " : " stack: ", v);
+        out += b;
+        found++;
+    }
+    return out;
+}
+
 // Debugging (RECOMP_MEMDUMP): the data/bss segment and every mapped region, one file each
 // (<prefix>_<address>.bin), for diffing snapshots taken at different moments
 void dump_memory(const char *prefix) {
@@ -1317,6 +1374,7 @@ void dump_threads() {
         std::string w;
         for (auto &o : t->wait_objs) w += " " + (o->name.empty() ? std::string("?") : o->name);
         if (t->status != TStatus::Dead && t->status != TStatus::Dormant) w += guest_backtrace(t);
+        if (t->status == TStatus::Running || t->status == TStatus::Ready) w += guest_stack_scan(t);
         LOG("[thread %u] prio %d %s pc=%08x lr=%08x sp=%08x arb=%08x%s\n", t->id, t->priority, st[(int)t->status],
             t->cpu.pc, t->cpu.r[14], t->cpu.r[13], t->arb_addr, w.c_str());
     }

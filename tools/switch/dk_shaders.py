@@ -41,7 +41,8 @@ DKP = (os.environ.get('DEVKITPRO') or ('C:/devkitPro' if os.name == 'nt' else '/
 if os.name == 'nt' and not os.path.isdir(DKP + '/tools') and os.path.isdir('C:/devkitPro'):  # (MSYS2's /opt/devkitpro, as Windows sees it)
     DKP = 'C:/devkitPro'
 EXE = '.exe' if os.name == 'nt' else ''
-UAM = f'{DKP}/tools/bin/uam{EXE}'
+UAM = None  # uam_tool(): third_party/uam built for this PC (tools/switch/uam_host.cpp), not devkitPro's uam.exe
+UAM_ID = None  # what it says it is (uam_id() in uam_lib.cpp)
 FIXED = f'{ROOT}/port/switch/dksh'
 CARD = '3ds-nx/dksh'
 
@@ -51,7 +52,7 @@ def compile_one(glsl, dksh):
     stage = {'v': 'vert', 'f': 'frag'}.get(os.path.basename(glsl)[0])
     if not stage:
         return f'{glsl}: the name says neither v_ (vertex) nor f_ (fragment)'
-    r = subprocess.run([UAM, '-s', stage, '-o', dksh, glsl], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    r = subprocess.run([uam_tool(), '-s', stage, '-o', dksh, glsl], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     if r.returncode or not os.path.exists(dksh) or os.path.getsize(dksh) < 0x30:
         if os.path.exists(dksh):
             os.remove(dksh)
@@ -63,11 +64,12 @@ def compile_folder(folder, jobs=4, shared=None):
     """every <v|f>_*.glsl without a .dksh beside it. Returns (compiled, failed). `shared`: a folder of .dksh kept for every game (a name
     is its text's hash, so one there is this text's): taken from there instead of compiled, and what's compiled here goes there too.
     Games share most fragment shaders (the same generator, the same few combiner setups)."""
-    if not os.path.exists(UAM):
-        sys.exit(f'no uam at {UAM}: it comes with devkitPro (pacman -S switch-tools)')
+    uam_tool()
+    own_compiler(folder)
     todo = [g for g in sorted(glob.glob(f'{folder}/[vf]_*.glsl')) if not os.path.exists(g[:-5] + '.dksh')]
     if shared:
         os.makedirs(shared, exist_ok=True)
+        own_compiler(shared)
         left = []
         for g in todo:
             have = os.path.join(shared, os.path.basename(g)[:-5] + '.dksh')
@@ -88,14 +90,153 @@ def compile_folder(folder, jobs=4, shared=None):
             except OSError:
                 pass
         return err
+    # In batches, one uam process each (uam_host --batch): a process a shader spent most of the time starting processes. About
+    # 4 batches a thread, so the threads end together; one that fails or stops on the way is compiled again a shader at a time.
+    def batch(part):
+        if not part:
+            return []
+        fd, lst = tempfile.mkstemp(suffix='.txt', prefix='uam_')
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            for g in part:
+                stage = 'vert' if os.path.basename(g).startswith('v') else 'frag'
+                f.write(f"{stage}\t{os.path.abspath(g)}\t{os.path.abspath(g[:-5] + '.dksh')}\n")
+        try:
+            subprocess.run([uam_tool(), '--batch', lst], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        finally:
+            os.remove(lst)
+        made = []
+        for g in part:
+            d = g[:-5] + '.dksh'
+            if os.path.exists(d) and os.path.getsize(d) >= 0x30:
+                made.append(g)
+                if shared:
+                    try:
+                        shutil.copy2(d, os.path.join(shared, os.path.basename(d)))
+                    except OSError:
+                        pass
+        return made
+    n = max(1, min(len(todo), jobs * 4))
+    parts = [todo[i::n] for i in range(n)]
     with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
-        for err in ex.map(one, todo):
-            if err:
-                failed += 1
-                print(err, flush=True)
-            else:
-                done += 1
+        made = {g for part in ex.map(batch, parts) for g in part}
+    done = len(made)
+    for g in todo:
+        if g in made:
+            continue
+        err = one(g)
+        if err:
+            failed += 1
+            print(err, flush=True)
+        else:
+            done += 1
     return done, failed
+
+
+def own_compiler(folder):
+    """a folder of .dksh this PC keeps (a game's compiled shaders, the shared ones): emptied of every .dksh when another compiler made
+    them (its uam_id.txt says another, or there is none: devkitPro's uam.exe, before 2026-12-06), then marked as this compiler's"""
+    mark = os.path.join(folder, 'uam_id.txt')
+    try:
+        was = open(mark, encoding='utf-8').read().strip()
+    except OSError:
+        was = None
+    if was == UAM_ID:
+        return
+    old = glob.glob(os.path.join(folder, '[vf]_*.dksh'))
+    for d in old:
+        os.remove(d)
+    for f in glob.glob(os.path.join(folder, PREPARED)):
+        os.remove(f)
+    if old:
+        print(f'  {len(old)} shaders in {folder} were made by another compiler ({was or "devkitPro uam"}): compiled again', flush=True)
+    os.makedirs(folder, exist_ok=True)
+    with open(mark, 'w', encoding='utf-8') as f:
+        f.write(UAM_ID + '\n')
+
+
+def card_folder(root):
+    """the card's 3ds-nx/dksh under `root`, ready for this compiler's shaders: one another compiler filled (its uam_id.txt says another,
+    or there is none) is moved aside whole to 3ds-nx/dksh-old-<n>, as dkgl.cpp does at start, so neither its pack.bin nor a loose
+    .dksh is read again (the console's shaders made by uam's dual issue lost vertices: 2026-12-06). Nothing on the card is deleted."""
+    uam_tool()
+    folder = os.path.join(root, '3ds-nx', 'dksh')
+    mark = os.path.join(folder, 'uam_id.txt')
+    try:
+        was = open(mark, encoding='utf-8').read().strip()
+    except OSError:
+        was = None
+    if was != UAM_ID and os.path.isdir(folder) and any(n.endswith(('.dksh', '.bin')) for n in os.listdir(folder)):
+        n = 1
+        while os.path.exists(os.path.join(root, '3ds-nx', f'dksh-old-{n}')):
+            n += 1
+        os.rename(folder, os.path.join(root, '3ds-nx', f'dksh-old-{n}'))
+        print(f'  the card\'s 3ds-nx/dksh was made by another compiler ({was or "devkitPro uam"}): moved to 3ds-nx/dksh-old-{n}', flush=True)
+    os.makedirs(folder, exist_ok=True)
+    if was != UAM_ID:
+        with open(mark, 'w', encoding='utf-8') as f:
+            f.write(UAM_ID + '\n')
+    return folder
+
+
+def uam_tool():
+    """third_party/uam built for this PC with tools/switch/uam_host.cpp's command line, once, kept in TOOLS_CACHE until a source of
+    theirs changes (about two minutes on 8 threads). Sets UAM and UAM_ID. The flags are the console build's (build_switch.py's
+    uam_items) less what is the console's own, so both make the same bytes, which dkgl.cpp's compiler check needs."""
+    global UAM, UAM_ID
+    if UAM:
+        return UAM
+    import hashlib
+    base = f'{ROOT}/third_party/uam'
+    lines = [l.strip() for l in open(f'{base}/sources.txt') if l.strip() and not l.startswith('#')]
+    incs = [f'-I{base}/{l[2:]}' for l in lines if l.startswith('-I')] + [f'-I{base}/source']
+    srcs = [f'{base}/{l}' for l in lines if not l.startswith('-I')] + [f'{base}/source/uam_lib.cpp', f'{ROOT}/tools/switch/uam_host.cpp']
+    common = ['-O2', '-g0', '-w', '-fsigned-char', '-DNDEBUG', '-DDESKTOP', '-D_USE_MATH_DEFINES', '-D_GNU_SOURCE', '-DHAVE_POSIX_MEMALIGN',
+              '-DPACKAGE_STRING="uam 1.1.0"'] + incs
+    h = hashlib.sha1('\0'.join(common).encode())
+    for d, _, files in sorted(os.walk(base)):
+        for f in sorted(files):
+            if f.endswith(('.c', '.cpp', '.h', '.hpp', '.inc', '.txt')):
+                h.update(f.encode())
+                h.update(open(os.path.join(d, f), 'rb').read())
+    h.update(open(f'{ROOT}/tools/switch/uam_host.cpp', 'rb').read())
+    os.makedirs(TOOLS_CACHE, exist_ok=True)
+    exe = os.path.join(TOOLS_CACHE, f'uam_{h.hexdigest()[:16]}{EXE}').replace('\\', '/')
+    if not os.path.exists(exe):
+        for old in glob.glob(os.path.join(TOOLS_CACHE, 'uam_*')):
+            if os.path.isfile(old):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        work = tempfile.mkdtemp(prefix='uam_').replace('\\', '/')
+        try:
+            cc = host_compiler()
+            print('  building uam for this PC (third_party/uam, once)', flush=True)
+
+            def one(s):
+                o = f'{work}/' + os.path.relpath(s, ROOT).replace('\\', '_').replace('/', '_') + '.o'
+                std = ['-x', 'c++', '-std=gnu++17'] if s.endswith('.cpp') else ['-x', 'c', '-std=gnu99']
+                r = cc(std + common + ['-c', s, '-o', o], work)
+                return o, (r.stdout if r.returncode or not os.path.exists(o) else None)
+            with concurrent.futures.ThreadPoolExecutor(8) as ex:
+                res = list(ex.map(one, srcs))
+            bad = [e for _, e in res if e]
+            if bad:
+                sys.exit('uam did not build for this PC:\n' + bad[0][-3000:])
+            tmp = f'{work}/uam{EXE}'
+            with open(f'{work}/objs.rsp', 'w') as f:  # (about 170 objects: too long a line for MSYS2's bash)
+                f.write(' '.join(os.path.basename(o) for o, _ in res))
+            r = cc(['@objs.rsp', '-static', '-o', tmp], work)
+            if r.returncode or not os.path.exists(tmp):
+                sys.exit('uam did not link for this PC:\n' + r.stdout[-3000:])
+            shutil.copy2(tmp, exe)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    r = subprocess.run([exe, '--id'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    if r.returncode or not r.stdout.strip():
+        sys.exit(f'{exe} --id failed: {r.stdout[-500:]}')
+    UAM, UAM_ID = exe, r.stdout.strip()
+    return UAM
 
 
 def host_compiler():
@@ -145,16 +286,34 @@ TOOLS_CACHE = os.environ.get('THREEDS_NX_TOOLS') or os.path.join(tempfile.gettem
 
 
 def cached_tool(name, args, work):
-    """a helper program for this PC, built once and kept (TOOLS_CACHE) until its sources, any header they can read or the compile line
-    change: each prepare built both again, about a minute a game. Returns its path"""
+    """a helper program for this PC, built once and kept (TOOLS_CACHE) until its sources, a file they include or the compile line
+    change: each prepare built both again, about a minute a game. Returns its path.
+    The files are the sources on the compile line and every "..." or <...> include found under their folder or a -I folder, followed
+    through (an #if around one is ignored: a file that might be read counts). Every header of the folders counted once, so a header
+    no tool reads (the launch screen's) made every game's shaders again, 86 s for one (2026-12-07)."""
     import hashlib
+    import re
     h = hashlib.sha1('\0'.join(args).encode())
-    rt = f'{ROOT}/third_party/3dsrecomp/runtime'
-    for d in (f'{ROOT}/port/wiiu', f'{ROOT}/port/switch', f'{ROOT}/port', rt, f'{rt}/gpu', f'{ROOT}/tools/switch', f'{ROOT}/tools/win'):
-        for f in sorted(glob.glob(f'{d}/*.h') + glob.glob(f'{d}/*.cpp')):
-            if 'shader' in f or 'pica' in f or f.endswith('.h'):
-                h.update(f.encode())
-                h.update(open(f, 'rb').read())
+    dirs = [a[2:] for a in args if a.startswith('-I')]
+    todo = [a for a in args if a.endswith(('.cpp', '.c'))]
+    seen = set()
+    while todo:
+        f = os.path.normpath(todo.pop())
+        if f in seen or not os.path.isfile(f):
+            continue
+        seen.add(f)
+        with open(f, 'rb') as fh:
+            text = fh.read()
+        for m in re.finditer(rb'^[ \t]*#[ \t]*include[ \t]*["<]([^">]+)[">]', text, re.M):
+            inc = m.group(1).decode('utf-8', 'replace')  # (not `name`: that is the tool's, and the exe's)
+            for d in [os.path.dirname(f)] + dirs:
+                if os.path.isfile(os.path.join(d, inc)):
+                    todo.append(os.path.join(d, inc))
+                    break
+    for f in sorted(seen):
+        h.update(os.path.relpath(f, ROOT).replace('\\', '/').encode())
+        with open(f, 'rb') as fh:
+            h.update(fh.read())
     os.makedirs(TOOLS_CACHE, exist_ok=True)
     exe = os.path.join(TOOLS_CACHE, f'{name}_{h.hexdigest()[:16]}{EXE}').replace('\\', '/')
     if os.path.exists(exe):
@@ -229,7 +388,7 @@ def cmd_pregen(args):
             have = {os.path.basename(n) for n in ftp.nlst()}
             ftp.close()  # (the console's server drops a connection left idle while the shaders compile)
         else:
-            have = set(os.listdir(os.path.join(card, CARD.replace('/', os.sep))))
+            have = set(os.listdir(card_folder(card)))
         for g in glob.glob(f'{out}/f_*.glsl'):
             if os.path.basename(g)[:-5] + '.dksh' in have:
                 os.remove(g)
@@ -318,11 +477,111 @@ def build_vertex_tool(work):
                                           f'{ROOT}/tools/win/shadergen_stubs.cpp', '-static', '-lpthread'], work)
 
 
+PREPARED = 'prepared.json'  # in a game's folder of compiled shaders: what they were made from (prepare_inputs) and how many they are
+MADE_HERE = ('dvlb.bin', 'models_fs.bin', 'variants.bin')  # the logs prepare's own steps write, from the others
+
+
+def render_setting(game, key, default):
+    """An int from the game's render.txt (games/<game>/render.txt, copied to the card beside its files)"""
+    try:
+        for line in open(os.path.join(game, 'render.txt'), encoding='utf-8', errors='replace'):
+            k, _, v = line.partition('=')
+            if k.strip() == key:
+                return int(v.strip())
+    except (OSError, ValueError):
+        pass
+    return default
+
+
+def precise_position(game):
+    """The form of the vertex shaders' position (dk_vertex_text.h's dk_precise) the game's render.txt chose: 1 "precise" (none
+    said), 0 without, 2 exact another way"""
+    v = render_setting(game, 'precise_position', 1)
+    return v if v in (0, 1, 2) else 1
+
+
+NOT_SHADER_INPUTS = ('functions.txt', 'version.txt', 'icon.bin', 'update_title.bin')  # code entries, and the Homebrew Menu's version, title and icon
+NOT_PREPARE = ('write_game_pack', 'game_tid', 'install', 'card_folder', 'write_pack', 'default_out', 'read_pack', 'write_pack_files',
+               'export_shaders', 'import_shaders', 'main', 'STUTTER_NOTE', 'SHARE_EXT')  # this file's parts that make no shader text
+
+
+def source_of(path, leave_out=()):
+    """what a script does, without its comments and layout (its syntax tree), less the top-level functions and names in leave_out"""
+    import ast
+    tree = ast.parse(open(path, 'rb').read())
+    keep = []
+    for node in tree.body:
+        name = getattr(node, 'name', None) or next((t.id for t in getattr(node, 'targets', []) if isinstance(t, ast.Name)), None)
+        if name in leave_out or (leave_out and name and name.startswith('cmd_')):
+            continue
+        keep.append(ast.dump(node))
+    return '\n'.join(keep).encode()
+
+
+def tool_scripts(names):
+    """the scripts in tools/ that prepare runs, and the ones of tools/ they import, and so on"""
+    import ast
+    seen, todo = [], list(names)
+    while todo:
+        f = f'{ROOT}/tools/{todo.pop(0)}.py'
+        if f in seen or not os.path.isfile(f):
+            continue
+        seen.append(f)
+        for node in ast.walk(ast.parse(open(f, 'rb').read())):
+            if isinstance(node, ast.Import):
+                todo += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                todo.append(node.module)
+    return sorted(seen)
+
+
+def prepare_inputs(game, tid, card, max_variants, programs):
+    """One hash of everything a game's shaders are made from: prepare makes the same texts from the same inputs (its steps go through
+    sorted lists), so with the hash unchanged there is nothing for it to do. Finding that out took a build 35 to 160 seconds each
+    time, most of it reading the whole romfs for shader programs and materials. In the hash:
+    the game's files, by size and date (a romfs is gigabytes), but not NOT_SHADER_INPUTS (a new version text made every shader again);
+    the logs of its runs, by content (switch_fs.bin among them: the card's fs_keys.bin, copied before this), but not the ones made here;
+    the card's vs_<key>.glsl, by name, size and date (what its runs drew with: the card is slow to read);
+    the tools: the scripts prepare runs and what they import from tools/, and this file less NOT_PREPARE, each as its syntax tree (a
+    comment, or a change to how the pack is laid out, made every game's shaders again); the two helper programs (their names carry
+    their sources' hash) and uam."""
+    import hashlib
+    h = hashlib.sha1()
+
+    def add(*parts):
+        for p in parts:
+            h.update(str(p).encode('utf-8', 'replace') + b'\0')
+
+    def stat(f):
+        st = os.stat(f)
+        return st.st_size, st.st_mtime_ns
+    add('prepare 1', tid, max_variants, *[os.path.basename(p) for p in programs])
+    for f in sorted(glob.glob(f'{game}/*') + glob.glob(f'{game}/exefs/*')):
+        if os.path.isfile(f) and os.path.basename(f) not in NOT_SHADER_INPUTS:
+            add(os.path.relpath(f, game).replace('\\', '/'), *stat(f))
+    for f in sorted(glob.glob(f'{game}/shader_logs/*.bin')):
+        if os.path.basename(f) not in MADE_HERE:
+            add(os.path.basename(f))
+            with open(f, 'rb') as fh:
+                h.update(fh.read())
+    if card:
+        for f in sorted(glob.glob(os.path.join(card, '3ds-nx', 'cache', tid, 'vs_*.glsl'))):
+            add(os.path.basename(f), *stat(f))
+    for f in tool_scripts(['dvlb_to_log', 'tev_to_log', 'fs_variants']):
+        add(os.path.basename(f))
+        h.update(source_of(f))
+    add('dk_shaders.py')
+    h.update(source_of(os.path.abspath(__file__), NOT_PREPARE))
+    add('uam', uam_tool(), UAM_ID)
+    return h.hexdigest()
+
+
 def prepare(game, out, jobs=8, max_variants=2000, card=None):
     """every shader a game's files say it can draw with, compiled on this PC into `out` (kept between builds: only new texts compile):
     its vertex programs (tools/dvlb_to_log.py, then vertex_shaders.cpp for each set of their bools) and its fragment states (its
     models' materials, tools/tev_to_log.py, and lit variants of them, tools/fs_variants.py), as the console names them. With `card`
-    (the SD's root), what that card's runs have met goes in too. Returns (shaders in out, compiled now, failed)"""
+    (the SD's root), what that card's runs have met goes in too. Nothing is done when what they are made from is as it was the last
+    time (prepare_inputs) and `out` still holds them all. Returns (shaders in out, compiled now, failed)"""
     import json
     game = game.rstrip('/\\').replace('\\', '/')
     tid = json.load(open(f'{game}/info.json'))['program_id'].lower()
@@ -333,6 +592,22 @@ def prepare(game, out, jobs=8, max_variants=2000, card=None):
         met = os.path.join(card, '3ds-nx', 'cache', tid, 'fs_keys.bin')
         if os.path.exists(met):
             shutil.copy2(met, f'{logs}/switch_fs.bin')
+    work = tempfile.mkdtemp(prefix='dksh_').replace('\\', '/')
+    try:
+        programs = [build_vertex_tool(work), build_fixed_tool(work)]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    inputs = prepare_inputs(game, tid, card, max_variants, programs)
+    note = f'{out}/{PREPARED}'
+    try:
+        was = json.load(open(note))
+    except (OSError, ValueError):
+        was = {}
+    if was.get('inputs') == inputs and len(glob.glob(f'{out}/[vf]_*.dksh')) == was.get('shaders') == len(glob.glob(f'{out}/[vf]_*.glsl')):
+        print(f"  the game's files, its runs' logs and the tools are as they were: its {was['shaders']} shaders are kept as they are", flush=True)
+        return was['shaders'], 0, 0
+    if os.path.exists(note):  # (until this run ends well, `out` is not what the note says)
+        os.remove(note)
     tools = f'{ROOT}/tools'
     steps = [[sys.executable, f'{tools}/dvlb_to_log.py', game], [sys.executable, f'{tools}/tev_to_log.py', game]]
     for cmd in steps:
@@ -350,8 +625,21 @@ def prepare(game, out, jobs=8, max_variants=2000, card=None):
         vexe = build_vertex_tool(work)
         dvlb = f'{logs}/dvlb.bin'
         if os.path.exists(dvlb):
-            r = subprocess.run([vexe, out, dvlb], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
-            print('  vertex: ' + r.stdout.strip()[-400:], flush=True)
+            met_vs = os.path.join(card, '3ds-nx', 'cache', tid) if card else None  # (the card's vs_<key>.glsl: what its runs drew with)
+            more = ['--card', met_vs] if met_vs and os.path.isdir(met_vs) else []
+            # Both forms of the position, with "precise" and without (dk_vertex_text.h's dk_precise): the screen before the game can
+            # choose either. The game's own choice (games/<game>/render.txt, which the console reads too) last: its vertex_keys.txt.
+            # The third form (exact another way) only for a game whose render.txt asks for it (precise_test = 1, or chose it): each
+            # form is about 2000 more shaders to compile.
+            own = precise_position(game)
+            forms = [1, 0] + ([2] if own == 2 or render_setting(game, 'precise_test', 0) else [])
+            forms = [f for f in forms if f != own] + [own]
+            flags = {1: [], 0: ['--imprecise'], 2: ['--exact-alt']}
+            names = {1: 'with precise', 0: 'without precise', 2: 'exact another way'}
+            for form in forms:
+                r = subprocess.run([vexe, out] + more + flags[form] + [dvlb], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors='replace')
+                print(f'  vertex ({names[form]}): ' + r.stdout.strip()[-400:], flush=True)
         fexe = build_fixed_tool(work)
         lists = [x for x in (f'{logs}/switch_fs.bin', f'{logs}/models_fs.bin', f'{logs}/variants.bin') if os.path.exists(x) and os.path.getsize(x)]
         if lists:
@@ -366,6 +654,10 @@ def prepare(game, out, jobs=8, max_variants=2000, card=None):
     t0 = time.time()
     done, failed = compile_folder(out, jobs=jobs, shared=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(out))), 'dksh_shared'))
     print(f'  {len(texts)} shaders for the game, {done} compiled now in {time.time() - t0:.0f} s, {failed} failed', flush=True)
+    # (the logs made on the way are in the hash's inputs' folder but not in the hash: MADE_HERE)
+    if not failed and len(glob.glob(f'{out}/[vf]_*.dksh')) == len(texts):
+        with open(note, 'w') as f:
+            json.dump({'inputs': inputs, 'shaders': len(texts)}, f)
     return len(texts), done, failed
 
 
@@ -376,25 +668,58 @@ def write_game_pack(out, folder):
     import struct
     os.makedirs(folder, exist_ok=True)
     entries = []
-    for f in sorted(glob.glob(os.path.join(out, '[vf]_*.dksh'))):
-        name = os.path.basename(f)
+    # Opening each .dksh costs ~8 ms on Windows (albw's 11174: 95 s of a build, 2026-12-06), reading them almost nothing: what the last
+    # pack read is kept in `out`/packed.bin with each file's size and date (packed.idx), and only a file whose size or date changed is
+    # opened again. scandir gives both without opening anything.
+    cache_b, cache_x = os.path.join(out, 'packed.bin'), os.path.join(out, 'packed.idx')
+    old = {}
+    try:
+        with open(cache_b, 'rb') as fb, open(cache_x, 'r') as fx:
+            data = fb.read()
+            for line in fx:
+                n, size, mtime, at = line.split()
+                old[n] = (int(size), int(mtime), data[int(at):int(at) + int(size)])
+    except (OSError, ValueError):
+        old = {}
+    files = sorted((e for e in os.scandir(out) if e.name[:2] in ('v_', 'f_') and e.name.endswith('.dksh')), key=lambda e: e.name)
+    cache, opened = [], 0
+    for e in files:
+        name = e.name
         try:
             h = int(name[2:18], 16)
         except ValueError:
             continue
-        blob = open(f, 'rb').read()
+        st = e.stat()
+        o = old.get(name)
+        if o and o[0] == st.st_size and o[1] == st.st_mtime_ns:
+            blob = o[2]
+        else:
+            blob = open(e.path, 'rb').read()
+            opened += 1
+        cache.append((name, st.st_size, st.st_mtime_ns, blob))
         if len(blob) >= 0x30 and blob[:4] == b'DKSH':
             entries.append((h, 1 if name[0] == 'v' else 0, blob))
-    b_path, x_path = os.path.join(folder, 'shaders.bin'), os.path.join(folder, 'shaders.idx')
-    at = 0
-    with open(b_path + '.new', 'wb') as b, open(x_path + '.new', 'wb') as x:
-        for h, v, blob in entries:
-            b.write(blob)
-            x.write(struct.pack('<QIIQ', h, v, len(blob), at))
+    if opened or len(old) != len(cache):
+        at, lines = 0, []
+        for name, size, mtime, blob in cache:
+            lines.append(f'{name} {size} {mtime} {at}\n')
             at += len(blob)
-    os.replace(b_path + '.new', b_path)
-    os.replace(x_path + '.new', x_path)
-    print(f'game shader pack: {len(entries)} shaders, {at >> 10} KB, in {folder}')
+        with open(cache_b + '.new', 'wb') as fb:
+            fb.write(b''.join(c[3] for c in cache))
+        with open(cache_x + '.new', 'w') as fx:
+            fx.writelines(lines)
+        os.replace(cache_b + '.new', cache_b)
+        os.replace(cache_x + '.new', cache_x)
+    b_path, x_path = os.path.join(folder, 'shaders.bin'), os.path.join(folder, 'shaders.idx')
+    at, index = 0, []
+    for h, v, blob in entries:
+        index.append(struct.pack('<QIIQ', h, v, len(blob), at))
+        at += len(blob)
+    # (40 to 55 MB a game, the same most builds: put on the card only when it changed, card_copy.py)
+    import card_copy
+    wrote = card_copy.write(b_path, b''.join(blob for _, _, blob in entries))
+    wrote = card_copy.write(x_path, b''.join(index)) or wrote
+    print(f'game shader pack: {len(entries)} shaders, {at >> 10} KB, in {folder}' + ('' if wrote else ' (already there, as it is)'))
 
 
 def game_tid(game):
@@ -456,6 +781,7 @@ def cmd_sync(args):
         folder = os.path.join(args.sd.rstrip('/\\') + os.sep, CARD.replace('/', os.sep))
         if not os.path.isdir(folder):
             sys.exit(f'no {folder}: start a game built with --backend deko3d on that card first')
+        folder = card_folder(args.sd.rstrip('/\\') + os.sep)  # (before compile_folder, which empties a folder of another compiler's)
         done, failed = compile_folder(folder)
         print(f'{done} compiled, {failed} failed, in {folder}')
         write_pack(folder)
@@ -569,14 +895,49 @@ def export_shaders(link, tid, out_file, log=print):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def import_shaders(link, in_file, log=print):
-    """a file export_shaders wrote, added to the game's own pack on a console (what that pack had stays). Returns how many it has now"""
+def share_info(in_file):
+    """what a .3dsnx-shaders file holds: (title id, 16 hex lower; how many shaders). Raises ValueError for another kind of file"""
+    import zipfile
+    try:
+        with zipfile.ZipFile(in_file) as z:
+            info = dict(l.split(' = ', 1) for l in z.read('info.txt').decode().splitlines() if ' = ' in l)
+            idx = z.getinfo('shaders.idx').file_size
+    except (zipfile.BadZipFile, KeyError, OSError) as e:
+        raise ValueError(f'not a shader pack: {e}')
+    tid = info.get('title_id', '').strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{16}', tid):
+        raise ValueError('not a shader pack: no title id in it')
+    return tid, idx // 24
+
+
+def console_packs(link):
+    """{title id (16 hex lower): shaders in its pack} for every game with a deko3d shader pack on a console's card"""
+    import gui_core
+    out = {}
+    work = tempfile.mkdtemp(prefix='dksh_list_')
+    try:
+        for name, is_dir in gui_core.list_dir(link, '/3ds-nx/cache'):
+            if not is_dir or not re.fullmatch(r'[0-9a-fA-F]{16}', name):
+                continue
+            try:
+                link.get(f'/3ds-nx/cache/{name}/shaders.idx', f'{work}/i')
+                out[name.lower()] = os.path.getsize(f'{work}/i') // 24
+            except Exception:  # (a folder with only OpenGL's files, or none yet)
+                pass
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return out
+
+
+def import_shaders(link, in_file, log=print, tid=None):
+    """a file export_shaders wrote, added to the game's own pack on a console (what that pack had stays). Returns how many it has now.
+    tid: the game to add them to, when not the one the file names (another region of the same game)"""
     import zipfile
     work = tempfile.mkdtemp(prefix='dksh_import_')
     try:
         with zipfile.ZipFile(in_file) as z:
             info = dict(l.split(' = ', 1) for l in z.read('info.txt').decode().splitlines() if ' = ' in l)
-            tid = info['title_id'].strip().lower()
+            tid = (tid or info['title_id']).strip().lower()
             z.extract('shaders.bin', work)
             z.extract('shaders.idx', work)
         entries = read_pack(f'{work}/shaders.bin', f'{work}/shaders.idx')
