@@ -3081,7 +3081,7 @@ void metal_display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_di
     if (clear_after_top) clear_overlapping(*src);
 }
 
-// The bottom screen's pass of some games (game A) reuses the render target the top screen's
+// The bottom screen's pass of some games (game A: game A) reuses the render target the top screen's
 // picture came from and covers it with a background; with that background hidden (a game profile's "set"), the
 // target is cleared to transparent after each display transfer (before the next draw into it, so a picture
 // transferred again unchanged stays), so the bottom screen's picture keeps only what its pass draws (and its

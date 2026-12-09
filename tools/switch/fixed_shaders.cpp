@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 // as gl_backend.cpp's fs_source makes a state's text
-                const gpu::DrawState ds = gpu::fs_normal(gpu::decode_key(d.substr(p + 4, n)));
+                const gpu::DrawState ds = gpu::fs_live(gpu::fs_normal(gpu::decode_key(d.substr(p + 4, n))));
                 std::string text = shader_text::for_gl(gpu::gen_fs_glsl(ds), true, true);
                 if (text.compare(0, 12, "#version 430") == 0) text[10] = '5';
                 char path[512];

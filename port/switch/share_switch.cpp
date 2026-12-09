@@ -14,6 +14,14 @@
 //                                 3 the host's in-game menu
 //   6 AUDIO   host -> receiver   u32 seq, u16 frames (160), s16 stereo at 32728 Hz
 //   7 STATUS  host -> receiver   u8 flags (2 sound is being sent, 4 host FPS counter on, 8 host allows sound), u8 host screen, u8 game fps
+//   (7 STATUS's flags also have 1: the game wants an amiibo)
+//   8 AMIIBO  receiver -> host   libnx NfpData (0x298), UID (7), u16 character, u8 variant, u8 type, u16 model, u8 series: the figure
+//                                 put on the receiver's reader while the game wanted one
+//   9 AMIIBO WRITE host -> receiver  u32 request, u8 what (0 write the app area, 1 create it), u32 access id, UID (7), u16 size,
+//                                 the app area's bytes. Sent again until answered: the receiver does a request once and answers
+//                                 every copy of it
+//  10 AMIIBO DONE  receiver -> host  u32 request, u8 result (0 written, 1 that figure isn't on the reader, 2 failed, 3 another
+//                                 access id's area, 4 no area yet, 5 an area already)
 // The link is the network the console is on, or one this console makes (local wireless, LDN: the receiver must run as the same title,
 // both through the same game's title takeover, for the system to let it join).
 #include <switch.h>
@@ -90,6 +98,15 @@ std::atomic<bool> ack_seen{false}, completed_seen{false}, menu_request{false}, f
 std::atomic<int> layout_request{-1}, fps_request{-1}, host_layout{0};
 std::thread thread;
 int mode_now;
+
+// the receiver's amiibo (m held): the one it read, not taken yet; and a write asked of it, sent by the sender until answered
+std::atomic<bool> amiibo_wanted{false};
+bool amiibo_pending;
+RemoteAmiibo amiibo_read;
+std::condition_variable write_cv;
+std::vector<u8> write_packet;   // empty: none
+u32 write_id, write_done_id;
+int write_result;
 
 std::mutex audio_m;
 std::deque<std::array<s16, AUDIO_FRAMES * 2>> audio_q;
@@ -212,6 +229,8 @@ void on_packet(int sock, const u8 *data, size_t size, const sockaddr_in &from) {
             pad.touching = body[12] != 0;
             pad.tx = rd16(body + 13), pad.ty = rd16(body + 15);
             pad.rx = n >= 21 ? (s16)rd16(body + 17) : 0, pad.ry = n >= 21 ? (s16)rd16(body + 19) : 0;
+            pad.has_motion = n >= 50 && body[25] != 0;
+            if (pad.has_motion) memcpy(pad.motion, body + 26, sizeof pad.motion);
             const u32 pressed = pad.buttons & ~before.buttons;
             for (int i = 0; i < 16; i++)
                 if (pressed >> i & 1) press_at[i] = now;
@@ -233,6 +252,23 @@ void on_packet(int sock, const u8 *data, size_t size, const sockaddr_in &from) {
         if (acted && now - last_report > std::chrono::seconds(1)) {
             last_report = now;
             appletReportUserIsActive();
+        }
+    } else if (type == 8 && n >= 0x298 + 14) {
+        std::lock_guard<std::mutex> lk(m);
+        if (!client_active || client_addr.sin_addr.s_addr != from.sin_addr.s_addr) return;
+        const u8 *t = body + 0x298;
+        memcpy(amiibo_read.nfp, body, 0x298);
+        memcpy(amiibo_read.uid, t, 7);
+        amiibo_read.character = rd16(t + 7), amiibo_read.variant = t[9], amiibo_read.type = t[10];
+        amiibo_read.model = rd16(t + 11), amiibo_read.series = t[13];
+        amiibo_pending = true;
+        LOG("[share] an amiibo read on the receiver's reader\n");
+    } else if (type == 10 && n >= 5) {
+        std::lock_guard<std::mutex> lk(m);
+        if (!write_packet.empty() && rd32(body) == write_id) {
+            write_done_id = write_id, write_result = body[4];
+            write_packet.clear();
+            write_cv.notify_all();
         }
     } else if (type == 5 && n >= 2) {
         if (body[0] == 1 && body[1] <= 2) layout_request = body[1];
@@ -337,6 +373,11 @@ void session(bool wireless) {
             }
             active = client_active;
             to = client_addr;
+            static Clock::time_point write_sent;
+            if (active && !write_packet.empty() && Clock::now() - write_sent > milliseconds(300)) {
+                write_sent = Clock::now();
+                sendto(sock, write_packet.data(), write_packet.size(), 0, (const sockaddr *)&to, sizeof to);
+            }
             audio = active && want_audio;
             if (frame_ready) {
                 frame_ready = false;
@@ -378,7 +419,7 @@ void session(bool wireless) {
             last_status = Clock::now();
             u8 out[HEADER + 3];
             head(out, 7);
-            out[HEADER] = (u8)((audio ? 2 : 0) | (fps_shown ? 4 : 0) | 8);
+            out[HEADER] = (u8)((amiibo_wanted ? 1 : 0) | (audio ? 2 : 0) | (fps_shown ? 4 : 0) | 8);
             out[HEADER + 1] = (u8)host_layout.load();
             out[HEADER + 2] = (u8)std::min<u32>(game_fps, 255);
             sendto(sock, out, sizeof out, 0, (const sockaddr *)&to, sizeof to);
@@ -543,6 +584,42 @@ bool remote_pad(Pad &out) {
     for (int i = 0; i < 16; i++)
         if (now - press_at[i] < MIN_PRESS) out.buttons |= 1u << i;
     return true;
+}
+
+void set_amiibo_wanted(bool wanted) { amiibo_wanted = wanted; }
+
+bool take_amiibo(RemoteAmiibo &out) {
+    std::lock_guard<std::mutex> lk(m);
+    if (!amiibo_pending) return false;
+    out = amiibo_read;
+    amiibo_pending = false;
+    return true;
+}
+
+bool receiver_connected() {
+    std::lock_guard<std::mutex> lk(m);
+    return client_active;
+}
+
+int amiibo_write(bool create, uint32_t access_id, const uint8_t uid[7], const uint8_t *data, uint32_t size) {
+    std::unique_lock<std::mutex> lk(m);
+    if (!client_active || size > 0xD8) return -1;
+    static u32 next_id;
+    const u32 id = write_id = ++next_id;
+    write_packet.assign(HEADER + 18 + size, 0);
+    u8 *p = write_packet.data();
+    head(p, 9);
+    wr32(p + HEADER, id);
+    p[HEADER + 4] = create ? 1 : 0;
+    wr32(p + HEADER + 5, access_id);
+    memcpy(p + HEADER + 9, uid, 7);
+    wr16(p + HEADER + 16, (u16)size);
+    memcpy(p + HEADER + 18, data, size);
+    wake.notify_all();
+    // (a figure takes a second or two to write; the receiver's first answer can be lost)
+    const bool answered = write_cv.wait_for(lk, std::chrono::seconds(8), [id] { return write_done_id == id; });
+    if (!answered && write_id == id) write_packet.clear();
+    return answered ? write_result : -1;
 }
 
 bool take_menu_request() { return menu_request.exchange(false); }

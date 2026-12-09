@@ -19,9 +19,12 @@ emulator: each game becomes a program of its own.
 - **Switch and Switch 2.** Switch: deko3d and OpenGL in one NRO, chosen on a screen before the game. Switch 2: GPU
   (OpenGL over Vulkan) or CPU.
 - **Texture packs** in the Citra/Azahar format, managed from the window, with no rebuild.
+- **Screen layouts:** five in every game, plus your own, drawn in the window and sent with no rebuild.
 - **Code mods** (code.ips/.bps, exheader, RomFS) built into the port.
 - **Shaders ready from the first start**, and shareable between your consoles (deko3d).
 - **Sending to the console** through the SD card in your PC, FTP, Toronja Transfer, or a local folder.
+- **On the console:** a launch screen and an in-game menu per game (resolution, layout, 9 save slots, language), amiibo,
+  motion controls, and the screens shared with a second console through Toronja Link.
 
 ## Requirements
 
@@ -46,13 +49,27 @@ On the console: a Switch or Switch 2 that runs homebrew.
 5. **Console:** choose how to reach the SD card and **Send port**.
 6. On the console, open the game from the Homebrew Menu (preferably in application mode: hold R while opening a game).
 
-Texture packs: **Textures** section, see [Mods and texture packs](docs/mods-and-textures.md).
+Texture packs: **Textures** section, see [Mods and texture packs](docs/mods-and-textures.md). Your own screen layouts:
+**Layouts** section, see [Screen layouts](docs/layouts.md).
+
+## How it works, and its one catch
+
+The game's code is translated on your PC, before it runs. The tool reads the whole program to find every function, and
+finds nearly all of them. Now and then a game reaches code that could only be found while running: it then **closes by
+itself** and notes the address on the SD card (`missing_functions.txt`). Your save is kept.
+
+The fix takes a few minutes and no skill: in **Game**, press **Crashed on the console?**, then **Build** (only what
+changed is compiled) and **Send port** again. Each missing address costs one such round, and most games never need one.
+Details in [When something goes wrong](docs/troubleshooting.md).
 
 ## Documentation
 
 - [Using the tool](docs/tool-guide.md): every section of the window, step by step
 - [Mods and texture packs](docs/mods-and-textures.md): what needs a rebuild and what doesn't
-- [On the console](docs/on-the-console.md): launch screen, controls, amiibo, shaders, troubleshooting
+- [Screen layouts](docs/layouts.md): the five every game has, and how to make your own
+- [On the console](docs/on-the-console.md): launch screen, in-game menu, controls, amiibo, shaders, screen sharing
+- [When something goes wrong](docs/troubleshooting.md): a game that closes (missing code), looks wrong or runs slow, and
+  how to report it
 - [Sending to the console](docs/sending.md): SD card, FTP, Toronja Transfer, local folder
 - [Sharing shaders](docs/shaders.md) between your consoles (deko3d only)
 - [Switch port reference](port/switch/README.md) (Spanish): `switch.txt`, command line, forwarder, deko3d, Switch 2

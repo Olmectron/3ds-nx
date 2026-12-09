@@ -564,7 +564,8 @@ class App(tk.Tk):
             return
         self.run_steps([('Making the NSP', [sys.executable, os.path.join(ROOT, 'tools', 'switch', 'make_forwarder.py'), self.game_dir(),
                                              '--keys', self.s['keys'], '--hbloader', self.s['hbloader'], '--hacbrewpack', self.s['hacbrewpack'],
-                                             '--out', os.path.join(self.s['work'], 'nsp'), '--work', self.s['work']])])
+                                             '--out', os.path.join(self.s['work'], 'nsp'), '--work', self.s['work']] +
+                        (['--video-capture'] if messagebox.askyesno('NSP', "Let the console's capture button record video in this game?") else []))])
 
     # -- the console tab
     def build_console_tab(self):

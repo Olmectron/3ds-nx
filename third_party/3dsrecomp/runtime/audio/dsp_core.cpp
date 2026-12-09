@@ -260,23 +260,23 @@ void pipe_write(u32 pipe, const u8 *data, u32 size) {
     }
     switch (data[0]) {
     case 0:  // initialize
-        VLOG("dsp: initialize\n");
+        LOG("dsp: initialize\n");
         initialize(d);
         write_struct_addresses(d);
         d.power = Power::On;
         break;
     case 1:  // shutdown
-        VLOG("dsp: shutdown\n");
+        LOG("dsp: shutdown\n");
         d.power = Power::Off;
         break;
     case 2:  // wakeup
-        VLOG("dsp: wakeup\n");
+        LOG("dsp: wakeup\n");
         wakeup(d);
         write_struct_addresses(d);
         d.power = Power::On;
         break;
     case 3:  // sleep
-        VLOG("dsp: sleep\n");
+        LOG("dsp: sleep\n");
         sleep(d);
         write_struct_addresses(d);
         d.power = Power::Sleeping;

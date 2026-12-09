@@ -23,7 +23,10 @@ sys.path.insert(0, HERE)
 import gui_core as core  # noqa: E402
 
 SEED = '#00796B'  # a deep teal: the seed every Material colour of the window is made from
-SECTIONS = ('inicio', 'juego', 'consola', 'texturas', 'shaders', 'ajustes', 'ayuda')
+SECTIONS = ('inicio', 'juego', 'consola', 'layouts', 'texturas', 'shaders', 'ajustes', 'ayuda')
+LY_K = 0.625  # the Layouts editor's picture: 1280x720 at this scale
+LY_W, LY_H = 800, 450
+LY_TOP, LY_BOTTOM = '#3B82F6', '#F59E0B'
 
 # ---------------------------------------------------------------- every word the window shows, in English and in Spanish
 STRINGS = {'en': {
@@ -114,6 +117,29 @@ STRINGS = {'en': {
     'build_need_game': 'Choose your game first.', 'build_bad_name': 'Enter a short name: lowercase, digits or _ (for example mygame).',
     'build_need_dkp': 'devkitPro is missing: check it in Home.',
     'build_what': 'Build {name}',
+    'learn_btn': 'Crashed on the console?',
+    'learn_task': 'Missing code from the console',
+    'learn_step': 'Reading the console\'s notes',
+    'learn_title': 'When a game closes by itself',
+    'learn_text': ('A game can reach code the translation did not find. It then closes, and writes that address to the SD card '
+                   '(3ds-nx/saves/<title ID>/missing_functions.txt).\n\nThis button reads that list through the connection chosen '
+                   'in Console (the card in this PC, FTP or Toronja Transfer) and adds it to the game. Then press Build: only what '
+                   'changed is compiled, so it takes a few minutes, and send the port again. Your save is kept.\n\n'
+                   'With the card in this PC, Build reads the list by itself.'),
+    'learn_go': 'Read from the console',
+    'learn_new': '{n} new addresses added. Press Build, then send the port again.',
+    'learn_known': 'Nothing new: every address the console noted is already in the game. If it still closes, build with Advanced > Log on Detailed in the in-game menu and report it with the log.',
+    'learn_none': 'The console has noted no missing code for this game. If it closed, the cause is another: see its log (3ds-nx/saves/<title ID>/log.txt).',
+    'learn_auto': 'the console noted missing code: {n} new addresses added to this build',
+    'q_add': 'Add to queue', 'q_added': '{name} added to the queue', 'q_title': 'Build queue',
+    'q_sub': 'Games built one after another, each with the options it had when it was added.',
+    'q_start': 'Start queue', 'q_clear': 'Clear finished', 'q_empty': 'Nothing in the queue.',
+    'q_parallel': 'At the same time', 'q_parallel_warn': 'More than one at a time is faster on a strong PC; on a modest one it can '
+                  'slow everything down, make the PC hard to use meanwhile, or run out of memory. The two builds also share the '
+                  'compile threads (Advanced).',
+    'q_wait': 'Waiting', 'q_run': 'Building', 'q_ok': 'Done', 'q_fail': 'Failed', 'q_cancel': 'Cancelled',
+    'q_status': 'Queue: {done} of {n} finished', 'q_running': 'Building: {names}', 'q_what': 'Build queue ({n})',
+    'q_same': '{name} is already in the queue, waiting: replaced with the options it has now',
     'step_extract': 'Extract', 'step_entries': 'Entries', 'step_cro': 'CRO entries', 'step_build': 'Build', 'step_gl': 'OpenGL',
     'step_dk': 'deko3d', 'step_nsp': 'NSP forwarder', 'step_send': 'Send', 'step_export': 'Export', 'step_import': 'Import',
     'phase_gen': 'Recompiling the game to C', 'phase_runtime': 'Building the runtime', 'phase_game': 'Building the game code',
@@ -123,6 +149,8 @@ STRINGS = {'en': {
     'ready_open': 'Open folder', 'ready_copy': 'Copy to the SD…', 'ready_send': 'Send to the console…', 'ready_nsp': 'NSP forwarder',
     'ready_shaders': '{n} game shaders compiled',
     'nsp_missing': 'The NSP needs: {what}. Get it in Home.',
+    'nsp_video_title': 'Video recording', 'nsp_video_text': "Let the console's capture button record video in this game? (Holding it records the last 30 seconds; screenshots work either way.)",
+    'nsp_video_yes': 'Allow recording', 'nsp_video_no': "Don't allow",
     'copy_sd_title': 'Copy to the SD card', 'copy_sd_drive': 'Card', 'copy_sd_none': 'No SD cards found: choose a folder.',
     'copy_sd_go': 'Copy', 'pick_folder': 'Choose folder…',
     # console
@@ -147,6 +175,22 @@ STRINGS = {'en': {
     'gamelog_title': 'The game on the console', 'gamelog_tid': 'Title ID', 'gamelog_read': 'Read the game\'s log',
     'gamelog_desc': 'sdmc:/3ds-nx/saves/<title id>/log.txt, the last 200 lines, into the log.',
     'gamelog_need_tid': 'Enter the title ID (16 hex digits).',
+    'sv_title': 'Saves on the console', 'sv_sub': 'Each game has 9 save slots, chosen on the screen before it starts. Back them up, '
+    'bring them back, copy one slot into another or delete one.',
+    'sv_read': 'Read the saves', 'sv_reading': 'Reading the saves', 'sv_none': 'No game with saves there yet (read them first).',
+    'sv_backups': 'Backups on this PC', 'sv_open': 'Open the backups folder', 'sv_pick': 'Choose the backups folder',
+    'sv_has': 'Slot {n}: has a save', 'sv_empty': 'Slot {n}: empty', 'sv_choose': 'Choose a slot of a game above.',
+    'sv_chosen': '{name}, slot {n}: {state}.', 'sv_state_has': 'has a save', 'sv_state_empty': 'empty',
+    'sv_backup': 'Back up', 'sv_restore': 'Restore…', 'sv_copy_to': 'Copy to slot', 'sv_copy': 'Copy', 'sv_delete': 'Delete',
+    'sv_backed': 'Backed up in {path}', 'sv_nothing': 'That slot has no save.',
+    'sv_restore_pick': 'Choose a backup folder (one with savedata/ or extdata/)', 'sv_no_save_in': 'That folder holds no save.',
+    'sv_other_game': 'This backup is of another game ({game}, {tid}). Restore it anyway?',
+    'sv_replace_title': 'Replace slot {n}?', 'sv_replace_text': '{name}\'s slot {n} has a save. It is backed up on this PC first ({folder}), '
+    'then replaced.', 'sv_delete_title': 'Delete slot {n}?',
+    'sv_delete_text': '{name}\'s slot {n} is deleted on the console. It is backed up on this PC first ({folder}).',
+    'sv_restored': 'Restored into slot {n}.', 'sv_copied': 'Slot {a} copied into slot {b}.', 'sv_deleted': 'Slot {n} deleted.',
+    'sv_kept': 'The slot\'s old save is in {path}', 'sv_same': 'Choose another slot to copy into.',
+    'sv_closed': 'Close the game on the console first: a game that is running writes its save again.',
     # shaders
     'sh_title': 'Shaders', 'sh_sub': 'Share them between your consoles: what one compiled, the other doesn\'t have to compile.',
     'sh_note': ('Only between your own consoles: the vertex shaders are translations of the game\'s own code. '
@@ -167,6 +211,31 @@ STRINGS = {'en': {
     'sh_count': '{n} shaders', 'sh_file_info': 'For {game} ({tid}): {n} shaders.',
     'sh_file_bad': 'This is not a shader file from 3ds-nx: {err}', 'sh_target': 'Add them to',
     'sh_target_note': 'Another region of the same game can take them too: pick it here.',
+    # your own screen layouts
+    'nav_layouts': 'Layouts',
+    'ly_title': 'Screen layouts', 'ly_sub': 'Where the two screens go on the console: make your own, beside the five every game has.',
+    'ly_mine': 'Your layouts', 'ly_mine_desc': 'The ticked ones go with the games you build and send.',
+    'ly_none': 'None yet. Make one: it starts with both screens side by side.',
+    'ly_new': 'New layout', 'ly_copy': 'Copy this one', 'ly_delete': 'Delete this layout',
+    'ly_send_tip': 'Goes with the games', 'ly_counts': '{top} top, {bottom} bottom',
+    'ly_base': 'Always there, before yours: {names}.',
+    'ly_full': 'A game takes {n} of your layouts at most: the first {n} ticked go.',
+    'ly_edit': 'Editor', 'ly_edit_desc': 'Drag a screen to move it; drag its corner to change its size. Edges catch on each other and on the middle.',
+    'ly_name': 'Name (shown in the game\'s menu)', 'ly_top': 'Top screen', 'ly_bottom': 'Bottom screen',
+    'ly_canvas_note': 'The picture is 1280×720, the same on a Switch and a Switch 2.',
+    'ly_add_top': 'Add top screen', 'ly_add_bottom': 'Add bottom screen', 'ly_remove': 'Remove screen', 'ly_front': 'Bring to front',
+    'ly_row': 'In a row', 'ly_column': 'In a column', 'ly_grid': 'In a grid', 'ly_center_h': 'Centre across', 'ly_center_v': 'Centre down',
+    'ly_largest': 'As large as fits', 'ly_keep': 'Keep proportion', 'ly_w': 'Width', 'ly_h': 'Height', 'ly_resize': 'Drag to change the size',
+    'ly_pick': 'Click a screen', 'ly_no_screens': 'No screens: add one above.',
+    'ly_many': ('Three screens or more: fine with the GPU renderer. The software renderer draws each one on the CPU, '
+                'so a game that is already slow there can lose a little speed. Touch works on every bottom screen shown.'),
+    'ly_max_screens': 'A layout takes {n} screens at most.',
+    'ly_send_title': 'Games already on the console',
+    'ly_send_desc': 'Your ticked layouts into every game the console has, with no build: they are there at the game\'s next start.',
+    'ly_send': 'Send layouts', 'ly_send_task': 'Sending layouts', 'ly_send_none': 'None of your games are on that console or card.',
+    'ly_send_done': '{m} layouts sent to {n} games.',
+    'ly_game_title': 'Your screen layouts', 'ly_game_desc': 'The ones that go with this build, after the five every game has.',
+    'ly_game_edit': 'Edit layouts', 'ly_game_none': 'You have made none: the game has its five. Make your own in Layouts.',
     # texture packs
     'nav_texturas': 'Textures',
     'tx_title': 'Texture mods', 'tx_sub': 'Citra or Azahar texture packs: sent once, then turned on or off without building again.',
@@ -218,6 +287,7 @@ STRINGS = {'en': {
         ('Which renderer should I choose?', 'Both: before the game you pick deko3d (more frames per second) or OpenGL (the most tested), and switch if something looks wrong.'),
         ('Why does it stutter the first time?', 'A shader the game\'s files don\'t show is compiled on the console the first time it appears; then it is kept.'),
         ('Does the game stop at the start?', 'It may be missing the 3DS system files (font, Mii): import them in Home.'),
+        ('Does the game close by itself later on?', 'It may have reached code the translation did not find. In Game, press "Crashed on the console?", then Build and send it again.'),
         ('Are my keys or games uploaded anywhere?', 'No. Everything stays on this PC and your console.'),
     ],
     'help_about_title': 'About',
@@ -315,6 +385,29 @@ STRINGS = {'en': {
     'build_need_game': 'Elige tu juego primero.', 'build_bad_name': 'Pon un nombre corto: minúsculas, números o _ (por ejemplo mijuego).',
     'build_need_dkp': 'Falta devkitPro: revísalo en Inicio.',
     'build_what': 'Compilar {name}',
+    'learn_btn': '¿Se cerró en la consola?',
+    'learn_task': 'Código faltante de la consola',
+    'learn_step': 'Leyendo lo que anotó la consola',
+    'learn_title': 'Cuando un juego se cierra solo',
+    'learn_text': ('Un juego puede llegar a código que la traducción no encontró. Entonces se cierra y anota esa dirección en la SD '
+                   '(3ds-nx/saves/<title ID>/missing_functions.txt).\n\nEste botón lee esa lista por la conexión elegida en Consola '
+                   '(la tarjeta en esta PC, FTP o Toronja Transfer) y la agrega al juego. Luego pulsa Compilar: solo se compila lo que '
+                   'cambió, así que tarda unos minutos, y envía el port de nuevo. Tu partida se conserva.\n\n'
+                   'Con la tarjeta en esta PC, Compilar lee la lista por sí solo.'),
+    'learn_go': 'Leer de la consola',
+    'learn_new': 'Se agregaron {n} direcciones nuevas. Pulsa Compilar y envía el port de nuevo.',
+    'learn_known': 'Nada nuevo: todo lo que anotó la consola ya está en el juego. Si se sigue cerrando, pon Avanzadas > Log en Detallado en el menú del juego y repórtalo con el log.',
+    'learn_none': 'La consola no ha anotado código faltante para este juego. Si se cerró, la causa es otra: revisa su log (3ds-nx/saves/<title ID>/log.txt).',
+    'learn_auto': 'la consola anotó código faltante: {n} direcciones nuevas agregadas a esta compilación',
+    'q_add': 'Agregar a la cola', 'q_added': '{name} se agregó a la cola', 'q_title': 'Cola de compilación',
+    'q_sub': 'Juegos compilados uno tras otro, cada uno con las opciones que tenía al agregarlo.',
+    'q_start': 'Iniciar cola', 'q_clear': 'Quitar terminados', 'q_empty': 'No hay nada en la cola.',
+    'q_parallel': 'Al mismo tiempo', 'q_parallel_warn': 'Más de uno a la vez es más rápido en una PC potente; en una modesta puede '
+                  'hacer todo más lento, dejar la PC difícil de usar mientras tanto o quedarse sin memoria. Las compilaciones además '
+                  'se reparten los hilos de compilación (Avanzado).',
+    'q_wait': 'En espera', 'q_run': 'Compilando', 'q_ok': 'Listo', 'q_fail': 'Falló', 'q_cancel': 'Cancelado',
+    'q_status': 'Cola: {done} de {n} terminados', 'q_running': 'Compilando: {names}', 'q_what': 'Cola de compilación ({n})',
+    'q_same': '{name} ya estaba en la cola esperando: se reemplazó con sus opciones actuales',
     'step_extract': 'Extraer', 'step_entries': 'Entradas', 'step_cro': 'Entradas CRO', 'step_build': 'Compilar', 'step_gl': 'OpenGL',
     'step_dk': 'deko3d', 'step_nsp': 'Forwarder NSP', 'step_send': 'Enviar', 'step_export': 'Exportar', 'step_import': 'Importar',
     'phase_gen': 'Recompilando el juego a C', 'phase_runtime': 'Compilando el runtime', 'phase_game': 'Compilando el código del juego',
@@ -324,6 +417,8 @@ STRINGS = {'en': {
     'ready_open': 'Abrir carpeta', 'ready_copy': 'Copiar a la SD…', 'ready_send': 'Enviar a la consola…', 'ready_nsp': 'Forwarder NSP',
     'ready_shaders': '{n} shaders del juego compilados',
     'nsp_missing': 'Para el NSP falta: {what}. Consíguelo en Inicio.',
+    'nsp_video_title': 'Grabación de video', 'nsp_video_text': '¿Permitir que el botón de captura de la consola grabe video en este juego? (Mantenerlo presionado graba los últimos 30 segundos; las capturas de pantalla funcionan de todos modos.)',
+    'nsp_video_yes': 'Permitir grabar', 'nsp_video_no': 'No permitir',
     'copy_sd_title': 'Copiar a la tarjeta SD', 'copy_sd_drive': 'Tarjeta', 'copy_sd_none': 'No veo tarjetas SD: elige una carpeta.',
     'copy_sd_go': 'Copiar', 'pick_folder': 'Elegir carpeta…',
     # console
@@ -348,6 +443,22 @@ STRINGS = {'en': {
     'gamelog_title': 'El juego en la consola', 'gamelog_tid': 'Title ID', 'gamelog_read': 'Leer el log del juego',
     'gamelog_desc': 'sdmc:/3ds-nx/saves/<title id>/log.txt, las últimas 200 líneas, al registro.',
     'gamelog_need_tid': 'Escribe el title ID (16 cifras hexadecimales).',
+    'sv_title': 'Partidas en la consola', 'sv_sub': 'Cada juego tiene 9 slots de guardado, que se eligen en la pantalla previa al juego. '
+    'Respáldalos, regrésalos, copia un slot a otro o borra uno.',
+    'sv_read': 'Leer las partidas', 'sv_reading': 'Leyendo las partidas', 'sv_none': 'Ningún juego con partidas ahí todavía (léelas primero).',
+    'sv_backups': 'Respaldos en esta PC', 'sv_open': 'Abrir la carpeta de respaldos', 'sv_pick': 'Elige la carpeta de respaldos',
+    'sv_has': 'Slot {n}: tiene partida', 'sv_empty': 'Slot {n}: vacío', 'sv_choose': 'Elige un slot de un juego de arriba.',
+    'sv_chosen': '{name}, slot {n}: {state}.', 'sv_state_has': 'tiene partida', 'sv_state_empty': 'vacío',
+    'sv_backup': 'Respaldar', 'sv_restore': 'Restaurar…', 'sv_copy_to': 'Copiar al slot', 'sv_copy': 'Copiar', 'sv_delete': 'Borrar',
+    'sv_backed': 'Respaldado en {path}', 'sv_nothing': 'Ese slot no tiene partida.',
+    'sv_restore_pick': 'Elige una carpeta de respaldo (con savedata/ o extdata/)', 'sv_no_save_in': 'Esa carpeta no tiene partida.',
+    'sv_other_game': 'Este respaldo es de otro juego ({game}, {tid}). ¿Restaurarlo de todos modos?',
+    'sv_replace_title': '¿Reemplazar el slot {n}?', 'sv_replace_text': 'El slot {n} de {name} tiene partida. Primero se respalda en esta PC '
+    '({folder}) y luego se reemplaza.', 'sv_delete_title': '¿Borrar el slot {n}?',
+    'sv_delete_text': 'Se borra el slot {n} de {name} en la consola. Primero se respalda en esta PC ({folder}).',
+    'sv_restored': 'Restaurado en el slot {n}.', 'sv_copied': 'Slot {a} copiado al slot {b}.', 'sv_deleted': 'Slot {n} borrado.',
+    'sv_kept': 'La partida que tenía el slot está en {path}', 'sv_same': 'Elige otro slot para copiar.',
+    'sv_closed': 'Cierra el juego en la consola antes: un juego abierto vuelve a escribir su partida.',
     # shaders
     'sh_title': 'Shaders', 'sh_sub': 'Compártelos entre tus consolas: lo que una compiló, la otra ya no lo tiene que compilar.',
     'sh_note': ('Solo entre tus propias consolas: los vertex shaders son traducciones del código del propio juego. '
@@ -368,6 +479,31 @@ STRINGS = {'en': {
     'sh_count': '{n} shaders', 'sh_file_info': 'Para {game} ({tid}): {n} shaders.',
     'sh_file_bad': 'No es un archivo de shaders de 3ds-nx: {err}', 'sh_target': 'Añadirlos a',
     'sh_target_note': 'Otra región del mismo juego también puede usarlos: elígela aquí.',
+    # your own screen layouts
+    'nav_layouts': 'Layouts',
+    'ly_title': 'Layouts de pantallas', 'ly_sub': 'Dónde van las dos pantallas en la consola: crea los tuyos, además de los cinco que trae cada juego.',
+    'ly_mine': 'Tus layouts', 'ly_mine_desc': 'Los marcados van con los juegos que generas y envías.',
+    'ly_none': 'Aún no hay. Crea uno: empieza con las dos pantallas lado a lado.',
+    'ly_new': 'Nuevo layout', 'ly_copy': 'Copiar este', 'ly_delete': 'Borrar este layout',
+    'ly_send_tip': 'Va con los juegos', 'ly_counts': '{top} superior, {bottom} inferior',
+    'ly_base': 'Siempre están, antes de los tuyos: {names}.',
+    'ly_full': 'Un juego admite {n} layouts tuyos como máximo: van los primeros {n} marcados.',
+    'ly_edit': 'Editor', 'ly_edit_desc': 'Arrastra una pantalla para moverla; arrastra su esquina para cambiarle el tamaño. Los bordes se pegan entre sí y al centro.',
+    'ly_name': 'Nombre (se ve en el menú del juego)', 'ly_top': 'Pantalla superior', 'ly_bottom': 'Pantalla inferior',
+    'ly_canvas_note': 'La imagen es de 1280×720, igual en Switch y Switch 2.',
+    'ly_add_top': 'Añadir superior', 'ly_add_bottom': 'Añadir inferior', 'ly_remove': 'Quitar pantalla', 'ly_front': 'Traer al frente',
+    'ly_row': 'En fila', 'ly_column': 'En columna', 'ly_grid': 'En cuadrícula', 'ly_center_h': 'Centrar a lo ancho', 'ly_center_v': 'Centrar a lo alto',
+    'ly_largest': 'Lo más grande que quepa', 'ly_keep': 'Mantener proporción', 'ly_w': 'Ancho', 'ly_h': 'Alto', 'ly_resize': 'Arrastra para cambiar el tamaño',
+    'ly_pick': 'Haz clic en una pantalla', 'ly_no_screens': 'Sin pantallas: añade una arriba.',
+    'ly_many': ('Tres pantallas o más: sin problema con el renderizador por GPU. El de software dibuja cada una con la CPU, '
+                'así que un juego que ya va lento ahí puede perder un poco de velocidad. El táctil funciona en cada pantalla inferior mostrada.'),
+    'ly_max_screens': 'Un layout admite {n} pantallas como máximo.',
+    'ly_send_title': 'Juegos que ya están en la consola',
+    'ly_send_desc': 'Tus layouts marcados a cada juego que tenga la consola, sin compilar: aparecen la próxima vez que abras el juego.',
+    'ly_send': 'Enviar layouts', 'ly_send_task': 'Enviando layouts', 'ly_send_none': 'Ninguno de tus juegos está en esa consola o tarjeta.',
+    'ly_send_done': '{m} layouts enviados a {n} juegos.',
+    'ly_game_title': 'Tus layouts de pantallas', 'ly_game_desc': 'Los que van con esta generación, después de los cinco que trae cada juego.',
+    'ly_game_edit': 'Editar layouts', 'ly_game_none': 'No has creado ninguno: el juego trae sus cinco. Crea los tuyos en Layouts.',
     # texture packs
     'nav_texturas': 'Texturas',
     'tx_title': 'Mods de texturas', 'tx_sub': 'Packs de texturas de Citra o Azahar: se envían una vez y se activan o desactivan sin volver a compilar.',
@@ -419,6 +555,7 @@ STRINGS = {'en': {
         ('¿Qué renderizador elijo?', 'Ambos: antes del juego eliges deko3d (más cuadros por segundo) u OpenGL (el más probado) y cambias si algo se ve mal.'),
         ('¿Por qué tironea la primera vez?', 'Un shader que los archivos del juego no muestran se compila en la consola la primera vez que aparece; queda guardado.'),
         ('¿El juego se detiene al empezar?', 'Puede que le falten los archivos de sistema del 3DS (fuente, Mii): impórtalos en Inicio.'),
+        ('¿El juego se cierra solo más adelante?', 'Puede haber llegado a código que la traducción no encontró. En Juego pulsa «¿Se cerró en la consola?», luego Compilar y envíalo de nuevo.'),
         ('¿Se suben mis llaves o juegos a algún lado?', 'No. Todo se queda en esta PC y en tu consola.'),
     ],
     'help_about_title': 'Acerca de',
@@ -535,6 +672,7 @@ class App:
         self.pending = []
         self.busy = False
         self.proc = None
+        self.queue = []  # the build queue (build_queue_card)
         self.cancel_flag = False
         self.began = time.time()
         self.task_name = ''
@@ -559,10 +697,11 @@ class App:
         self.build_status_panel()
         self.sections = {}
         self.mod_info = {}  # (a mod's path, the game's title id) -> core.mod_summary
-        self.section_builders = {'inicio': self.build_home, 'juego': self.build_game, 'consola': self.build_console, 'texturas': self.build_textures,
+        self.section_builders = {'inicio': self.build_home, 'juego': self.build_game, 'consola': self.build_console, 'layouts': self.build_layouts, 'texturas': self.build_textures,
                                  'shaders': self.build_shaders, 'ajustes': self.build_settings, 'ayuda': self.build_help}
         icons = {'inicio': (ft.Icons.HOME_OUTLINED, ft.Icons.HOME), 'juego': (ft.Icons.VIDEOGAME_ASSET_OUTLINED, ft.Icons.VIDEOGAME_ASSET),
                  'consola': (ft.Icons.SEND_TO_MOBILE_OUTLINED, ft.Icons.SEND_TO_MOBILE),
+                 'layouts': (ft.Icons.DASHBOARD_OUTLINED, ft.Icons.DASHBOARD),
                  'texturas': (ft.Icons.WALLPAPER_OUTLINED, ft.Icons.WALLPAPER),
                  'shaders': (ft.Icons.AUTO_AWESOME_OUTLINED, ft.Icons.AUTO_AWESOME),
                  'ajustes': (ft.Icons.SETTINGS_OUTLINED, ft.Icons.SETTINGS), 'ayuda': (ft.Icons.HELP_OUTLINE, ft.Icons.HELP)}
@@ -689,9 +828,11 @@ class App:
             self.sections[key] = self.section_builders[key]()
         elif key == 'inicio':
             self.refresh_requirements()
-        elif key in ('consola', 'texturas', 'shaders'):
+        elif key in ('consola', 'layouts', 'texturas', 'shaders'):
             for c in self.conn_pickers:
                 c.refresh()
+        elif key == 'juego':
+            self.ly_game_refresh()
         self.current = key
         self.rail.selected_index = SECTIONS.index(key)
         self.view.content = self.sections[key]
@@ -912,6 +1053,7 @@ class App:
                 self.toggle_log(True)
         self.status_set(*self.st_words(), 1.0 if ok or not self.cancel_flag else 0, '')
         self.out(f'({took})')
+        self.queue_refresh()  # (its start button waits while another task runs)
 
     def cancel(self, _e=None):
         if not self.busy:
@@ -920,6 +1062,8 @@ class App:
         self.st_cancel.disabled, self.st_cancel.text = True, t('cancelling')
         self.update()
         core.kill_tree(self.proc)
+        for p in list(getattr(self, 'queue_procs', [])):  # (the build queue's, several at once)
+            core.kill_tree(p)
 
     def cancelled(self):
         return self.cancel_flag
@@ -1184,8 +1328,12 @@ class App:
         # go, and what came out
         self.build_btn = ft.FilledButton(t('build'), icon=ft.Icons.BUILD_ROUNDED, on_click=lambda e: self.start_build(),
                                          style=ft.ButtonStyle(padding=ft.padding.symmetric(18, 28), text_style=ft.TextStyle(size=15)))
-        actions = ft.Row([ft.OutlinedButton(t('build_cmd'), icon=ft.Icons.CODE, on_click=lambda e: self.show_command()), self.build_btn],
-                         alignment=ft.MainAxisAlignment.END, spacing=12)
+        actions = ft.Row([ft.TextButton(t('learn_btn'), icon=ft.Icons.BUG_REPORT_OUTLINED, on_click=lambda e: self.learn_dialog()),
+                          ft.OutlinedButton(t('build_cmd'), icon=ft.Icons.CODE, on_click=lambda e: self.show_command()),
+                          ft.OutlinedButton(t('q_add'), icon=ft.Icons.PLAYLIST_ADD, on_click=lambda e: self.queue_add()), self.build_btn],
+                         alignment=ft.MainAxisAlignment.END, spacing=12, wrap=True)
+        self.queue_card = self.build_queue_card()
+        self.ly_game_card = self.build_ly_game_card()
         self.ready_path = ft.Text('', size=13, font_family=MONO, selectable=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)
         self.ready_extra = soft('', size=12.5)
         self.ready_card = ft.Container(ft.Column([
@@ -1205,7 +1353,7 @@ class App:
         self.refresh_game(update=False)
         self.target_changed(s.get('m_target', 'switch'), update=False)
         return ft.Column([heading(t('game_title'), t('game_sub')), game_card, extras_card, target_card, self.renderer_card, self.shaders_card,
-                          adv_box, actions, self.ready_card], spacing=18)
+                          self.ly_game_card, adv_box, actions, self.queue_card, self.ready_card], spacing=18)
 
     def jobs_changed(self, n):
         self.set('m_jobs', n)
@@ -1457,6 +1605,39 @@ class App:
         steps.append((t('step_build'), 'proc', (argv, None, t('phase_runtime'))))
         return steps
 
+    # -- code the console met with no translation (core.console_missing): asked for with a button, and read by itself before a build
+    # when the connection is a card or folder on this PC (a network one is not tried unasked: a console that is off would hold the build)
+    def learn_dialog(self):
+        dlg = ft.AlertDialog(title=ft.Text(t('learn_title')), content=ft.Container(ft.Text(t('learn_text'), size=14), width=560))
+
+        def go(e):
+            self.page.close(dlg)
+            self.learn_from_console()
+        dlg.actions = [ft.TextButton(t('close'), on_click=lambda e: self.page.close(dlg)), ft.FilledButton(t('learn_go'), on_click=go)]
+        self.page.open(dlg)
+
+    def learn_from_console(self):
+        if not self.s.get('m_source'):
+            self.toast(t('build_need_game'), error=True)
+            return
+        game_dir, said = self.game_dir(), {}
+
+        def step(task):
+            found, new = core.console_missing(self.s.get('m_link', 'sd'), self.s, game_dir)
+            said['text'] = t('learn_new', n=new) if new else t('learn_known') if found else t('learn_none')
+            self.out(said['text'])
+        self.run_task(t('learn_task'), [(t('learn_step'), 'fn', step)], on_done=lambda: self.toast(said.get('text', '')))
+
+    def learn_quietly(self, game_dir):
+        if self.s.get('m_link', 'sd') not in ('sd', 'folder') or self.s.get('m_no_gen'):
+            return
+        try:
+            found, new = core.console_missing(self.s.get('m_link', 'sd'), self.s, game_dir)
+            if new:
+                self.out(t('learn_auto', n=new))
+        except Exception:  # (no card in the drive, a game not extracted yet: the build goes on without)
+            pass
+
     def show_command(self):
         try:
             steps = self.plan()
@@ -1497,7 +1678,21 @@ class App:
                 self.ready = got['ready'].replace('\\', '/')
 
         argv, _cb, head = steps[-1][2]
-        steps[-1] = (steps[-1][0], 'proc', (argv, on_line, head))
+        game_dir = self.game_dir()
+
+        def build_step(task):  # (the console's notes first, once the steps before have extracted the game)
+            self.learn_quietly(game_dir)
+            self.status_set(head or steps[-1][0], '', None)
+            self.out('> ' + ' '.join(quote(a) for a in argv))
+            self.proc = core.popen(argv, env=core.build_env(self.s))
+            for line in self.proc.stdout:
+                self.out(line)
+                on_line(line)
+            code = self.proc.wait()
+            self.proc = None
+            if code and not self.cancel_flag:
+                raise RuntimeError(t('step_error', what=steps[-1][0], code=code))
+        steps[-1] = (steps[-1][0], 'fn', build_step)
         self.ready_card.visible = False
 
         def done():
@@ -1509,6 +1704,198 @@ class App:
                 self.send_field.value = self.ready
         self.run_task(t('build_what', name=self.game_name()), steps, on_done=done, on_fail=lambda: self.refresh_ready())
 
+    # -- the build queue: games built one after another (or a few at once), each with the options it had when it was added
+    def build_queue_card(self):
+        self.q_list = ft.Column([], spacing=6)
+        if self.shot and self.shot[0] == 'juego-cola' and not self.queue:  # (--screenshot: made-up games in the queue)
+            self.queue = [{'name': example_short(), 'dir': 'a', 'target': 'switch', 'steps': [], 'state': 'run', 'work': ''},
+                          {'name': 'puzzle_quest', 'dir': 'b', 'target': 'switch2', 'steps': [], 'state': 'wait', 'work': ''},
+                          {'name': 'kart_racer', 'dir': 'c', 'target': 'switch', 'steps': [], 'state': 'ok', 'work': ''}]
+            self.s['m_queue_parallel'] = 2
+        n = int(self.s.get('m_queue_parallel') or 1)
+        self.q_par = ft.Dropdown(label=t('q_parallel'), value=str(n), dense=True, width=170, text_size=13,
+                                 options=[ft.dropdown.Option(str(i), str(i)) for i in range(1, 5)],
+                                 on_change=lambda e: self.queue_parallel(int(e.control.value)))
+        self.q_warn = note(t('q_parallel_warn'), ft.Icons.WARNING_AMBER_ROUNDED, ft.Colors.TERTIARY)
+        self.q_warn.visible = n > 1
+        self.q_start = ft.FilledButton(t('q_start'), icon=ft.Icons.PLAY_ARROW_ROUNDED, on_click=lambda e: self.queue_start())
+        c = card(t('q_title'), [self.q_list, ft.Row([self.q_par, ft.Container(expand=True),
+                                                     ft.TextButton(t('q_clear'), icon=ft.Icons.CLEAR_ALL, on_click=lambda e: self.queue_clear()),
+                                                     self.q_start], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                                 self.q_warn], icon=ft.Icons.QUEUE_OUTLINED, subtitle=t('q_sub'))
+        self.queue_refresh(update=False, box=c)
+        return c
+
+    def queue_parallel(self, n):
+        self.set('m_queue_parallel', n)
+        self.q_warn.visible = n > 1
+        self.later()
+
+    def queue_add(self):
+        try:
+            steps = self.plan()
+        except ValueError as e:
+            self.toast(str(e), error=True)
+            return
+        name = self.game_name()
+        target = self.s.get('m_target') or 'switch'
+        item = {'name': name, 'dir': self.game_dir(), 'target': target, 'steps': steps, 'state': 'wait',
+                'work': self.s.get('m_work'), 'icon': (self.game or {}).get('icon')}
+        same = [i for i, q in enumerate(self.queue) if q['name'] == item['name'] and q['target'] == target and q['state'] == 'wait']
+        if same:
+            self.queue[same[0]] = item
+            self.toast(t('q_same', name=name))
+        else:
+            self.queue.append(item)
+            self.toast(t('q_added', name=name))
+        self.queue_refresh()
+
+    def queue_remove(self, item):
+        if item['state'] != 'run':
+            self.queue.remove(item)
+            self.queue_refresh()
+
+    def queue_clear(self):
+        self.queue = [q for q in self.queue if q['state'] in ('wait', 'run')]
+        self.queue_refresh()
+
+    def queue_refresh(self, update=True, box=None):
+        if not hasattr(self, 'q_list'):
+            return
+        look = {'wait': (t('q_wait'), ft.Icons.SCHEDULE, None, None),
+                'run': (t('q_run'), ft.Icons.PLAY_ARROW_ROUNDED, ft.Colors.ON_PRIMARY, ft.Colors.PRIMARY),
+                'ok': (t('q_ok'), ft.Icons.CHECK, ft.Colors.ON_PRIMARY_CONTAINER, ft.Colors.PRIMARY_CONTAINER),
+                'fail': (t('q_fail'), ft.Icons.ERROR_OUTLINE, ft.Colors.ON_ERROR, ft.Colors.ERROR),
+                'cancel': (t('q_cancel'), ft.Icons.CANCEL_OUTLINED, None, None)}
+        rows = []
+        for q in self.queue:
+            label, icon, fg, bg = look[q['state']]
+            pic = (ft.Image(src_base64=q['icon'], width=36, height=36, fit=ft.ImageFit.COVER, border_radius=8) if q.get('icon')
+                   else ft.Icon(ft.Icons.VIDEOGAME_ASSET_OUTLINED, size=28, color=ft.Colors.ON_SURFACE_VARIANT))
+            rows.append(ft.Row([pic, ft.Column([ft.Text(q['name'], size=14, weight=ft.FontWeight.W_500),
+                                                soft(t('target_switch2') if q['target'] == 'switch2' else t('target_switch'), size=12)],
+                                               spacing=0, expand=True),
+                                chip(label, icon, fg, bg),
+                                ft.IconButton(ft.Icons.CLOSE, icon_size=18, tooltip=t('extra_remove'), disabled=q['state'] == 'run',
+                                              on_click=lambda e, q=q: self.queue_remove(q))],
+                               spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        self.q_list.controls = rows or [soft(t('q_empty'))]
+        (box or self.queue_card).visible = bool(self.queue)
+        self.q_start.disabled = self.busy or not any(q['state'] == 'wait' for q in self.queue)
+        if update:
+            self.later()
+
+    def queue_start(self):
+        todo = [q for q in self.queue if q['state'] == 'wait']
+        if not todo:
+            return
+        if self.busy:
+            self.toast(t('busy'))
+            return
+        if not os.path.isfile(core.dkp_path(self.s, 'devkitA64', 'bin', 'aarch64-none-elf-gcc' + ('.exe' if core.WIN else ''))):
+            self.toast(t('build_need_dkp'), error=True)
+            return
+        most = max(1, int(self.s.get('m_queue_parallel') or 1))
+        self.busy, self.cancel_flag, self.began, self.task_name = True, False, time.time(), t('q_what', n=len(todo))
+        self.queue_procs = []
+        self.st_words = None
+        self.st_cancel.visible, self.st_cancel.disabled, self.st_cancel.text = True, False, t('cancel')
+        self.st_icon.name, self.st_icon.color = ft.Icons.PENDING_OUTLINED, ft.Colors.PRIMARY
+        self.st_bar.color = None
+        self.draw_steps([], 0)
+        self.out('=== ' + self.task_name)
+        if not self.log_open:
+            self.toggle_log(True)
+        lock = threading.Lock()
+        n = len(todo)
+
+        def show():
+            done = sum(1 for q in todo if q['state'] in ('ok', 'fail', 'cancel'))
+            running = [q['name'] for q in todo if q['state'] == 'run']
+            self.status_set(t('q_status', done=done, n=n), t('q_running', names=', '.join(running)) if running else '', done / n)
+            self.queue_refresh()
+
+        def one(q):
+            tag = f"[{q['name']}] "
+            prog = core.BuildProgress()
+            try:
+                for label, kind, payload in q['steps']:
+                    if self.cancel_flag:
+                        break
+                    argv, _cb, _head = payload
+                    self.out(tag + '> ' + ' '.join(quote(a) for a in argv))
+                    proc = core.popen(argv, env=core.build_env(self.s))
+                    with lock:
+                        self.queue_procs.append(proc)
+                    for line in proc.stdout:
+                        self.out(tag + line)
+                        prog.feed(line)
+                    code = proc.wait()
+                    with lock:
+                        self.queue_procs.remove(proc)
+                    if self.cancel_flag:
+                        break
+                    if code:
+                        self.out(tag + t('step_error', what=label, code=code))
+                        q['state'] = 'fail'
+                        return
+                q['state'] = 'cancel' if self.cancel_flag else 'ok'
+                if q['state'] == 'ok':
+                    q['ready'] = (prog.ready or core.ready_folder(q['work'], q['name'], q['target'])).replace('\\', '/')
+            except Exception as e:  # shown, not raised: the queue goes on
+                self.out(tag + f'*** {e}')
+                q['state'] = 'cancel' if self.cancel_flag else 'fail'
+
+        def run():
+            threads = []
+            try:
+                while True:
+                    with lock:
+                        threads = [th for th in threads if th.is_alive()]
+                        busy_dirs = {q['dir'] for q in todo if q['state'] == 'run'}
+                        if self.cancel_flag:
+                            for q in todo:
+                                if q['state'] == 'wait':
+                                    q['state'] = 'cancel'
+                        # (two of the same game at once would make its C side by side: one waits for the other)
+                        nxt = next((q for q in todo if q['state'] == 'wait' and q['dir'] not in busy_dirs), None)
+                        if nxt and len(threads) < most:
+                            nxt['state'] = 'run'
+                            th = threading.Thread(target=one, args=(nxt,), daemon=True)
+                            threads.append(th)
+                            th.start()
+                            show()
+                            continue
+                        if not threads and not any(q['state'] == 'wait' for q in todo):
+                            break
+                    show()
+                    time.sleep(0.5)
+            finally:
+                ok = all(q['state'] == 'ok' for q in todo)
+                last = next((q for q in reversed(todo) if q['state'] == 'ok'), None)
+                if last:
+                    self.ready = last['ready']
+                    self.set('m_ready', self.ready)
+                self.busy = False
+                self.st_cancel.visible = False
+                took = core.clock(time.time() - self.began)
+                failed = [q['name'] for q in todo if q['state'] == 'fail']
+                if ok:
+                    self.st_icon.name, self.st_icon.color = ft.Icons.CHECK_CIRCLE, ft.Colors.PRIMARY
+                    self.st_words = lambda: (t('done'), t('done_took', took=took))
+                elif self.cancel_flag:
+                    self.st_icon.name, self.st_icon.color = ft.Icons.CANCEL_OUTLINED, ft.Colors.ON_SURFACE_VARIANT
+                    self.st_words = lambda what=self.task_name: (t('cancelled'), t('cancelled_detail', what=what))
+                else:
+                    self.st_icon.name, self.st_icon.color = ft.Icons.ERROR_OUTLINE, ft.Colors.ERROR
+                    self.st_words = lambda: (t('failed', what=', '.join(failed)), t('failed_detail'))
+                self.status_set(*self.st_words(), 1.0, '')
+                self.out(f'({took})')
+                self.queue_refresh()
+                self.refresh_ready()
+        self.queue_refresh()
+        threading.Thread(target=run, daemon=True).start()
+
     def make_nsp(self):
         miss = [n for n, k in (('hacBrewPack', 'hacbrewpack'), ('prod.keys', 'keys')) if not os.path.isfile(self.s[k])]
         if not os.path.isfile(os.path.join(self.s['hbloader'], 'source', 'main.c')):
@@ -1518,8 +1905,18 @@ class App:
             return
         work = self.work_dir()
         game_dir = self.game_dir()
-        self.run_task(t('step_nsp'), [(t('step_nsp'), 'proc', (core.nsp_argv(self.s, game_dir, os.path.join(work, 'nsp'), work), None,
-                                                               t('step_nsp')))], on_done=lambda: self.refresh_ready())
+        # asked each time: may the capture button record video in this game (the last answer comes first)
+        dlg = ft.AlertDialog(modal=True, title=ft.Text(t('nsp_video_title')), content=ft.Container(ft.Text(t('nsp_video_text')), width=480))
+
+        def go(video):
+            self.page.close(dlg)
+            self.set('m_nsp_video', video)
+            self.run_task(t('step_nsp'), [(t('step_nsp'), 'proc', (core.nsp_argv(self.s, game_dir, os.path.join(work, 'nsp'), work), None,
+                                                                   t('step_nsp')))], on_done=lambda: self.refresh_ready())
+        yes = ft.FilledButton if self.s.get('m_nsp_video') else ft.TextButton
+        no = ft.TextButton if self.s.get('m_nsp_video') else ft.FilledButton
+        dlg.actions = [no(t('nsp_video_no'), on_click=lambda e: go(False)), yes(t('nsp_video_yes'), on_click=lambda e: go(True))]
+        self.page.open(dlg)
 
     def send_from_game(self):
         self.show('consola')
@@ -1578,7 +1975,201 @@ class App:
                     ft.Container(soft(t('gamelog_desc'), size=12), expand=True)], spacing=12,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER)],
             icon=ft.Icons.BUG_REPORT_OUTLINED)
-        return ft.Column([heading(t('console_title'), t('console_sub')), conn.control, send_card, log_card], spacing=18)
+        return ft.Column([heading(t('console_title'), t('console_sub')), conn.control, send_card, self.build_saves_card(conn), log_card],
+                         spacing=18)
+
+    # the games' save slots on the console (save_slots.py), through the connection chosen above
+    def build_saves_card(self, conn):
+        import save_slots
+        self.sv_conn, self.sv_sel = conn, None
+        if not hasattr(self, 'sv_games'):
+            self.sv_games = []
+        if self.shot and self.shot[0] == 'consola-saves' and not self.sv_games:  # (--screenshot: made-up games)
+            self.sv_games = [{'tid': '0004000000aaaa00', 'name': example_short().replace('_', ' ').title(),
+                              'slots': {n: n in (1, 2, 5) for n in range(1, 10)}},
+                             {'tid': '0004000000bbbb00', 'name': 'Puzzle Quest', 'slots': {n: n == 1 for n in range(1, 10)}}]
+            self.sv_sel = ('0004000000aaaa00', 2)
+        self.sv_list = ft.Column([], spacing=10)
+        self.sv_backups = ft.TextField(label=t('sv_backups'), value=self.s.get('m_save_backups') or save_slots.default_backups(), dense=True,
+                                       expand=True, border_radius=10, text_size=13)
+
+        def set_backups(v):
+            self.sv_backups.value = v
+            self.set('m_save_backups', v)
+            self.update()
+        self.sv_backups.on_blur = lambda e: self.set('m_save_backups', self.sv_backups.value.strip())
+        self.sv_backups.on_submit = self.sv_backups.on_blur
+        self.sv_info = soft(t('sv_choose'))
+        self.sv_target = ft.Dropdown(label=t('sv_copy_to'), dense=True, width=190, text_size=13,
+                                     options=[ft.dropdown.Option(str(n), str(n)) for n in range(1, 10)])
+        self.sv_btns = [ft.FilledTonalButton(t('sv_backup'), icon=ft.Icons.DOWNLOAD_OUTLINED, on_click=lambda e: self.sv_backup()),
+                        ft.FilledTonalButton(t('sv_restore'), icon=ft.Icons.UPLOAD_OUTLINED, on_click=lambda e: self.sv_restore()),
+                        self.sv_target,
+                        ft.FilledTonalButton(t('sv_copy'), icon=ft.Icons.COPY_ALL_OUTLINED, on_click=lambda e: self.sv_copy()),
+                        ft.TextButton(t('sv_delete'), icon=ft.Icons.DELETE_OUTLINE, style=ft.ButtonStyle(color=ft.Colors.ERROR),
+                                      on_click=lambda e: self.sv_delete())]
+        c = card(t('sv_title'), [
+            self.sv_list,
+            ft.Row([self.sv_backups,
+                    ft.IconButton(ft.Icons.FOLDER_OPEN_OUTLINED, tooltip=t('sv_pick'), on_click=lambda e: self.pick_dir(set_backups, t('sv_pick'))),
+                    ft.IconButton(ft.Icons.OPEN_IN_NEW, tooltip=t('sv_open'), on_click=lambda e: self.sv_open_backups())], spacing=4),
+            self.sv_info,
+            ft.Row(self.sv_btns, spacing=10, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            note(t('sv_closed'), ft.Icons.INFO_OUTLINE)],
+            icon=ft.Icons.SAVE_OUTLINED, subtitle=t('sv_sub'),
+            trailing=ft.FilledButton(t('sv_read'), icon=ft.Icons.REFRESH, on_click=lambda e: self.sv_read()))
+        self.sv_draw(update=False)
+        return c
+
+    def sv_game(self, tid):
+        return next((g for g in self.sv_games if g['tid'] == tid), None)
+
+    def sv_draw(self, update=True):
+        rows = []
+        for g in self.sv_games:
+            boxes = []
+            for n in range(1, 10):
+                has, here = g['slots'].get(n), self.sv_sel == (g['tid'], n)
+                boxes.append(ft.Container(
+                    ft.Text(str(n), size=13, weight=ft.FontWeight.W_600, color=ft.Colors.ON_PRIMARY if has else ft.Colors.ON_SURFACE_VARIANT),
+                    width=34, height=34, border_radius=8, alignment=ft.alignment.center,
+                    bgcolor=ft.Colors.PRIMARY if has else SURF,
+                    border=ft.border.all(3 if here else 1, ft.Colors.TERTIARY if here else ft.Colors.OUTLINE_VARIANT),
+                    tooltip=t('sv_has' if has else 'sv_empty', n=n), on_click=lambda e, tid=g['tid'], n=n: self.sv_pick(tid, n)))
+            rows.append(ft.Row([ft.Column([ft.Text(g['name'], size=14, weight=ft.FontWeight.W_500, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
+                                           ft.Text(g['tid'], size=11, font_family=MONO, color=ft.Colors.ON_SURFACE_VARIANT)],
+                                          spacing=0, width=260),
+                                ft.Row(boxes, spacing=6, wrap=True, expand=True)], spacing=12,
+                               vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        self.sv_list.controls = rows or [soft(t('sv_none'))]
+        g = self.sv_game(self.sv_sel[0]) if self.sv_sel else None
+        if g:
+            n = self.sv_sel[1]
+            self.sv_info.value = t('sv_chosen', name=g['name'], n=n, state=t('sv_state_has' if g['slots'].get(n) else 'sv_state_empty'))
+        else:
+            self.sv_sel, self.sv_info.value = None, t('sv_choose')
+        for b in self.sv_btns:
+            b.disabled = not g
+        if update:
+            self.later()
+
+    def sv_pick(self, tid, n):
+        self.sv_sel = (tid, n)
+        self.sv_draw(update=False)
+        self.update()
+
+    def sv_folder(self):
+        import save_slots
+        return (self.sv_backups.value or '').strip() or save_slots.default_backups()
+
+    def sv_open_backups(self):
+        d = self.sv_folder()
+        os.makedirs(d, exist_ok=True)
+        core.open_folder(d)
+
+    def sv_task(self, what, fn, reread=True):
+        """fn(link) on a task, then the slots read again"""
+        import save_slots
+        kind, s = self.sv_conn.kind(), dict(self.s)
+
+        def go(task):
+            link = core.open_link(kind, s)
+            try:
+                fn(link)
+                if reread:
+                    self.sv_games = save_slots.games(link)
+                    self.sv_draw()
+            finally:
+                link.close()
+        self.run_task(what, [(what, 'fn', go)])
+
+    def sv_progress(self, f, i, n):
+        self.status_set(None, f'{f} · {i + 1}/{n}', (i + 1) / max(1, n))
+
+    def sv_read(self):
+        def fn(link):
+            pass
+        self.sv_task(t('sv_reading'), fn)
+
+    def sv_backup(self):
+        import save_slots
+        tid, n = self.sv_sel
+        g = self.sv_game(tid)
+
+        def fn(link):
+            path = save_slots.backup(link, tid, n, self.sv_folder(), g['name'], progress=self.sv_progress)
+            self.out(t('sv_backed', path=path) if path else t('sv_nothing'))
+        self.sv_task(t('sv_backup') + f' · {g["name"]} · {n}', fn, reread=False)
+
+    def sv_restore(self):
+        import save_slots
+        tid, n = self.sv_sel
+        g = self.sv_game(tid)
+
+        def picked(folder):
+            info, ok = save_slots.backup_info(folder)
+            if not ok:
+                self.toast(t('sv_no_save_in'), error=True)
+                return
+
+            def go():
+                def fn(link):
+                    kept = save_slots.restore(link, tid, n, folder, True, self.sv_folder(), g['name'], self.sv_progress)
+                    self.out(t('sv_restored', n=n))
+                    if kept:
+                        self.out(t('sv_kept', path=kept))
+                self.sv_task(t('sv_restore') + f' · {g["name"]} · {n}', fn)
+
+            def replace_then():
+                if g['slots'].get(n):
+                    self.confirm(t('sv_replace_title', n=n), t('sv_replace_text', name=g['name'], n=n, folder=self.sv_folder()), go)
+                else:
+                    go()
+            if info.get('title_id') and info['title_id'] != tid:
+                self.confirm(t('sv_restore'), t('sv_other_game', game=info.get('game', '?'), tid=info['title_id']), replace_then)
+            else:
+                replace_then()
+        self.pick_dir(picked, t('sv_restore_pick'))
+
+    def sv_copy(self):
+        import save_slots
+        tid, a = self.sv_sel
+        g = self.sv_game(tid)
+        b = int(self.sv_target.value or 0)
+        if not b or b == a:
+            self.toast(t('sv_same'), error=True)
+            return
+        if not g['slots'].get(a):
+            self.toast(t('sv_nothing'), error=True)
+            return
+
+        def go():
+            def fn(link):
+                kept = save_slots.copy(link, tid, a, b, True, self.sv_folder(), g['name'], self.sv_progress)
+                self.out(t('sv_copied', a=a, b=b))
+                if kept:
+                    self.out(t('sv_kept', path=kept))
+            self.sv_task(t('sv_copy') + f' · {g["name"]} · {a} → {b}', fn)
+        if g['slots'].get(b):
+            self.confirm(t('sv_replace_title', n=b), t('sv_replace_text', name=g['name'], n=b, folder=self.sv_folder()), go)
+        else:
+            go()
+
+    def sv_delete(self):
+        import save_slots
+        tid, n = self.sv_sel
+        g = self.sv_game(tid)
+        if not g['slots'].get(n):
+            self.toast(t('sv_nothing'), error=True)
+            return
+
+        def go():
+            def fn(link):
+                kept = save_slots.delete(link, tid, n, self.sv_folder(), g['name'], self.sv_progress)
+                self.out(t('sv_deleted', n=n))
+                self.out(t('sv_backed', path=kept))
+            self.sv_task(t('sv_delete') + f' · {g["name"]} · {n}', fn)
+        self.confirm(t('sv_delete_title', n=n), t('sv_delete_text', name=g['name'], n=n, folder=self.sv_folder()), go)
 
     def send(self, folder, kind, sd=None):
         if not folder or not os.path.isdir(folder):
@@ -1778,6 +2369,369 @@ class App:
             return
         argv = [sys.executable, '-u', os.path.join(HERE, 'dk_shaders.py'), 'sync'] + where
         self.run_task(t('sh_sync_title'), [(t('sh_sync'), 'proc', (argv, None, t('sh_sync_title')))])
+
+    # ---------------------------------------------------------------- Layouts: your own screen layouts
+    def ly_all(self):
+        """your layouts: one list for the Layouts section and the Game section's choice"""
+        if not hasattr(self, 'ly'):
+            import layouts
+            self.L = layouts
+            self.ly = example_layouts() if self.shot else layouts.load()
+        return self.ly
+
+    def ly_save(self):
+        if not self.shot:
+            try:
+                self.L.save(self.ly)
+            except OSError as e:
+                self.toast(str(e), error=True)
+        self.ly_game_refresh()
+
+    def ly_now(self):
+        cur = getattr(self, 'ly_cur', None)
+        return self.ly[cur] if cur is not None and 0 <= cur < len(self.ly) else None
+
+    def build_layouts(self):
+        self.ly_all()
+        if not hasattr(self, 'conn_pickers'):
+            self.conn_pickers = []
+        conn = ConnectionPicker(self)
+        self.conn_pickers.append(conn)
+        self.ly_cur = 0 if self.ly else None
+        self.ly_sel = 0
+        self.ly_keep = True
+        self.ly_drag = None
+        self.ly_ctrls = []
+        self.ly_canvas = ft.Stack([], width=LY_W, height=LY_H)
+        frame = ft.Container(self.ly_canvas, width=LY_W, height=LY_H, bgcolor='#101418', border_radius=8,
+                             border=ft.border.all(2, ft.Colors.OUTLINE), clip_behavior=ft.ClipBehavior.HARD_EDGE)
+        self.ly_list = ft.Column([], spacing=4)
+        self.ly_name = ft.TextField(label=t('ly_name'), dense=True, width=280, border_radius=10, text_size=13, max_length=24,
+                                    on_blur=lambda e: self.ly_rename(e.control.value), on_submit=lambda e: self.ly_rename(e.control.value))
+        self.ly_f = {k: ft.TextField(label=lab, dense=True, width=92, border_radius=10, text_size=13, text_style=ft.TextStyle(font_family=MONO),
+                                     on_blur=lambda e, k=k: self.ly_field(k, e.control.value),
+                                     on_submit=lambda e, k=k: self.ly_field(k, e.control.value))
+                     for k, lab in (('x', 'X'), ('y', 'Y'), ('w', t('ly_w')), ('h', t('ly_h')))}
+        self.ly_which = ft.Text('', size=13, weight=ft.FontWeight.W_600, width=150)
+        self.ly_warn = ft.Container(note(t('ly_many'), ft.Icons.WARNING_AMBER_ROUNDED, ft.Colors.ON_TERTIARY_CONTAINER), padding=12, border_radius=12,
+                                    bgcolor=ft.Colors.TERTIARY_CONTAINER, visible=False)
+        self.ly_full = ft.Container(note(t('ly_full', n=self.L.MAX_SENT), ft.Icons.WARNING_AMBER_ROUNDED, ft.Colors.ERROR), visible=False)
+
+        def tool(label, icon, fn, color=None):
+            return ft.OutlinedButton(label, icon=icon, icon_color=color, on_click=lambda e: fn(),
+                                     style=ft.ButtonStyle(padding=ft.padding.symmetric(8, 12)))
+        add_row = ft.Row([tool(t('ly_add_top'), ft.Icons.ADD_BOX, lambda: self.ly_add('top'), LY_TOP),
+                          tool(t('ly_add_bottom'), ft.Icons.ADD_BOX, lambda: self.ly_add('bottom'), LY_BOTTOM),
+                          tool(t('ly_remove'), ft.Icons.DELETE_OUTLINE, self.ly_remove),
+                          tool(t('ly_front'), ft.Icons.FLIP_TO_FRONT, self.ly_front)], spacing=8, wrap=True)
+        place_row = ft.Row([tool(t('ly_row'), ft.Icons.VIEW_COLUMN_OUTLINED, lambda: self.ly_arrange('row')),
+                            tool(t('ly_column'), ft.Icons.TABLE_ROWS_OUTLINED, lambda: self.ly_arrange('column')),
+                            tool(t('ly_grid'), ft.Icons.GRID_VIEW, lambda: self.ly_arrange('grid')),
+                            tool(t('ly_center_h'), ft.Icons.ALIGN_HORIZONTAL_CENTER, lambda: self.ly_center(True, False)),
+                            tool(t('ly_center_v'), ft.Icons.ALIGN_VERTICAL_CENTER, lambda: self.ly_center(False, True)),
+                            tool(t('ly_largest'), ft.Icons.FIT_SCREEN, self.ly_largest)], spacing=8, wrap=True)
+        fields = ft.Row([self.ly_which, self.ly_f['x'], self.ly_f['y'], self.ly_f['w'], self.ly_f['h'],
+                         ft.Switch(label=t('ly_keep'), value=True, on_change=lambda e: setattr(self, 'ly_keep', e.control.value))],
+                        spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        legend = ft.Row([chip(t('ly_top') + ' 400×240', ft.Icons.SQUARE_ROUNDED, '#FFFFFF', LY_TOP),
+                         chip(t('ly_bottom') + ' 320×240', ft.Icons.SQUARE_ROUNDED, '#1A1205', LY_BOTTOM),
+                         soft(t('ly_canvas_note'), size=12)], spacing=10, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        self.ly_editor = ft.Column([ft.Row([self.ly_name], spacing=12), legend, add_row, place_row,
+                                    ft.Row([frame], scroll=ft.ScrollMode.AUTO), fields, self.ly_warn], spacing=12)
+        mine = card(t('ly_mine'), [self.ly_list, self.ly_full,
+                                   ft.Row([ft.FilledTonalButton(t('ly_new'), icon=ft.Icons.ADD, on_click=lambda e: self.ly_new()),
+                                           ft.OutlinedButton(t('ly_copy'), icon=ft.Icons.CONTENT_COPY, on_click=lambda e: self.ly_new(True))],
+                                          spacing=10, wrap=True),
+                                   soft(t('ly_base', names=', '.join(self.L.BUILT_IN)), size=12)],
+                    icon=ft.Icons.DASHBOARD_OUTLINED, subtitle=t('ly_mine_desc'))
+        edit = card(t('ly_edit'), [self.ly_editor], icon=ft.Icons.OPEN_WITH, subtitle=t('ly_edit_desc'))
+        send = card(t('ly_send_title'), [conn.control,
+                                         ft.Row([ft.Container(expand=True),
+                                                 ft.FilledButton(t('ly_send'), icon=ft.Icons.SEND, on_click=lambda e: self.ly_send(conn))])],
+                    icon=ft.Icons.SEND_TO_MOBILE_OUTLINED, subtitle=t('ly_send_desc'))
+        self.ly_draw(update=False)
+        if self.shot and self.shot[0] == 'layouts-editor':  # (an extra picture: the editor, which is below the first screenful)
+            self.ly_cur, self.ly_sel = 2, 1
+            self.ly_draw(update=False)
+            return ft.Column([edit, send], spacing=18)
+        return ft.Column([heading(t('ly_title'), t('ly_sub')), mine, edit, send], spacing=18)
+
+    def ly_screen(self, idx, it):
+        top = it['screen'] == 'top'
+        sel = idx == self.ly_sel
+        label = ft.Text(self.ly_label(it), size=12, color='#FFFFFF' if top else '#1A1205', weight=ft.FontWeight.W_600,
+                        text_align=ft.TextAlign.CENTER)
+        handle = ft.GestureDetector(
+            ft.Container(ft.Icon(ft.Icons.OPEN_IN_FULL, size=12, color='#FFFFFF'), width=22, height=22, border_radius=6,
+                         bgcolor=ft.Colors.with_opacity(0.6, '#000000'), alignment=ft.alignment.center, tooltip=t('ly_resize')),
+            right=2, bottom=2, mouse_cursor=ft.MouseCursor.RESIZE_UP_LEFT_DOWN_RIGHT, drag_interval=20,
+            on_pan_start=lambda e: self.ly_grab(idx), on_pan_update=lambda e: self.ly_resize(idx, e), on_pan_end=lambda e: self.ly_drop())
+        body = ft.Container(ft.Stack([ft.Container(label, alignment=ft.alignment.center), handle]),
+                            bgcolor=ft.Colors.with_opacity(0.85, LY_TOP if top else LY_BOTTOM), border_radius=3,
+                            border=ft.border.all(3 if sel else 1, '#FFFFFF' if sel else ft.Colors.with_opacity(0.45, '#FFFFFF')))
+        g = ft.GestureDetector(body, left=it['x'] * LY_K, top=it['y'] * LY_K, width=it['w'] * LY_K, height=it['h'] * LY_K,
+                               mouse_cursor=ft.MouseCursor.MOVE, drag_interval=20, on_tap=lambda e: self.ly_pick(idx),
+                               on_pan_start=lambda e: self.ly_grab(idx), on_pan_update=lambda e: self.ly_move(idx, e),
+                               on_pan_end=lambda e: self.ly_drop())
+        self.ly_ctrls.append((g, body, label))
+        return g
+
+    def ly_label(self, it):
+        return f"{t('ly_top') if it['screen'] == 'top' else t('ly_bottom')}\n{it['w']}×{it['h']}"
+
+    def ly_draw(self, update=True):
+        lay = self.ly_now()
+        self.ly_ctrls = []
+        line = ft.Colors.with_opacity(0.16, '#FFFFFF')
+        kids = [ft.Container(left=LY_W / 2, top=0, width=1, height=LY_H, bgcolor=line),
+                ft.Container(left=0, top=LY_H / 2, width=LY_W, height=1, bgcolor=line)]
+        if lay:
+            n = len(lay['screens'])
+            self.ly_sel = max(0, min(self.ly_sel, n - 1)) if n else -1
+            kids += [self.ly_screen(i, it) for i, it in enumerate(lay['screens'])]
+            if not n:
+                kids.append(ft.Container(ft.Text(t('ly_no_screens'), size=13, color='#B0B8C0'), left=0, top=0, width=LY_W, height=LY_H,
+                                         alignment=ft.alignment.center))
+            self.ly_name.value = lay['name']
+        self.ly_canvas.controls = kids
+        self.ly_editor.visible = lay is not None
+        self.ly_warn.visible = bool(lay) and len(lay['screens']) >= 3
+        rows = []
+        for i, l in enumerate(self.ly):
+            on = i == self.ly_cur
+            tops = sum(1 for s in l['screens'] if s['screen'] == 'top')
+            rows.append(ft.Container(ft.Row([
+                ft.Checkbox(value=l['send'], tooltip=t('ly_send_tip'), on_change=lambda e, l=l: self.ly_mark(l, e.control.value)),
+                ft.Text(l['name'], size=14, weight=ft.FontWeight.W_600 if on else ft.FontWeight.W_400, expand=True),
+                soft(t('ly_counts', top=tops, bottom=len(l['screens']) - tops), size=12),
+                ft.IconButton(ft.Icons.DELETE_OUTLINE, tooltip=t('ly_delete'), on_click=lambda e, i=i: self.ly_delete(i))],
+                spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                padding=ft.padding.symmetric(2, 8), border_radius=10, ink=True, on_click=lambda e, i=i: self.ly_open(i),
+                bgcolor=ft.Colors.SECONDARY_CONTAINER if on else None))
+        self.ly_list.controls = rows or [soft(t('ly_none'), size=13)]
+        self.ly_full.visible = sum(1 for l in self.ly if l['send'] and l['screens']) > self.L.MAX_SENT
+        self.ly_fields_fill()
+        if update:
+            self.update()
+
+    def ly_item(self):
+        lay = self.ly_now()
+        return lay['screens'][self.ly_sel] if lay and 0 <= self.ly_sel < len(lay['screens']) else None
+
+    def ly_fields_fill(self):
+        it = self.ly_item()
+        for k, f in self.ly_f.items():
+            f.value = str(it[k]) if it else ''
+            f.disabled = it is None
+        self.ly_which.value = (t('ly_top') if it['screen'] == 'top' else t('ly_bottom')) + f' #{self.ly_sel + 1}' if it else t('ly_pick')
+        self.ly_which.color = (LY_TOP if it['screen'] == 'top' else LY_BOTTOM) if it else None
+
+    def ly_place(self, idx):
+        """one screen's rectangle and numbers on the page again, without building the rest (while it is dragged)"""
+        it = self.ly_now()['screens'][idx]
+        g, _body, label = self.ly_ctrls[idx]
+        g.left, g.top, g.width, g.height = it['x'] * LY_K, it['y'] * LY_K, it['w'] * LY_K, it['h'] * LY_K
+        label.value = self.ly_label(it)
+        self.ly_fields_fill()
+        self.update()
+
+    def ly_pick(self, idx):
+        if idx == self.ly_sel:
+            return
+        self.ly_sel = idx
+        for i, (_g, body, _l) in enumerate(self.ly_ctrls):
+            body.border = ft.border.all(3 if i == idx else 1, '#FFFFFF' if i == idx else ft.Colors.with_opacity(0.45, '#FFFFFF'))
+        self.ly_fields_fill()
+        self.update()
+
+    def ly_grab(self, idx):
+        self.ly_pick(idx)
+        it = self.ly_now()['screens'][idx]
+        self.ly_drag = {k: float(it[k]) for k in 'xywh'}  # (the pointer's own path: what is shown is this, snapped and fitted)
+
+    def ly_move(self, idx, e):
+        d, lay = self.ly_drag, self.ly_now()
+        if not d or not lay:
+            return
+        d['x'] += e.delta_x / LY_K
+        d['y'] += e.delta_y / LY_K
+        it = lay['screens'][idx]
+        c = dict(it, x=d['x'], y=d['y'])
+        self.L.snap(c, [o for i, o in enumerate(lay['screens']) if i != idx])
+        it.update(self.L.fit(c, keep=False))
+        self.ly_place(idx)
+
+    def ly_resize(self, idx, e):
+        d, lay = self.ly_drag, self.ly_now()
+        if not d or not lay:
+            return
+        L = self.L
+        d['w'] += e.delta_x / LY_K
+        d['h'] += e.delta_y / LY_K
+        it = lay['screens'][idx]
+        c = dict(it, w=d['w'], h=d['h'])
+        L.snap(c, [o for i, o in enumerate(lay['screens']) if i != idx], moving=False)
+        c['w'] = min(c['w'], L.W - it['x'])  # (the corner stays where it is: the screen grows down and to the right only)
+        c['h'] = min(c['h'], L.H - it['y'])
+        if self.ly_keep and L.height_for(it['screen'], c['w']) > L.H - it['y']:
+            c['w'] = L.width_for(it['screen'], L.H - it['y'])
+        it.update(L.fit(c, keep=self.ly_keep))
+        self.ly_place(idx)
+
+    def ly_drop(self):
+        self.ly_drag = None
+        self.ly_save()
+
+    def ly_field(self, key, value):
+        it = self.ly_item()
+        if not it:
+            return
+        try:
+            v = int(float(value))
+        except ValueError:
+            self.ly_fields_fill()
+            self.update()
+            return
+        if v == it[key]:
+            return
+        it[key] = v
+        if key == 'h' and self.ly_keep:
+            it['w'] = self.L.width_for(it['screen'], v)
+        self.L.fit(it, keep=self.ly_keep)
+        self.ly_save()
+        self.ly_draw()
+
+    def ly_free_name(self):
+        taken = {l['name'].lower() for l in self.ly} | {n.lower() for n in self.L.BUILT_IN}
+        return next(f'Layout {n}' for n in range(1, 200) if f'layout {n}' not in taken)
+
+    def ly_new(self, copy=False):
+        L, cur = self.L, self.ly_now()
+        if copy and cur:
+            lay = {'name': L.clean_name(cur['name'][:19] + ' copy'), 'send': True, 'screens': [dict(s) for s in cur['screens']]}
+        else:
+            lay = {'name': self.ly_free_name(), 'send': True, 'screens': L.arrange([L.new_screen('top'), L.new_screen('bottom')], 'row')}
+        self.ly.append(lay)
+        self.ly_cur, self.ly_sel = len(self.ly) - 1, 0
+        self.ly_save()
+        self.ly_draw()
+
+    def ly_open(self, i):
+        self.ly_cur, self.ly_sel = i, 0
+        self.ly_draw()
+
+    def ly_delete(self, i):
+        del self.ly[i]
+        self.ly_cur = min(self.ly_cur or 0, len(self.ly) - 1) if self.ly else None
+        self.ly_sel = 0
+        self.ly_save()
+        self.ly_draw()
+
+    def ly_mark(self, lay, on):
+        lay['send'] = bool(on)
+        self.ly_save()
+        self.ly_full.visible = sum(1 for l in self.ly if l['send'] and l['screens']) > self.L.MAX_SENT
+        self.update()
+
+    def ly_rename(self, value):
+        lay = self.ly_now()
+        if not lay or value == lay['name']:
+            return
+        lay['name'] = self.L.clean_name(value)
+        self.ly_save()
+        self.ly_draw()
+
+    def ly_add(self, screen):
+        lay = self.ly_now()
+        if not lay:
+            return
+        if len(lay['screens']) >= self.L.MAX_SCREENS:
+            self.toast(t('ly_max_screens', n=self.L.MAX_SCREENS), error=True)
+            return
+        lay['screens'].append(self.L.new_screen(screen, lay['screens']))
+        self.ly_sel = len(lay['screens']) - 1
+        self.ly_save()
+        self.ly_draw()
+
+    def ly_remove(self):
+        lay = self.ly_now()
+        if lay and self.ly_item():
+            del lay['screens'][self.ly_sel]
+            self.ly_save()
+            self.ly_draw()
+
+    def ly_front(self):
+        lay, it = self.ly_now(), self.ly_item()
+        if it:
+            lay['screens'].remove(it)
+            lay['screens'].append(it)
+            self.ly_sel = len(lay['screens']) - 1
+            self.ly_save()
+            self.ly_draw()
+
+    def ly_arrange(self, how):
+        lay = self.ly_now()
+        if lay and lay['screens']:
+            self.L.arrange(lay['screens'], how)
+            self.ly_save()
+            self.ly_draw()
+
+    def ly_center(self, across, down):
+        it = self.ly_item()
+        if it:
+            self.L.center(it, across, down)
+            self.ly_save()
+            self.ly_draw()
+
+    def ly_largest(self):
+        it = self.ly_item()
+        if it:
+            it['w'], it['h'] = self.L.W, self.L.H
+            self.L.center(self.L.fit(it, keep=True))
+            self.ly_save()
+            self.ly_draw()
+
+    def ly_send(self, conn):
+        """layouts.txt into every game the console has, with no build"""
+        kind = conn.kind()
+        games = self.s.get('m_games') or os.path.join(core.ROOT, 'games')
+        lays = [dict(l) for l in self.ly]
+        sent = []
+
+        def go(_task):
+            link = core.open_link(kind, self.s)
+            try:
+                names = sorted(n for n in os.listdir(games) if os.path.isfile(os.path.join(games, n, 'exheader.bin'))) if os.path.isdir(games) else []
+                on = self.L.games_on(link, names)
+                if not on:
+                    raise RuntimeError(t('ly_send_none'))
+                sent.append(self.L.send(link, on, lays, log=lambda s: self.out(s + '\n')))
+            finally:
+                link.close()
+        self.run_task(t('ly_send_task'), [(t('ly_send_task'), 'fn', go)],
+                      on_done=lambda: self.toast(t('ly_send_done', n=sent[0] if sent else 0, m=len(self.L.sent(lays)))))
+
+    def build_ly_game_card(self):
+        """the Game section's part: which of your layouts go with what is built"""
+        self.ly_game_box = ft.Row([], spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        self.ly_game_refresh()
+        return card(t('ly_game_title'), [self.ly_game_box], icon=ft.Icons.DASHBOARD_OUTLINED, subtitle=t('ly_game_desc'),
+                    trailing=ft.TextButton(t('ly_game_edit'), icon=ft.Icons.EDIT_OUTLINED, on_click=lambda e: self.show('layouts')))
+
+    def ly_game_refresh(self):
+        if not hasattr(self, 'ly_game_box'):
+            return
+        lays = self.ly_all()
+        self.ly_game_box.controls = [ft.Chip(label=ft.Text(l['name'], size=13), selected=l['send'], show_checkmark=True,
+                                             on_select=lambda e, l=l: self.ly_game_mark(l, e.control.selected))
+                                     for l in lays if l['screens']] or [soft(t('ly_game_none'), size=13)]
+
+    def ly_game_mark(self, lay, on):
+        lay['send'] = bool(on)
+        self.ly_save()
+        if 'layouts' in self.sections:
+            self.ly_draw(update=False)
+        self.update()
 
     # ---------------------------------------------------------------- 4. Texturas
     def build_textures(self):
@@ -2249,6 +3203,16 @@ def example_requirements():
 
 def example_drives():
     return [('I:\\', 'SWITCH SD')]
+
+
+def example_layouts():
+    return [{'name': core.tr('Stacked', 'Apiladas'), 'send': True,
+             'screens': [{'screen': 'top', 'x': 240, 'y': 0, 'w': 800, 'h': 480}, {'screen': 'bottom', 'x': 480, 'y': 480, 'w': 320, 'h': 240}]},
+            {'name': core.tr('Map on the left', 'Mapa a la izquierda'), 'send': True,
+             'screens': [{'screen': 'bottom', 'x': 0, 'y': 204, 'w': 416, 'h': 312}, {'screen': 'top', 'x': 416, 'y': 100, 'w': 864, 'h': 518}]},
+            {'name': core.tr('Two players', 'Dos jugadores'), 'send': False,
+             'screens': [{'screen': 'top', 'x': 0, 'y': 0, 'w': 640, 'h': 384}, {'screen': 'top', 'x': 640, 'y': 0, 'w': 640, 'h': 384},
+                         {'screen': 'bottom', 'x': 416, 'y': 384, 'w': 448, 'h': 336}]}]
 
 
 def example_known():

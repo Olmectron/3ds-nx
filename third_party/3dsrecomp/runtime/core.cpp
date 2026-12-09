@@ -6,6 +6,7 @@
 #elif defined(__SWITCH__)
 #include <malloc.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #else
 #include <sys/mman.h>
 #include <dlfcn.h>
@@ -110,19 +111,136 @@ void rt_log(const char *fmt, ...) {
     if (g_log_each_line) rt_log_sync();
 }
 #else
+#ifdef __SWITCH__
+// On the Switch a line only goes into memory here; a thread of its own takes the lines to the card every 100 ms. Each line used to be
+// written and flushed by the thread that logged it, under one lock every thread shares, with an fsync every 250 ms: while the game read
+// its files the card took 100 to 150 ms a line, and the GPU thread, logging two lines for each new shader as game K entered an area,
+// presented 1 to 7 frames a second with the CPU at 1785 MHz (console, 2026-12-08). rt_log_sync (closing, a FATAL, exit) takes what is
+// queued to the card at once.
+extern "C" u32 svcSetThreadPriority(u32 handle, u32 priority);  // (libnx; its header isn't included in the runtime)
+static std::mutex log_q_mutex;
+static std::string log_q;
+static u64 log_lost;
+static constexpr size_t LOG_Q_MAX = 4u << 20;
+static bool log_dirty;  // written since the last fsync
+
+// the queued lines to the file (log_mutex held); fsync at most every 250 ms, or now with sync
+static void log_drain(bool sync) {
+    std::string s;
+    u64 lost;
+    {
+        std::lock_guard<std::mutex> q(log_q_mutex);
+        s.swap(log_q);
+        lost = log_lost;
+        log_lost = 0;
+    }
+    if (!log_file) return;
+    if (lost)
+        fprintf(log_file, "%6llu [log] %llu bytes of lines lost: the card took them slower than they came\n", (unsigned long long)g_frame,
+                (unsigned long long)lost);
+    if (!s.empty() || lost) {
+        fwrite(s.data(), 1, s.size(), log_file);
+        fflush(log_file);
+        log_dirty = true;
+    }
+    // libnx commits a file's writes to the card only on fsync or close: a game closed from HOME kept none
+    static auto last_sync = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    const auto now = std::chrono::steady_clock::now();
+    if (log_dirty && (sync || now - last_sync >= std::chrono::milliseconds(250))) {
+        fsync(fileno(log_file));
+        last_sync = now;
+        log_dirty = false;
+    }
+}
+
+// The log's level (rt.h's rt_log_set_level; the in-game menu's Advanced, per game, 2026-12-08). Normal leaves out the lines that repeat
+// while the game plays, chosen by the start of their format so they cost no formatting: game K's log of 18 minutes was 5571 lines, 600 KB,
+// and 3536 were [gl] lines, 1334 of them one per shader compiled and 1090 ten summaries every 10 s; then [watch] 1207, [lock] 199, [gl
+// test] 150. Crashes only keeps the last 256 KB of lines in memory (log_ring), written with a crash, a FATAL or a freeze (rt_log_crash).
+static std::atomic<int> log_level{LOG_NORMAL};
+static constexpr size_t LOG_RING_SIZE = 256u << 10;
+static char *log_ring;  // (allocated at the first line kept there)
+static size_t log_ring_at;
+static bool log_ring_full;
+static const char *const k_log_repeating[] = {
+    "[gl] compiling ", "[gl] the fragment shader ", "[gl] the vertex shader ", "[gl] uber shader", "[gl] time in the last",
+    "[gl] textures per draw", "[gl] textures deleted", "[gl] texture copies", "[gl] targets brought", "[gl] shaders: ",
+    "[gl] shader wait:", "[gl] render targets:", "[gl] of that third", "[gl] lighting tables", "[gl] fills also", "[gl test]",
+    "[lock]", "[dk] compiled here", "[dk] last ",
+};
+static bool log_repeating(const char *fmt) {
+    if (fmt[0] != '[') return false;
+    for (const char *p : k_log_repeating)
+        if (!strncmp(fmt, p, strlen(p))) return true;
+    return false;
+}
+// a line into the ring (log_q_mutex held)
+static void ring_put(const char *s, size_t n) {
+    if (!log_ring && !(log_ring = (char *)malloc(LOG_RING_SIZE))) return;
+    for (size_t i = 0; i < n; i++) {
+        log_ring[log_ring_at++] = s[i];
+        if (log_ring_at == LOG_RING_SIZE) log_ring_at = 0, log_ring_full = true;
+    }
+}
+// the ring's lines into the queue, oldest first, from the first whole line (log_q_mutex held); the ring empty after
+static void ring_to_queue(const char *why) {
+    if (!log_ring || (!log_ring_at && !log_ring_full)) return;
+    char head[160];
+    snprintf(head, sizeof head, "%6llu [log] crashes-only log: the last lines kept in memory, written for %s\n", (unsigned long long)g_frame, why);
+    log_q += head;
+    std::string s;
+    if (log_ring_full) s.append(log_ring + log_ring_at, LOG_RING_SIZE - log_ring_at);
+    s.append(log_ring, log_ring_at);
+    size_t from = 0;
+    if (log_ring_full) {
+        const size_t nl = s.find('\n');
+        from = nl == std::string::npos ? s.size() : nl + 1;
+    }
+    log_q.append(s, from, std::string::npos);
+    log_q += "------ [log] (end of the lines kept in memory)\n";
+    log_ring_at = 0, log_ring_full = false;
+}
+
+static void *log_writer(void *) {
+    svcSetThreadPriority(0xFFFF8000u, 0x3B);  // (the current thread) below the game's and the GPU's threads
+    for (;;) {
+        usleep(100000);
+        std::lock_guard<std::mutex> lk(log_mutex);
+        log_drain(false);
+    }
+    return nullptr;
+}
+#endif
+
 void rt_log_open(const std::string &path) {
     std::lock_guard<std::mutex> lk(log_mutex);
     remove((path + ".prev").c_str());  // rename onto an existing file fails on the Switch (and on Windows): the last run's log was lost
     rename(path.c_str(), (path + ".prev").c_str());
     log_file = fopen(path.c_str(), "w");
     log_path = path;
+#ifdef __SWITCH__
+    static bool writer;
+    if (!writer) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 64 << 10);
+        pthread_t t;
+        writer = pthread_create(&t, &attr, log_writer, nullptr) == 0;
+        if (writer) pthread_detach(t);
+        pthread_attr_destroy(&attr);
+    }
+#endif
 }
 
 void rt_log_sync() {
     std::lock_guard<std::mutex> lk(log_mutex);
     if (!log_file) return;
+#ifdef __SWITCH__
+    log_drain(true);
+#else
     fclose(log_file);
     log_file = fopen(log_path.c_str(), "a");
+#endif
 }
 
 // The log as it is now, for a reader while the game runs (the Switch's file server): the card won't open a file a second time while
@@ -130,6 +248,9 @@ void rt_log_sync() {
 bool rt_log_read_whole(const std::string &path, std::string &out) {
     std::lock_guard<std::mutex> lk(log_mutex);
     if (path != log_path || !log_file) return false;
+#ifdef __SWITCH__
+    log_drain(false);
+#endif
     fclose(log_file);
     out.clear();
     if (FILE *f = fopen(log_path.c_str(), "rb")) {
@@ -141,7 +262,55 @@ bool rt_log_read_whole(const std::string &path, std::string &out) {
     return true;
 }
 
+#ifdef __SWITCH__
+void rt_log_set_level(int level) {
+    level = std::clamp(level, (int)LOG_CRASHES, (int)LOG_DETAILED);
+    const int was = log_level.exchange(level);
+    if (was == level) return;
+    std::lock_guard<std::mutex> q(log_q_mutex);
+    if (was == LOG_CRASHES) ring_to_queue("the change to another level");  // (what was kept, not lost)
+    static const char *const k_name[] = {"crashes only", "normal", "detailed"};
+    char b[96];
+    snprintf(b, sizeof b, "%6llu [log] level: %s\n", (unsigned long long)g_frame, k_name[level]);
+    log_q += b;
+}
+int rt_log_level() { return log_level.load(std::memory_order_relaxed); }
+void rt_log_crash(const char *why) {
+    {
+        std::lock_guard<std::mutex> q(log_q_mutex);
+        ring_to_queue(why);
+    }
+    rt_log_sync();
+}
+#else
+void rt_log_set_level(int) {}
+int rt_log_level() { return LOG_DETAILED; }
+void rt_log_crash(const char *) {}
+#endif
+
 void rt_log(const char *fmt, ...) {
+#ifdef __SWITCH__
+    {
+        const int level = log_level.load(std::memory_order_relaxed);
+        if (level == LOG_NORMAL && log_repeating(fmt)) return;
+        char msg[2048];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(msg, sizeof msg, fmt, ap);
+        va_end(ap);
+        char line[2080];
+        const int n = snprintf(line, sizeof line, "%6llu %s", (unsigned long long)g_frame, msg);
+        const size_t len = std::min<size_t>((size_t)std::max(n, 0), sizeof line - 1);
+        {
+            std::lock_guard<std::mutex> q(log_q_mutex);
+            if (level == LOG_CRASHES) ring_put(line, len);
+            else if (log_q.size() + len <= LOG_Q_MAX) log_q.append(line, len);  // (before rt_log_open too: the first drain writes them)
+            else log_lost += len;
+        }
+        if (level != LOG_CRASHES) fwrite(line, 1, len, stderr);  // (nxlink, when it's on)
+        return;
+    }
+#endif
     std::lock_guard<std::mutex> lk(log_mutex);
     char msg[2048];
     va_list ap;
@@ -185,6 +354,13 @@ void rt_fatal(const char *fmt, ...) {
 #else
     {
         std::lock_guard<std::mutex> lk(log_mutex);
+#ifdef __SWITCH__
+        {
+            std::lock_guard<std::mutex> q(log_q_mutex);
+            ring_to_queue("a FATAL");  // (crashes only: the lines kept in memory)
+        }
+        log_drain(false);  // (the lines before it first)
+#endif
         fprintf(stderr, "FATAL: %s", msg);
         fflush(stderr);
         if (log_file) {
@@ -419,6 +595,24 @@ static bool lazy_compile(u32 addr) {
 #endif
 }
 
+// The last jumps this thread made through rt_dispatch, printed when one of them finds no code: a jump to 0 says only where the last
+// call was made (lr), not which function loaded 0 into pc nor which dispatch loop ran it. game Z1 with the single-screen mod stopped
+// on "jump to 00000000 (lr=0031bb90)" after 200 frames, and the function that returned to 0 could only be guessed (2026-12-08).
+// `from` is the host address rt_dispatch was called from: with rt_dispatch's own address, printed first, the linker's map names the
+// generated function whose loop made the jump. `entry` is not 0 when the jump resumed a function at one of its return points.
+constexpr int kDispatchLog = 24;
+static thread_local struct { u32 pc, lr, sp, r0, entry; void *from; } dispatch_log[kDispatchLog];
+static thread_local u32 dispatch_log_n;
+
+static void dispatch_log_print() {
+    LOG("[dispatch] last jumps of this thread, oldest first (rt_dispatch is at %p)\n", (void *)&rt_dispatch);
+    const u32 n = dispatch_log_n < (u32)kDispatchLog ? dispatch_log_n : (u32)kDispatchLog;
+    for (u32 i = dispatch_log_n - n; i != dispatch_log_n; i++) {
+        const auto &d = dispatch_log[i % kDispatchLog];
+        LOG("[dispatch] #%u pc=%08x entry=%u lr=%08x sp=%08x r0=%08x from=%p\n", i, d.pc, d.entry, d.lr, d.sp, d.r0, d.from);
+    }
+}
+
 static const GuestEntry *dispatch_miss(CPU *c) {
     u32 addr = c->pc;
     if (auto e = lazy_lookup(addr)) return e;
@@ -431,6 +625,7 @@ static const GuestEntry *dispatch_miss(CPU *c) {
         }
     }
     LOG("[lazy] no code at %08x (lr=%08x)\n", addr, c->r[14]);
+    dispatch_log_print();
     if (addr < mem::CODE_BASE)  // a null (or near-null) function pointer: nothing to recompile
         FATAL("jump to %08x (lr=%08x sp=%08x r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x)\n", addr, c->r[14], c->r[13],
               c->r[0], c->r[1], c->r[2], c->r[3], c->r[4]);
@@ -440,6 +635,30 @@ static const GuestEntry *dispatch_miss(CPU *c) {
     FATAL("no recompiled code at 0x%08x (lr=%08x sp=%08x r0-r12 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x); added to %s\n",
           addr, c->r[14], c->r[13], c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7], c->r[8], c->r[9], c->r[10], c->r[11], c->r[12],
           own.c_str());
+}
+
+// gen.py's RECOMP_PROBE: the generated code calls this at each instruction asked for. Its registers go to the log the first time at
+// each place and then whenever r0-r7 differ from the last line there (12 lines a place at most), and a line at each power of two of
+// the count: a branch first taken, or taken with other values, shows when it happens (any thread; 1024 places at most)
+extern "C" void rt_probe(CPU *c, u32 addr) {
+    static std::mutex m;
+    static u32 where[1024], count[1024], lines[1024], last[1024][8], places;
+    std::lock_guard<std::mutex> lk(m);
+    u32 k = 0;
+    while (k < places && where[k] != addr) k++;
+    if (k == places) {
+        if (places == 1024) return;
+        where[places++] = addr;
+    }
+    const u32 n = ++count[k];
+    if (lines[k] < 12 && (n == 1 || memcmp(last[k], c->r, sizeof last[k]))) {
+        memcpy(last[k], c->r, sizeof last[k]);
+        lines[k]++;
+        LOG("[probe] %08x #%u r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x lr=%08x\n", addr, n, c->r[0], c->r[1],
+            c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7], c->r[14]);
+    } else if ((n & (n - 1)) == 0 && n >= 64) {
+        LOG("[probe] %08x reached %u times\n", addr, n);
+    }
 }
 
 static int trace_left = -1;
@@ -550,6 +769,10 @@ extern "C" void rt_dispatch(CPU *c, u32) {
             if (c->pc == hooks[i].addr) hooks[i].fn(c);
     if (__builtin_expect(c->pc == CALL_RETURN, 0)) return;  // (an indirect return from rt_guest_call's function)
     const GuestEntry *e = lookup_cached(c->pc);
+    {
+        auto &d = dispatch_log[dispatch_log_n++ % kDispatchLog];
+        d = {c->pc, c->r[14], c->r[13], c->r[0], e ? e->entry : 0, __builtin_return_address(0)};
+    }
     if (__builtin_expect(!e, 0)) {
         if (c->pc == EXIT_MAGIC) return;
         e = dispatch_miss(c);

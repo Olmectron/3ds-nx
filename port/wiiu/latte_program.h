@@ -1,7 +1,7 @@
 // A program from the console's own shader compiler, made fit for a real GPU: shader_compile.cpp runs every one through fit_program.
 // CafeGLSL 1.0, which the console runs, writes two things that 0.2 never does. 0.2 is the PC's: it compiles every shader a build ships, and
 // consoles have drawn with its programs since the first port. An emulator takes both, so Cemu showed nothing, while testers' consoles drew
-// scrambled what the vertex shaders compiled there shaded, and right what the build had shipped (3D Land, New Leaf, game P, 2026-11-12).
+// scrambled what the vertex shaders compiled there shaded, and right what the build had shipped (game M1, game A, game P, 2026-11-12).
 //   - A uniform read by a computed index (a bone's matrix) is a fetch from the uniform block's buffer, and 1.0 sets the fetch's
 //     USE_CONST_FIELDS: the format of the data then comes from the buffer and not from the instruction, which says four floats. GX2 gives
 //     a uniform block's buffer no format. With the bit cleared the instruction is field for field what 0.2 writes.
@@ -15,7 +15,7 @@
 //     This one is for Cemu: a console needs it no more than it minds it.
 // Which of the first two a console minds isn't known. Every vertex program 1.0 makes for a game has the second and all that index a uniform the
 // first; pixel programs, which consoles have drawn right from 1.0, almost never have the first, and their 123 is inside their 200. They are
-// the only two differences that comparing both compilers' programs for all 632 of 3D Land's shaders found among the rules a GPU holds a
+// the only two differences that comparing both compilers' programs for all 632 of game M1's shaders found among the rules a GPU holds a
 // program to and an emulator doesn't (tools/gsh_rules.py checks those). No console has run this yet.
 // Nothing of the console's here, so a PC can run it: tools/test_latte_program.cpp.
 #pragma once

@@ -51,7 +51,7 @@ WHICH GAMES WORK
   Either badge shows when your dump is the same edition that was tested. They were tested without updates.
 - "Runs in Cemu" (the Games page): built with this builder and played in the Cemu emulator, not yet on a real Wii U:
   game M3, game Z2, game S, game K, game R,
-  game W, game A, game I, game M1, game Y
+  game W, game A: game A, game I, game M1, game Y
   and The Legend of game Z3.
 - The right stick is a New 3DS's C-stick, and ZL and ZR are its own, for games that support the Circle Pad Pro: a New 3DS answers
   them as one, and so does the Wii U. game Z3 needs it to get past its Circle Pad Pro screen.

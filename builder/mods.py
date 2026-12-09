@@ -537,11 +537,36 @@ def apply(mods, game_dir, log=print):
             log(f'mod {os.path.basename(mod.path)}: {kind} applied')
         for name, member in mod.romfs.items():
             replaced[name.lower()] = (name, mod, member)
+    if mods and any(m.code for m in mods):
+        # a mod made for emulators (load/mods/<title id>/exefs/code.ips) may write its own code past the data, into the bss, which
+        # an emulator loads the patched code over; the console's version of such a mod has an exheader whose data takes in that bss
+        # instead. The same done here: the bss the code reaches becomes data, so the code is loaded and recompiled (the code
+        # mod's later versions for game Z1, 2026-12-08)
+        ex = bytearray(open(ex_path, 'rb').read())
+        text_pages, ro_pages = struct.unpack_from('<I', ex, 0x14)[0], struct.unpack_from('<I', ex, 0x24)[0]
+        data_size, bss = struct.unpack_from('<I', ex, 0x38)[0], struct.unpack_from('<I', ex, 0x3C)[0]
+        code_len = os.path.getsize(code_path)
+        start = (text_pages + ro_pages) * 0x1000
+        if bss and code_len > start + data_size:
+            whole = data_size + bss
+            if code_len > start + whole:
+                raise ModError('The modded code is longer than its data and bss: the mod may need its own exheader.bin, or it\'s for '
+                               'another version.')
+            struct.pack_into('<III', ex, 0x34, (whole + 0xFFF) // 0x1000, whole, 0)
+            open(ex_path, 'wb').write(ex)
+            log(f'mods: the code reaches into the bss ({code_len - start - data_size} bytes past the data): the bss loaded as data')
     if mods and (any(m.code or m.exheader for m in mods)):
         ex = open(ex_path, 'rb').read()
         info = dumps.program_info(ex)
         code = open(code_path, 'rb').read()
-        if len(code) < (info['text']['pages'] + info['rodata']['pages']) * 0x1000 + info['data']['size']:
+        need = (info['text']['pages'] + info['rodata']['pages']) * 0x1000 + info['data']['size']
+        # a mod whose exheader turns the bss into data (its own code goes there) patches only what it writes: the rest of the data
+        # segment was the bss, zeros, as the console's loader leaves it past the end of the patched code
+        if (info['text']['pages'] + info['rodata']['pages']) * 0x1000 <= len(code) < need and any(m.exheader for m in mods):
+            log(f'mods: the data segment past the patched code is zeros ({need - len(code)} bytes, what was the bss)')
+            code += bytes(need - len(code))
+            open(code_path, 'wb').write(code)
+        if len(code) < need:
             raise ModError('The modded code is shorter than its header says: the mod may need its own exheader.bin, or it\'s for another version.')
         # code a patch put where the data grew (it runs from there): recompiled too (3dsrecomp's image.py, "extra_texts")
         if old_data and info['data']['size'] > old_data['size']:

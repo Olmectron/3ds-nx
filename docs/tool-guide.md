@@ -30,6 +30,15 @@ game, is much faster: everything already compiled is reused.
 
 Build time depends mostly on the CPU: more cores, faster builds (all cores are used by default).
 
+**Crashed on the console?** If a game closes by itself while you play, it may have reached code the translation did not
+find. The game notes that address on the SD card. This button reads the note through the connection chosen in **Console**
+and adds it to the game; then **Build** (a few minutes: only what changed is compiled) and **Send port** again. With the
+SD card in the PC, **Build** reads it by itself. See [When something goes wrong](troubleshooting.md).
+
+**Add to queue** instead of **Build** lines up several games: each keeps the options it had when added. **At the same
+time** builds more than one at once: faster on a strong PC, but on a modest one it can slow everything down or run out of
+memory.
+
 ## 3. Console: send the port
 
 ![Console](images/en-console.png)
@@ -37,21 +46,34 @@ Build time depends mostly on the CPU: more cores, faster builds (all cores are u
 Choose the connection (see [Sending to the console](sending.md)), **Test connection**, then **Send port**. The
 game appears in the Homebrew Menu. Open it in application mode (hold R while opening a game) for all the memory.
 
-## 4. Textures: texture packs
+**Saves on the console:** each game has 9 save slots, chosen on the console's launch screen. Here you can back a slot up to
+this PC, restore a backup, copy one slot into another, or delete one. Replacing or deleting backs the slot up first.
+Close the game on the console before you do: a running game writes its save again.
+
+## 4. Layouts: your own screen layouts
+
+![Layouts](images/en-layouts.png)
+
+Every game has five layouts. Here you draw more: add top and bottom screens (a screen can be there more than once), drag
+them, drag a corner to change the size, or use **In a row**, **In a column**, **In a grid** and the centre buttons. The
+ticked layouts go with every game you build; **Send layouts** puts them into the games already on the console, with no
+build. More in [Screen layouts](layouts.md).
+
+## 5. Textures: texture packs
 
 ![Textures](images/en-textures.png)
 
 Send texture packs to the console and turn them on or off per game, without rebuilding. Details in
 [Mods and texture packs](mods-and-textures.md#texture-packs-no-rebuild).
 
-## 5. Shaders: share them between your consoles (deko3d only)
+## 6. Shaders: share them between your consoles (deko3d only)
 
 ![Shaders](images/en-shaders.png)
 
 Export the shaders a console compiled while you played with deko3d, and import them into your other console so it
 doesn't compile them again. Details in [Sharing shaders](shaders.md).
 
-## 6. Settings
+## 7. Settings
 
 ![Settings](images/en-settings.png)
 

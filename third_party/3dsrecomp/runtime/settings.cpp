@@ -108,15 +108,15 @@ static u64 dir_bytes(const fs::path &p) {
     return n;
 }
 
-static std::string backups_dir() { return kernel::save_root() + "/backups"; }
+static std::string backups_dir() { return kernel::save_data_root() + "/backups"; }
 
 bool save_exists() {
     std::error_code ec;
-    return dir_bytes(kernel::save_root() + "/savedata") > 0 || fs::exists(kernel::save_root() + "/extdata", ec);
+    return dir_bytes(kernel::save_data_root() + "/savedata") > 0 || fs::exists(kernel::save_data_root() + "/extdata", ec);
 }
 
 std::string save_summary() {
-    const fs::path p = kernel::save_root() + "/savedata";
+    const fs::path p = kernel::save_data_root() + "/savedata";
     std::error_code ec;
     if (!save_exists()) return "No save yet";
     time_t newest = 0;
@@ -128,7 +128,7 @@ std::string save_summary() {
         if (it->is_regular_file(ec) && stat(it->path().c_str(), &st) == 0) newest = std::max(newest, st.st_mtime);
 #endif
     }
-    u64 bytes = dir_bytes(p) + dir_bytes(kernel::save_root() + "/extdata");
+    u64 bytes = dir_bytes(p) + dir_bytes(kernel::save_data_root() + "/extdata");
     char when[64] = "";
     if (newest) strftime(when, sizeof when, ", last written %d %b %H:%M", localtime(&newest));
     return std::to_string((bytes + 1023) / 1024) + " KB" + when;
@@ -152,7 +152,7 @@ bool save_backup_now(const std::string &suffix) {
     std::error_code ec;
     fs::create_directories(dst, ec);
     for (const char *part : kParts) {
-        fs::path src = fs::path(kernel::save_root()) / part;
+        fs::path src = fs::path(kernel::save_data_root()) / part;
         if (fs::exists(src, ec)) fs::copy(src, dst / part, fs::copy_options::recursive, ec);
         if (ec) {
             LOG("[saves] backup failed: %s\n", ec.message().c_str());
@@ -165,7 +165,7 @@ bool save_backup_now(const std::string &suffix) {
 
 static bool remove_current() {
     std::error_code ec;
-    for (const char *part : kParts) fs::remove_all(fs::path(kernel::save_root()) / part, ec);
+    for (const char *part : kParts) fs::remove_all(fs::path(kernel::save_data_root()) / part, ec);
     return !ec;
 }
 
@@ -175,7 +175,7 @@ bool save_restore(const SaveBackup &b) {
     std::error_code ec;
     for (const char *part : kParts) {
         fs::path src = fs::path(b.path) / part;
-        if (fs::exists(src, ec)) fs::copy(src, fs::path(kernel::save_root()) / part, fs::copy_options::recursive, ec);
+        if (fs::exists(src, ec)) fs::copy(src, fs::path(kernel::save_data_root()) / part, fs::copy_options::recursive, ec);
     }
     LOG("[saves] restored %s%s\n", b.name.c_str(), ec ? (" (error: " + ec.message() + ")").c_str() : "");
     if (!ec) cloud_restored();
@@ -224,7 +224,7 @@ void save_forgive_unsaved() {
     std::map<std::string, std::vector<const profile::UnsavedMark *>> by_file;
     for (const auto &m : profile::unsaved_marks()) by_file[m.file].push_back(&m);
     for (const auto &[name, marks] : by_file) {
-        const std::string path = kernel::save_root() + "/savedata/" + name;
+        const std::string path = kernel::save_data_root() + "/savedata/" + name;
         std::ifstream in(path, std::ios::binary);
         std::vector<u8> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         in.close();

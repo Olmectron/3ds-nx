@@ -292,7 +292,20 @@ class Game:
         self.extra_functions = f'{self.dir}/functions.txt'  # what runs of the game found that static analysis missed
         # what the 3dsrecomp project's own runs of this game learned: its functions and the render states it uses
         with open(f'{self.dir}/info.json', encoding='utf-8') as f:
-            program = json.load(f)["program_id"].lower()
+            info = json.load(f)
+        program = info["program_id"].lower()
+        # code a mod added where the data was (builder/mods.py writes it as info.json's "extra_texts"), and any range the game's own
+        # safe_ranges.txt names (one "lo-hi" in hex a line): generated the safe way, as a mod's hooks don't keep to the calling
+        # convention (one code mod's in game Z3, another code mod's in game Z1, 2026-12-07)
+        self.mod_ranges = [(e['addr'], e['addr'] + e['size']) for e in info.get('extra_texts', ())]
+        extra = f'{self.dir}/safe_ranges.txt'
+        if os.path.isfile(extra):
+            with open(extra) as f:
+                for l in f:
+                    l = l.split('#')[0].strip()
+                    r = tuple(int(x, 16) for x in l.split('-')) if l else None
+                    if r and r not in self.mod_ranges:
+                        self.mod_ranges.append(r)
         upstream = f'{ROOT}/third_party/3dsrecomp/games/{program}'
         self.upstream_functions = f'{upstream}/functions.txt' if os.path.isfile(f'{upstream}/functions.txt') else None
         self.pipelines = f'{upstream}/pipelines.bin' if os.path.isfile(f'{upstream}/pipelines.bin') else None
@@ -302,7 +315,7 @@ class Game:
         safe = len(decoder) >= 8 or coroutine_switches(self.dir) > 0
         self.gen, self.mode, self.opt = ('gen_safe', 'safe', ['-O1']) if safe else ('gen_abi', 'abi', [])
         self.gen_dir = f'{self.dir}/{self.gen}'
-        self.safe_ranges = []  # with mode 'abi': address ranges generated the safe way (mixed)
+        self.safe_ranges = list(self.mod_ranges) if self.mode == 'abi' else []  # with mode 'abi': ranges generated the safe way (mixed)
         # the decoder's sites span 65 KB of each game that has it; the margin takes in the rest of its library
         self.decoder_range = (decoder[0] - DECODER_MARGIN, decoder[-1] + DECODER_MARGIN) if len(decoder) >= 8 else None
 
@@ -312,7 +325,7 @@ class Game:
         console: game M3, two puzzle games and game M6 build this way. A game that has gets "mixed" in builder/compat.json, and the builder
         builds it so (game Z1: its safe-mode build fogged everything brown in Cemu)."""
         if self.mode == 'safe' and self.decoder_range and not coroutine_switches(self.dir):
-            self.gen, self.mode, self.opt, self.safe_ranges = 'gen_mixed', 'abi', [], [self.decoder_range]
+            self.gen, self.mode, self.opt, self.safe_ranges = 'gen_mixed', 'abi', [], [self.decoder_range] + self.mod_ranges
             self.gen_dir = f'{self.dir}/{self.gen}'
 
 
@@ -321,10 +334,55 @@ def recompiler_sources():
     return glob.glob(f'{ROOT}/third_party/3dsrecomp/tools/recomp/*.py')
 
 
+def mod_entries(g):
+    """The functions in code a mod added (Game.mod_ranges): every ARM "push {..., lr}" there. The recompiler finds a mod's code by
+    following calls from the game's, and a function the mod reaches another way (through a pointer, from the middle of another) was
+    missing: another code mod's 0x005c79f0 stopped game Z1 at its start (2026-12-07). A list in the build's folder, or None."""
+    if not g.mod_ranges:
+        return None
+    code = open(f'{g.dir}/code.bin', 'rb').read()
+
+    def word(a):
+        o = a - 0x100000
+        return struct.unpack_from('<I', code, o)[0] if 0 <= o and o + 4 <= len(code) else 0
+    found = []
+    for lo, hi in g.mod_ranges:
+        for a in range(lo & ~3, hi, 4):
+            w = word(a)
+            if w & 0xFFFF4000 == 0xE92D4000:
+                found.append(a)
+            # "add pc, pc, rN, lsl #n" into unrolled code, not a table of branches: every instruction after it can be where it lands.
+            # gcc's division (libgcc's __aeabi_idiv, __udivsi3) jumps into 32 steps by the divisor's size: another code mod's
+            # landed at 0x005c79f0, which no call names (2026-12-08). A table of branches is the recompiler's own (its jump tables).
+            # A switch on a table of byte or halfword offsets (`ldr[s]b`/`ldr[s]h rN, [..]` right before) isn't that: the recompiler
+            # reads its table (gen.py byte_table) and only its cases are entries.
+            p = word(a - 4)
+            table = p >> 28 == 14 and (p >> 12) & 15 == w & 15 and (
+                p & 0x0FF00FF0 in (0x07D00000, 0x019000D0, 0x019000B0, 0x019000F0))
+            if w & 0x0FEFF010 == 0x008FF000 and not table and sum((word(a + 8 + 4 * k) >> 25) & 7 == 5 for k in range(8)) < 4:
+                x = a + 8
+                while x < hi and x < a + 8 + 0x800:
+                    found.append(x)
+                    v = word(x)
+                    if v == 0xE12FFF1E or v & 0xFFFF8000 == 0xE8BD8000 or v & 0xFF000000 == 0xEA000000:  # bx lr, pop {pc}, b
+                        break
+                    x += 4
+    found = sorted(set(found))
+    if not found:
+        return None
+    path = f'{WORK}/mod_entries_{g.name}.txt'
+    text = ''.join('0x%08x\n' % a for a in found)
+    if not os.path.isfile(path) or open(path, encoding='utf-8').read() != text:
+        os.makedirs(WORK, exist_ok=True)
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+    return path
+
+
 def functions_list(g):
-    """The recompiler's --extra: the entries this game's runs found, and the 3dsrecomp project's runs of it if it has any.
-    A merged list is written only when it changes, so its date says when the entries did."""
-    lists = [p for p in (g.extra_functions, g.upstream_functions) if p and os.path.isfile(p) and os.path.getsize(p)]
+    """The recompiler's --extra: the entries this game's runs found, the 3dsrecomp project's runs of it if it has any, and the functions
+    in code a mod added. A merged list is written only when it changes, so its date says when the entries did."""
+    lists = [p for p in (g.extra_functions, g.upstream_functions, mod_entries(g)) if p and os.path.isfile(p) and os.path.getsize(p)]
     if len(lists) == 1:
         return lists[0]
     merged = f'{WORK}/functions_{g.name}.txt'
@@ -342,7 +400,18 @@ def need_gen(g):
     if not os.path.exists(table):
         return True
     t = os.path.getmtime(table)
-    return any(os.path.getmtime(f) > t for f in recompiler_sources() + [functions_list(g)])
+    return any(os.path.getmtime(f) > t for f in recompiler_sources() + [functions_list(g)]) or code_changed(g)
+
+
+def code_changed(g):
+    """the game's own code newer than its C (extracted again, with another mod or another version of one): every function may differ,
+    so the C is made again whole, never patched with new entries only (a newer code mod over the C of an older one, 2026-12-08)"""
+    table = f'{g.gen_dir}/table.c'
+    if not os.path.exists(table):
+        return True
+    t = os.path.getmtime(table)
+    return any(os.path.isfile(f) and os.path.getmtime(f) > t
+               for f in (f'{g.dir}/{n}' for n in ('code.bin', 'exheader.bin', 'info.json', 'safe_ranges.txt')))
 
 
 def game_env(g):

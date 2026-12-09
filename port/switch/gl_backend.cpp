@@ -50,6 +50,7 @@ int switch_uber_mode();   // uber = 1: a fragment state with no shader yet draws
 int switch_preload_mode(); // preload = 1: the last sessions' shaders are made while the game already runs (0: before it starts, behind a bar)
 int switch_vsync();        // vsync = 1: eglSwapBuffers waits for the display (0: it doesn't; presenting is paced by the VBlank timer either way)
 int switch_gpu_vs_mode();  // gpu_vs = 0: vertex programs on the CPU, 1: on the GPU, 2: on the GPU, each checked against the CPU once
+void switch_busy_window(u32 *render_pct, u32 *guest_pct);  // frontend_switch.cpp: how busy the GPU thread and the guest were since the last call
 
 namespace prof {
 void register_current(const char *name);  // prof_switch.cpp
@@ -183,7 +184,9 @@ bool make_context() {
 void precompile_from_card();  // below: the stages the last sessions made, at the GPU thread's first GL work
 void make_uber_shaders();
 void async_start();
+void shader_wait_started();   // below: the method in the log, and its counts from here
 u32 init_scale();             // below: the internal resolution, for handheld or docked play
+extern int auto_res_mode;     // below: the automatic step down of it
 bool ensure_gl() {
     if (gl_ready) return true;
     if (gl_failed) return false;
@@ -197,9 +200,13 @@ bool ensure_gl() {
     LOG("[gl] the GPU thread has the context\n");
     const u32 s0 = init_scale();
     LOG("[gl] internal resolution %ux (%s)\n", s0, appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
+    LOG("[gl] automatic resolution step: %s\n", switch_vsync() && auto_res_mode ? "off, as vsync = 1 makes the swap wait for the display" :
+        auto_res_mode == 2 ? "on, handheld and docked (auto_res = 2)" : auto_res_mode ? "on in handheld (auto_res = 1; a step down, not under 2x, "
+        "where the GPU can't keep the game's pace)" : "off (auto_res = 0)");
     precompile_from_card();
     make_uber_shaders();
     async_start();
+    shader_wait_started();
     return true;
 }
 
@@ -381,6 +388,41 @@ std::string cache_dir;                               // sdmc:/3ds-nx/cache/<titl
 u32 skipped_draws, start_listed, start_done;         // for the log
 u64 start_ms;
 
+// What a draw does while its fragment shader isn't made (shader_wait in switch.txt, the menu's "Shader compile"; gl_set_shader_wait),
+// 2026-12-08. 0 is what was there before, untouched. The others never compile on the GPU thread for a draw: the shader goes to a
+// background thread (OpenGL: the compile thread and its shared context, started for these even with async_shaders = 0; deko3d:
+// dkgl.cpp's compile thread) and the draw meanwhile is
+//   1: left out;
+//   2: drawn with the uber shader where that can stand in, left out where it can't;
+//   3: as 2, and where the uber shader can't, drawn with the shader of the last state alike that has one (fs_like);
+//   4: waited for, wait_ms a frame at most in all (shader_wait_ms), then as 3.
+// A shader the background can't make (no compile thread, the compiler refused it) is never waited for: its draws go as with 0
+// (wait_now, fs_pick), so a method that doesn't work out costs nothing but the glitches it was chosen with.
+std::atomic<int> wait_method{0}, wait_ms{4};
+const char *wait_name(int m) {
+    static const char *k[] = {"as before", "draws left out", "uber shader, else left out", "uber or a similar shader, else left out",
+                              "a wait each frame, then uber or a similar shader"};
+    return k[m < 0 || m > 4 ? 0 : m];
+}
+// for the log, each 10 s: draws left out, drawn with a similar state's shader, drawn with their own after a wait; stages made on a
+// background thread and on the GPU thread; the time the GPU thread spent making or waiting for shaders, and the longest one time
+u64 sw_skipped, sw_like, sw_waited;
+u32 sw_bg_made, sw_here_made;
+u64 sw_wait_ns, sw_wait_max;
+u64 wait_budget_ns;  // (method 4) what is left of this frame's wait
+bool sw_counting;    // (not the start's: the bar's shaders and the uber shader's forms, before the game draws)
+inline void shader_waited(u64 ns) {
+    if (!sw_counting) return;
+    sw_wait_ns += ns;
+    if (ns > sw_wait_max) sw_wait_max = ns;
+}
+void shader_wait_started() {  // (ensure_gl, after the start's own shaders)
+    sw_counting = true;
+    const int m = wait_method.load();
+    LOG("[gl] shader_wait = %d (%s%s): what a draw does while its shader is made (switch.txt, or Advanced in the menu)\n", m, wait_name(m),
+        m == 4 ? (", " + std::to_string(wait_ms.load()) + " ms a frame").c_str() : "");
+}
+
 std::string read_text(const std::string &path) {
     std::string s;
     if (FILE *f = fopen(path.c_str(), "rb")) {
@@ -483,6 +525,15 @@ GLuint stage(GLenum type, const std::string &src, const char *what, u64 key) {
     GLuint prog = glCreateShaderProgramv(type, 1, &p);
     GLint ok = 0;
     if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    const u64 stage_ns = armTicksToNs(armGetSystemTick()) - t0;
+    shader_waited(stage_ns);  // (the GPU thread's: for the log's shader wait line)
+    if (ok && sw_counting) sw_here_made++;
+    {  // which ones hold the GPU thread up, for the next log (a frame is 16.7 ms)
+        static u32 slow_said;
+        if (sw_counting && stage_ns >= 15000000ull && slow_said++ < 60)
+            LOG("[gl] the %s %016llx held the GPU thread %llu ms (%s)\n", what, (unsigned long long)key,
+                (unsigned long long)(stage_ns / 1000000), ok ? "made" : "not made");
+    }
     if (!ok) {
         char log[2048] = "";
         if (prog) glGetProgramInfoLog(prog, sizeof log, nullptr, log);
@@ -512,6 +563,9 @@ extern char dkgl_game_pack[96];
 extern int dkgl_unroll_loops;
 extern int dkgl_test, dkgl_single_blend, dkgl_cpu_floats;
 extern int dkgl_compile_inline;  // (dkgl.cpp) 1: a shader the card doesn't have is compiled on this thread, there and then
+extern int dkgl_compile_here;    // (dkgl.cpp) 0: the console compiles nothing (its compiler differs from the PC's, or compile = 0)
+int dkgl_shader_pending(unsigned long long hash, int vertex);  // (dkgl.cpp) 1: with the compile thread, 2: compiled and not loaded yet
+int dkgl_compile_wait(unsigned long long hash, int vertex, unsigned us);  // (dkgl.cpp) its turn next, waited for: 1 compiled
 extern unsigned dkgl_compiled_gen;  // (dkgl.cpp) grows when the console has compiled a shader
 void dkgl_wait(void);
 }
@@ -523,7 +577,6 @@ std::unordered_map<u64, u64> dk_names[2];  // vertex, fragment
 // position (dk_vertex_text.h's dk_precise, a game's render.txt)
 int dk_vshape() { return dk_precise == 2 ? 7 : dk_precise ? 5 : 6; }  // (7: dk_precise 2)
 std::unordered_set<u64> dk_loop_keys;      // vertex programs the start doesn't make (dk_names_read)
-FILE *dk_names_file;
 void dk_names_read() {
     const std::string list = read_text(cache_dir + "/dkmap.txt");
     for (size_t at = 0; at < list.size();) {
@@ -563,11 +616,11 @@ bool made_by_dk_name(char kind, u64 key) {
 }
 void dk_names_add(char kind, u64 key, u64 name) {
     if (!dk_names[kind == 'v' ? 0 : 1].emplace(key, name).second || cache_dir.empty()) return;
-    if (!dk_names_file) dk_names_file = fopen((cache_dir + "/dkmap.txt").c_str(), "a");
-    if (!dk_names_file) return;
-    if (kind == 'v') fprintf(dk_names_file, "V%d %016llx %016llx\n", dk_vshape(), (unsigned long long)key, (unsigned long long)name);
-    else fprintf(dk_names_file, "%c %016llx %016llx\n", kind, (unsigned long long)key, (unsigned long long)name);
-    fflush(dk_names_file);
+    // (through the card's writer thread, as stages.txt: a write and a flush here held the GPU thread for each new stage)
+    char line[64];
+    if (kind == 'v') snprintf(line, sizeof line, "V%d %016llx %016llx\n", dk_vshape(), (unsigned long long)key, (unsigned long long)name);
+    else snprintf(line, sizeof line, "%c %016llx %016llx\n", kind, (unsigned long long)key, (unsigned long long)name);
+    card_put(cache_dir + "/dkmap.txt", line, true);
 }
 #endif
 
@@ -666,7 +719,8 @@ const std::string &fs_source(const DrawState &ds, u64 fk) {
     // from the state without what the shader never reads (fs_normal: operands a combiner's operation ignores, wrap modes with no
     // border): states that differ only in those have one text, and with deko3d, where a shader is found by its text, one shader.
     // game K asked for 251 new ones in a session, most of them such twins (console, 2026-11-23).
-    return fs_sources[fk] = for_gl(gen_fs_glsl(fs_normal(ds)), true);
+    // (and without the stages whose result nothing reads, fs_live)
+    return fs_sources[fk] = for_gl(gen_fs_glsl(fs_live(fs_normal(ds))), true);
 }
 
 // The uber fragment shaders (shadergen's gen_uber_fs): every combiner setting read from uniforms, as gx2_backend uses them for a state
@@ -869,13 +923,15 @@ void async_warm(char kind, GLuint prog) {
     state_valid = pipe_valid = false;
     const u64 ns = armTicksToNs(armGetSystemTick()) - t0;
     warm_ns += ns;
+    shader_waited(ns);
     if (++warm_n <= 3 || ns >= 100000000ull)
         LOG("[gl] a %c stage drawn with first, %llu ms (%llu so far, %.1f ms each)\n", kind, (unsigned long long)(ns / 1000000),
             (unsigned long long)warm_n, warm_ns / 1e6 / warm_n);
 }
 
-// one back from the thread: drawn with once, then the draws' own
-void async_publish(AsyncDone &d) {
+// one back from the thread: drawn with once, then the draws' own (warm false: a draw waited for it, fs_wait, and is its first; the
+// 1x1 draw would drop the target and state that draw has set)
+void async_publish(AsyncDone &d, bool warm = true) {
     async_queued[d.kind == 'v' ? 0 : 1].erase(d.key);
     if (d.bg) async_bg_out--;
     std::unordered_map<u64, GLuint> &m = d.kind == 'v' ? vs_progs : fs_progs;
@@ -890,13 +946,14 @@ void async_publish(AsyncDone &d) {
         if (d.prog && m[d.key] != d.prog) glDeleteProgram(d.prog);
         return;
     }
-    if (d.prog) async_warm(d.kind, d.prog);
+    if (d.prog && warm) async_warm(d.kind, d.prog);
     m[d.key] = d.prog;
     if (!d.prog) {
         compile_fails++;
         return;
     }
     compiled++;
+    sw_bg_made++;
     compile_ns += d.ns;
     if (d.bg) start_done++;
     if (d.ns >= 300000000ull) LOG("[gl] %c stage %016llx: made on the compile thread in %llu ms\n", d.kind, (unsigned long long)d.key, (unsigned long long)(d.ns / 1000000));
@@ -913,12 +970,18 @@ void async_push(char kind, u64 key, std::string src, bool bg) {
     aq_cv.notify_one();
 }
 
+// whether stages go to the compile thread: async_shaders = 1, or a shader_wait method (all of them need it). Back at 0 from the menu
+// with async_shaders = 0, the thread stays and is given nothing more: stages are made here, as before it started
+bool async_wanted() { return switch_async_shaders() || wait_method.load(std::memory_order_relaxed) != 0; }
+bool async_tried;  // (async_start once: at the first GL work, or when the menu first chooses a method, gl_present)
+
 // at the GPU thread's first GL work: the second context, the thread, and its test (the pass-through vertex shader)
 void async_start() {
 #ifdef DKGL
     return;  // (deko3d's stages are loaded, not compiled: dkgl.cpp has its own thread for those it must compile)
 #endif
-    if (!switch_async_shaders()) return;
+    if (async_tried || !async_wanted()) return;
+    async_tried = true;
     eglBindAPI(EGL_OPENGL_API);  // (per thread: this one's was still OpenGL ES, and the desktop attributes were refused, 0x3004)
     async_ctx = eglCreateContext(egl_display, egl_cfg, egl_context, egl_ctx_attr);
     if (async_ctx == EGL_NO_CONTEXT) {
@@ -1002,6 +1065,7 @@ bool async_step() {
         async_publish(d);
     }
     if (async_state.load() != 2) return true;  // (the test isn't back: what's waiting waits)
+    if (!async_wanted()) return false;         // (the menu's shader_wait back at 0: what the thread had is taken in above, the rest is made here)
     for (auto &[key, src] : vs_pending)
         if (!vs_progs.count(key)) async_push('v', key, std::move(src), false);
     vs_pending.clear();
@@ -1019,10 +1083,206 @@ bool async_step() {
 // yet: with the compile thread working, it goes there and the draw is left out until it's back, a moment's glitch instead of a frame of
 // half a second (game K: 460 and 537 ms, two in a row, 2026-12-03). true: leave the draw out.
 bool fs_deferred(const DrawState &ds, u64 fk) {
-    if (async_state.load() != 2 || fs_progs.count(fk)) return false;
+    if (async_state.load() != 2 || !async_wanted() || fs_progs.count(fk)) return false;
     async_push('f', fk, fs_source(ds, fk), false);
     skipped_draws++;
     return true;
+}
+
+// ---------------------------------------------------------------- shader_wait: what a draw does while its shader is made (2026-12-08)
+// The method in force: the one asked for while a background thread can make shaders, else 0 (said once in the log).
+int wait_now() {
+    const int m = wait_method.load(std::memory_order_relaxed);
+    if (!m) return 0;
+#ifdef DKGL
+    const bool ready = dkgl_compile_here != 0, never = !ready;
+#else
+    const int st = async_state.load();
+    const bool ready = st == 2, never = async_tried && st <= 0;  // (1: its test is out, a few frames)
+#endif
+    if (ready) return m;
+    static bool told;
+    if (never && !told) {
+        told = true;
+        LOG("[gl] shader_wait = %d needs shaders made on a background thread, and there is none here: as shader_wait = 0\n", m);
+    }
+    return 0;
+}
+
+#ifdef DKGL
+std::unordered_map<u64, u64> dk_wait_hash;  // fragment states asked for and not on the card: their shaders' names (dkgl.cpp's, by text)
+#endif
+// a state's shader asked for, for the first time: the program if it is there at once (deko3d: the pack has it), else 0 and it is
+// with the background thread. Into the card's list either way, as fs_choice puts a state the uber shader stands in for.
+GLuint fs_request(const DrawState &ds, u64 fk) {
+    const std::string &src = fs_source(ds, fk);
+    remember_on_card('f', fk, src);
+#ifdef DKGL
+    const GLuint p = stage_for('f', fk, src);  // (loaded from the pack, or to dkgl.cpp's compile thread: compile_later)
+    if (!p) dk_wait_hash[fk] = dkgl_last_hash;
+    return p;
+#else
+    async_push('f', fk, src, false);
+    return 0;
+#endif
+}
+// whether the background still has it: one it gave up (failed) or never took is not waited for
+bool fs_in_background(u64 fk) {
+#ifdef DKGL
+    const auto it = dk_wait_hash.find(fk);
+    return it != dk_wait_hash.end() && dkgl_shader_pending(it->second, 0) == 1;
+#else
+    return async_queued[1].count(fk) != 0;
+#endif
+}
+
+// (methods 3 and 4) The last state with a shader of its own, by what the shader reads beside the combiner: shading at all, lighting,
+// fog, the procedural texture, which units have a texture and unit 0's kind. A state alike draws with that shader until its own is
+// made: this draw's uniforms and textures, the other's combiner, so about its colours where it would be missing. First one with as
+// many stages and the same alpha test, then any.
+std::unordered_map<u64, u64> like_exact, like_loose;
+u64 like_last;  // (like_note: the state noted last)
+u64 like_sig(const DrawState &ds, bool exact) {
+    u32 w[2] = {0, 0};
+    w[0] = (u32)ds.need_shade | (u32)ds.lighting << 1 | (u32)ds.fog << 2 | (u32)(ds.need_shade && uses_proctex(ds)) << 3;
+    for (u32 k = 0; k < 3; k++) w[0] |= (u32)(ds.need_tex[k] && !ds.tex[k].null_tex) << (4 + k);
+    w[0] |= (u32)(ds.tex[0].type & 15) << 8;
+    if (exact) w[1] = 1 | (u32)ds.tev_count << 4 | (u32)(ds.alpha_test ? 1 + (ds.alpha_func & 15) : 0) << 12;
+    return fnv64(w, sizeof w);
+}
+void like_note(const DrawState &ds, u64 fk) {
+    if (fk == like_last) return;  // (usually the same state as the last draw)
+    like_last = fk;
+    like_exact[like_sig(ds, true)] = fk;
+    like_loose[like_sig(ds, false)] = fk;
+}
+bool like_find(const DrawState &ds, u64 *fk) {
+    for (int exact = 1; exact >= 0; exact--) {
+        const auto &m = exact ? like_exact : like_loose;
+        const auto it = m.find(like_sig(ds, exact != 0));
+        if (it == m.end()) continue;
+        const auto p = fs_progs.find(it->second);
+        if (p == fs_progs.end() || !p->second) continue;
+        *fk = it->second;
+        return true;
+    }
+    return false;
+}
+
+// (method 4) the shader waited for, what is left of this frame's wait at most: its program, or 0 (the time ran out, or it failed)
+GLuint fs_wait(const DrawState &ds, u64 fk) {
+    const u64 t0 = armTicksToNs(armGetSystemTick()), budget = wait_budget_ns;
+    GLuint p = 0;
+#ifdef DKGL
+    const auto it = dk_wait_hash.find(fk);
+    if (it != dk_wait_hash.end() && dkgl_compile_wait(it->second, 0, (unsigned)(budget / 1000))) {
+        fs_progs.erase(fk);  // (kept as not made: asked for again, it is loaded from what the thread compiled)
+        p = stage_for('f', fk, fs_source(ds, fk));
+    }
+#else
+    AsyncDone got;
+    bool have = false;
+    for (auto w = warm_q.begin(); w != warm_q.end(); ++w)  // (back already, waiting its turn to be drawn with first: async_step)
+        if (w->kind == 'f' && w->key == fk) {
+            got = std::move(*w);
+            warm_q.erase(w);
+            have = true;
+            break;
+        }
+    for (bool first = true; !have; first = false) {
+        {
+            std::lock_guard<std::mutex> lk(aq_mu);
+            if (first)  // its turn next
+                for (auto j = aq_now.begin(); j != aq_now.end(); ++j)
+                    if (j->kind == 'f' && j->key == fk) {
+                        AsyncJob job = std::move(*j);
+                        aq_now.erase(j);
+                        aq_now.push_front(std::move(job));
+                        break;
+                    }
+            for (auto d = aq_done.begin(); d != aq_done.end(); ++d)
+                if (d->kind == 'f' && d->key == fk) {
+                    got = std::move(*d);
+                    aq_done.erase(d);
+                    have = true;
+                    break;
+                }
+        }
+        if (have || armTicksToNs(armGetSystemTick()) - t0 >= budget) break;
+        svcSleepThread(250000);
+    }
+    if (have) {
+        async_publish(got, false);
+        const auto made = fs_progs.find(fk);
+        p = made != fs_progs.end() ? made->second : 0;
+    }
+#endif
+    const u64 dt = armTicksToNs(armGetSystemTick()) - t0;
+    wait_budget_ns = p ? budget - std::min(dt, budget) : 0;  // (not there in time: the rest of the frame doesn't wait again)
+    shader_waited(dt);
+    return p;
+}
+
+// What a draw's fragment state draws with. how: its own shader (made on the spot if method 0 says so: program), the uber shader,
+// another state's (like), or nothing (the draw is left out).
+enum { FS_OWN, FS_UBER, FS_LIKE, FS_SKIP };
+struct FsPick {
+    u64 fk;
+    int how;
+    u64 like;
+};
+FsPick fs_as_before(const DrawState &ds) {  // (shader_wait = 0: fs_choice and fs_deferred, as every draw had them)
+    bool uber;
+    FsPick r{fs_choice(ds, &uber), FS_OWN, 0};
+    r.how = uber ? FS_UBER : fs_deferred(ds, r.fk) ? FS_SKIP : FS_OWN;
+    return r;
+}
+FsPick fs_pick(const DrawState &ds) {
+    const int m = wait_now();
+    if (!m) return fs_as_before(ds);
+    FsPick r{fs_key_of(ds), FS_OWN, 0};
+    const auto own = fs_progs.find(r.fk);
+    GLuint p = own != fs_progs.end() ? own->second : 0;
+    if (own == fs_progs.end()) p = fs_request(ds, r.fk);
+#ifdef DKGL
+    else if (!p) {  // (compiled since: loaded now, not at the frame's end)
+        const auto h = dk_wait_hash.find(r.fk);
+        if (h != dk_wait_hash.end() && dkgl_shader_pending(h->second, 0) == 2) {
+            fs_progs.erase(r.fk);
+            p = stage_for('f', r.fk, fs_source(ds, r.fk));
+        }
+    }
+#endif
+    if (!p && !fs_in_background(r.fk)) return fs_as_before(ds);  // (it failed, or nothing is making it: no draw waits for that)
+    if (!p && m == 4 && wait_budget_ns) {
+        p = fs_wait(ds, r.fk);
+        if (p) sw_waited++;
+    }
+    if (p) {
+        if (m >= 3) like_note(ds, r.fk);
+        return r;
+    }
+    if (m >= 2 && uber_variant(ds) != N_UBER && uber_fits(ds)) {
+        r.how = FS_UBER;
+        return r;
+    }
+    if (m >= 3 && like_find(ds, &r.like)) {
+        r.how = FS_LIKE;
+        sw_like++;
+        return r;
+    }
+    r.how = FS_SKIP;
+    sw_skipped++;
+    return r;
+}
+GLuint program_for(const DrawState &ds);  // (below)
+// the pipeline for a pick that draws (not FS_SKIP), as program() and uber_pipeline() give it
+GLuint pick_pipeline(const FsPick &pick, const DrawState &ds, u64 vkey, const std::string *vs) {
+    static const std::string made;  // (a similar state's stage is made already: its text isn't asked for)
+    if (pick.how == FS_UBER) return uber_pipeline(vkey, vs, uber_variant(ds));
+    if (pick.how == FS_LIKE) return program(pair_key(vkey, pick.like), vkey, vs, pick.like, made);
+    if (!vkey) return program_for(ds);  // (triangles the CPU shaded: the state's text only if the pipeline isn't made)
+    return program(pair_key(vkey, pick.fk), vkey, vs, pick.fk, fs_source(ds, pick.fk));
 }
 
 // one of the states the uber shader stands in for gets its own (gl_present, each frame)
@@ -1073,7 +1333,7 @@ bool compile_pending() {  // true: it made one
 // its stand-ins the uber shader and the CPU's vertex shading); this fills in the rest of the list.
 void preload_step() {
     const u64 t0 = armTicksToNs(armGetSystemTick());
-    const int ast = async_state.load();
+    const int ast = async_wanted() ? async_state.load() : 0;
     if (ast == 1) return;  // (until the compile thread's test is back)
     while (!preload.empty()) {
         if (ast == 2 && async_bg_out >= 4) break;  // (a few at a time: what the game asks for meanwhile goes first)
@@ -1294,6 +1554,19 @@ bool state_valid;  // set_state's record is what GL has (blits, clears and prese
 u32 want_handheld = 3, want_docked = 4;  // (gl_set_scale)
 u32 wanted_scale() { return appletGetOperationMode() == AppletOperationMode_Console ? want_docked : want_handheld; }
 u32 init_scale() { return res_scale = wanted_scale(); }
+// The automatic step down (auto_res in switch.txt: 0 never, the default; 1 handheld only; 2 docked too). game Z2, a 60 fps
+// game, ran at 30 to 40 in some zones on a Switch Lite at 3x with the GPU thread 24% busy and the game's threads 15%: 6521 ms of each
+// 10 s went waiting in the buffer swap, 19 ms a frame, where the title screen waits 0.4 ms (log, 2026-12-08). The swap interval is 0, so
+// that wait is the GPU still drawing the frames before: 94 draws and 52 thousand vertices a frame into one 1200x720 target, no copy or
+// pass of ours among them. While it lasts the scale goes down a step (not under 2x), and back up after a calm minute; a step up that
+// has to be taken back doubles the wait for the next one (auto_scale_step).
+int auto_res_mode = 0;  // (off unless asked for: the user wants a warning in the menu, not a change of resolution, 2026-12-08)
+u32 auto_drop, auto_base;  // steps under the wanted scale now; the wanted scale they were taken from (the menu or docking: none again)
+u32 target_scale() {
+    const u32 w = wanted_scale();
+    if (w != auto_base) auto_base = w, auto_drop = 0;
+    return w - std::min(auto_drop, w > 2 ? w - 2 : 0u);
+}
 
 struct Target {
     u32 addr, fmt, w, h, bytes;  // (w, h: the 3DS's size; the texture is res_scale times that)
@@ -1303,6 +1576,7 @@ struct Target {
     bool gpu_newer = false;  // the texture is newer than guest memory
     u64 hash = 0;            // of guest memory when last synced
     u64 seq = 0;             // when the GPU last wrote it (write-backs go oldest first, so the newest is what memory keeps)
+    u64 drawn_frame = 0;     // the VBlank the GPU last wrote it at (write_back_overlapping: one the game has stopped using)
     u64 last_use = 0;
     u64 version = 0;         // any change of what the texture holds (padded_texture's copy follows it)
     GLuint pad_tex = 0;      // the target as a taller texture (padded_texture)
@@ -1487,6 +1761,7 @@ void write_back(Target &t) {
 // and they come back from memory, after that write-back, if they're drawn to again.
 bool same_memory(const Target &a, const Target &b) { return &a != &b && a.depth == b.depth && overlaps(a.addr, a.bytes, b.addr, b.bytes); }
 
+u32 wb_dropped;  // targets not written back: the game's own bytes in their memory since (below)
 u32 write_back_overlapping(u32 addr, u32 bytes) {
     std::vector<Target *> group;
     for (auto &t : targets)
@@ -1495,6 +1770,37 @@ u32 write_back_overlapping(u32 addr, u32 bytes) {
     for (size_t i = 0; i < group.size(); i++)  // and what's newer over those (written back after them, as it was drawn after them)
         for (auto &t : targets)
             if (t->gpu_newer && same_memory(*t, *group[i]) && std::find(group.begin(), group.end(), t.get()) == group.end()) group.push_back(t.get());
+    // A target the game stopped using long ago, whose memory has other bytes now than when it was last in step with it: the game freed
+    // that memory and put something else there, and a write-back this late would go over it. A 3DS's GPU writes memory when it draws, so
+    // what the CPU writes there afterwards stays; here the pixels wait in the texture until something over that memory is drawn or read.
+    // game M1 draws each Mii's 64x64 icon straight into a buffer from its heap, and allocates the Mii's copy and its list node
+    // right after that buffer (its code at 002651cc; three icons' buffers lay 0x2080 apart). After its third level the next icon's buffer
+    // lay 0x1e00 under one drawn 1579 VBlanks before, so those 0x80 bytes after it were inside the old icon's memory, and the old icon
+    // was written back as the new one was first drawn. The game's loop over that list (001c7424) then went round for ever with no frame
+    // after it, as it does once a node's next pointer reads 0 (address 0 reads as zeros here, where a 3DS stops the game). Console logs,
+    // 2026-12-08: both freezes come right after "before 23315800 64x64 is drawn: colour target 23317600 64x64 format 2 written back";
+    // the node's bytes themselves were not read back (no memory dump of a freeze yet). Such a target's pixels are dropped instead.
+    // Asked before any of the group is written, as each write-back changes the memory under the others. Not asked of one drawn in the
+    // last 2 s (the aliases a game draws every frame, and the tiles peek_target puts in memory without the hash), nor of one never
+    // brought from memory (hash 0: made by a fill).
+    for (auto it = group.begin(); it != group.end();) {
+        Target *t = *it;
+        const u8 *mem = pptr(t->addr);
+        if (!mem || !t->hash || t->drawn_frame + 120 >= g_frame || hash_bytes(mem, t->bytes) == t->hash) {
+            ++it;
+            continue;
+        }
+        static u32 told;
+        if (told < 16) {
+            told++;
+            LOG("[gl] %s target %08x %ux%u format %u not written back: last drawn %llu VBlanks ago, and its memory has changed since (the "
+                "game's own bytes are there now)\n", t->depth ? "depth" : "colour", t->addr, t->w, t->h, t->fmt,
+                (unsigned long long)(g_frame - t->drawn_frame));
+        }
+        t->gpu_newer = t->synced = false;  // (from memory, if it's ever drawn to again)
+        wb_dropped++;
+        it = group.erase(it);
+    }
     std::sort(group.begin(), group.end(), [](const Target *a, const Target *b) { return a->seq < b->seq; });
     for (Target *t : group) write_back(*t);
     return (u32)group.size();
@@ -1588,6 +1894,7 @@ void mark_drawn(Target *t) {
     t->version++;
     t->gpu_newer = true;
     t->seq = ++write_seq;
+    t->drawn_frame = g_frame;
     for (auto &o : targets)
         if (same_memory(*o, *t)) o->synced = false;
 }
@@ -2227,7 +2534,7 @@ void prepare_depth_samples(const DrawState &ds) {
 // The target's pixels as the texture's top rows (GL's highest: memory row y is GL row h - 1 - y in both), copied again when the target
 // changes. glCopyImageSubData leaves the framebuffer, scissor and masks alone (this runs between a draw's state and the draw). The rows
 // under it are the texture's memory past the target, which the game doesn't sample: left clear.
-u64 padded_copies;  // for the log
+u64 padded_copies, piece_targets;  // for the log (piece_targets: gl_target_as_texture's textures inside targets, kept on the GPU)
 GLuint padded_texture(Target &t, u32 th, u32 above) {
     const u32 S = res_scale;
     if (t.pad_tex && t.pad_h == th && t.pad_above == above && t.pad_scale == S && t.pad_version == t.version) return t.pad_tex;
@@ -2301,6 +2608,22 @@ void log_draw(const DrawState &ds, const char *path, u32 count, u64 vkey, const 
         const TexUnitState &t = ds.tex[k];
         n += snprintf(b + n, sizeof b - n, " tex%u %08x %ux%u format %u%s wrap %u,%u;", k, t.face_addr[0], t.w, t.h, t.fmt,
                       t.null_tex ? " (none)" : t.face[0] ? "" : " (a render target)", t.wrap_s, t.wrap_t);
+        // what memory holds there (first level): a texture of zeros draws nothing (text that never showed, 2026-12-08)
+        const u32 tb = texture_level_bytes(t.w, t.h, t.fmt);
+        const u8 *tp = pptr(t.face_addr[0]);
+        if (tb && tp && pptr(t.face_addr[0] + tb - 1) && n < (int)sizeof b - 200) {
+            u32 nz = 0;
+            for (u32 i = 0; i < tb; i++) nz += tp[i] != 0;
+            n += snprintf(b + n, sizeof b - n, " (memory: %u of %u bytes not 0, hash %016llx);", nz, tb, (unsigned long long)hash_bytes(tp, tb));
+        }
+        // and what the texture cache decoded for it (what the GPU gets): memory read at another time shows here as another hash
+        if (const TexEntry *e = t.face[0]; e && !e->lv.empty() && n < (int)sizeof b - 200) {
+            const TexImage &im = e->lv[0];
+            u32 seen = 0;
+            for (u32 px : im.data) seen += (px >> 24) != 0;
+            n += snprintf(b + n, sizeof b - n, " (decoded: %u of %zu pixels not clear, from hash %016llx%s);", seen, im.data.size(),
+                          (unsigned long long)e->hash, e->stale ? ", stale" : "");
+        }
     }
     if (ds.need_tex[3] && n < (int)sizeof b - 200) n += snprintf(b + n, sizeof b - n, " procedural texture;");
     for (u32 i = 0; i < ds.tev_count && i < 6 && n < (int)sizeof b - 200; i++) {
@@ -2446,8 +2769,8 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
     const u32 vs_size = up(sizeof(VsUni)), ps_max = up(sizeof(PsUni) + PS_EXTRA);
     ubo_data.resize((size_t)mb.segs.size() * (vs_size + ps_max));
     std::vector<u32> ps_sizes(mb.segs.size());
-    static std::vector<u8> seg_uber;
-    seg_uber.assign(mb.segs.size(), 0);
+    static std::vector<FsPick> seg_pick;  // (what each draws with: fs_pick, shader_wait)
+    seg_pick.assign(mb.segs.size(), FsPick{0, FS_OWN, 0});
     for (size_t i = 0; i < mb.segs.size(); i++) {
         const DrawState &ds = *mb.segs[i].ds;
         u8 *base = ubo_data.data() + i * (vs_size + ps_max);
@@ -2455,10 +2778,8 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
         memset(vs, 0, sizeof(VsUni));
         vs->draw[0] = ds.depth_scale;
         vs->draw[1] = ds.depth_offset;
-        bool uber = false;
-        if (!(ds.skip || ds.shadow_mode || ds.gas)) fs_choice(ds, &uber);
-        seg_uber[i] = uber;
-        ps_sizes[i] = fragment_uniforms(ds, base + vs_size, uber);
+        if (!(ds.skip || ds.shadow_mode || ds.gas)) seg_pick[i] = fs_pick(ds);
+        ps_sizes[i] = fragment_uniforms(ds, base + vs_size, seg_pick[i].how == FS_UBER);
     }
     const Upload ub = stream(GL_UNIFORM_BUFFER, ubo_data.data(), (u32)ubo_data.size(), (u32)ubo_align, ubo);
 
@@ -2471,16 +2792,18 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             if (frame_log == 2) log_draw(ds, "CPU-shaded", 0, 0, ds.skip ? "nothing to draw (skip)" : ds.shadow_mode ? "shadow mode" : "gas");
             continue;
         }
-        if (!seg_uber[i] && fs_deferred(ds, fs_key_of(ds))) {
+        if (seg_pick[i].how == FS_SKIP) {
             if (frame_log == 2) log_draw(ds, "CPU-shaded", 0, 0, "its fragment shader isn't made yet");
             continue;
         }
-        const GLuint prog = seg_uber[i] ? uber_pipeline(0, nullptr, uber_variant(ds)) : program_for(ds);
+        const GLuint prog = pick_pipeline(seg_pick[i], ds, 0, nullptr);
         if (!prog) {
             if (frame_log == 2) log_draw(ds, "CPU-shaded", 0, 0, "no program");
             continue;
         }
-        if (frame_log == 2) log_draw(ds, seg_uber[i] ? "CPU-shaded (uber shader)" : "CPU-shaded", 0, 0, nullptr);
+        if (frame_log == 2)
+            log_draw(ds, seg_pick[i].how == FS_UBER ? "CPU-shaded (uber shader)" : seg_pick[i].how == FS_LIKE ? "CPU-shaded (a similar state's shader)" : "CPU-shaded",
+                     0, 0, nullptr);
         if (prog != last_prog) {
             bind_pipeline(prog);
             last_prog = prog;
@@ -2804,12 +3127,18 @@ void check_vertices(const Gx2Draw &d, const DrawState &ds, VpShader &vp, u64 key
 }  // namespace
 
 void gl_set_effects(bool on) { effects_on = on; }
+// switch.txt's shader_wait and shader_wait_ms, the menu's "Shader compile": read at each draw, so a change holds from the next one
+void gl_set_shader_wait(int method, int ms) {
+    wait_method = std::clamp(method, 0, 4);
+    wait_ms = std::clamp(ms, 1, 100);
+}
 bool menu_is_open;
 void gl_menu_open(bool open) { menu_is_open = open; }
 void gl_set_scale(u32 handheld, u32 docked) {
     want_handheld = std::clamp<u32>(handheld, 1, 5);
     want_docked = std::clamp<u32>(docked, 1, 5);
 }
+void gl_set_auto_res(int mode) { auto_res_mode = mode; }  // (switch.txt's auto_res: target_scale)
 u32 gl_res_scale() { return res_scale; }
 
 bool gl_target_as_texture(u32 addr, u32 w, u32 h, u32 tex_fmt) {
@@ -2817,6 +3146,52 @@ bool gl_target_as_texture(u32 addr, u32 w, u32 h, u32 tex_fmt) {
     bool padded, as_colour;
     u32 above;
     if (target_at(addr, w, h, tex_fmt, &padded, &as_colour, &above)) return true;
+    // A texture that is a piece of the memory of colour targets the GPU drew after memory was last written: a game samples the six
+    // 64x64 faces of a 64x384 target it draws every frame, and a 64x32 piece of its glow's 256x128 one; each was the target read from
+    // the GPU (drained), the texture decoded and uploaded, and the target brought back from memory at its next draw: 130 to 190 times a
+    // second, its fights at 33 to 46 fps with the GPU thread at 97% (console log, 2026-12-08). The texture becomes a target of its own
+    // over that memory, brought up to date on the GPU from the ones drawn (ensure_synced: alias_blit, by the 8x8 tiles of memory they
+    // share), and is sampled as one. Only when every such target is a colour one of the texture's format with its tiles in line.
+    if (effects_on && tex_fmt <= 4 && !((w | h) & 7) && w <= 1024 && h <= 1024) {
+        static const s8 k_pix[5] = {0, 1, 3, 2, 4};
+        bool ok = true, any = false;
+        u32 fmt = 0;
+        for (auto &o : targets) {
+            if (o->depth || !o->gpu_newer) continue;
+            const u32 bpp = color_bpp(o->fmt);
+            if (!overlaps(o->addr, o->bytes, addr, w * h * bpp)) continue;
+            if ((s32)cbuf_to_pixfmt(o->fmt) != k_pix[tex_fmt] || ((o->w | o->h) & 7) || ((s64)addr - (s64)o->addr) % (s64)(64 * bpp)) {
+                ok = false;
+                break;
+            }
+            any = true, fmt = o->fmt;
+        }
+        if (ok && any) {
+            for (auto &o : targets)  // (a depth target the GPU drew over it too: not this way)
+                if (o->depth && o->gpu_newer && overlaps(o->addr, o->bytes, addr, w * h * color_bpp(fmt))) ok = false;
+        }
+        if (ok && any) {  // (a ninth over the same memory would have get_target drop one, which a draw being set up may hold: not then)
+            u32 n = 0;
+            bool have = false;
+            for (auto &o : targets) {
+                if (o->depth) continue;
+                have |= o->addr == addr && o->w == w && o->h == h && o->fmt == fmt;
+                n += overlaps(o->addr, o->bytes, addr, w * h * color_bpp(fmt));
+            }
+            ok = have || n < 8;
+        }
+        if (ok && any) {
+            Target *t = get_target(addr, w, h, fmt, false);
+            ensure_synced(t);
+            state_valid = pipe_valid = false;
+            static u64 made;
+            if (made++ < 8)
+                LOG("[gl] texture %08x %ux%u format %u is a piece of targets the GPU drew: a target of its own, brought up to date on the GPU\n", addr, w, h,
+                    tex_fmt);
+            piece_targets++;
+            if (target_at(addr, w, h, tex_fmt, &padded, &as_colour, &above)) return true;
+        }
+    }
     // not one to sample as it is, over a target the GPU drew: written back, decoded and uploaded (raster.cpp). Which, the first few times
     static int logged;
     if (logged < 16)
@@ -2919,18 +3294,20 @@ bool gl_draw(const Gx2Draw &d) {
 #endif
     // A vertex program not made yet: the CPU shades this draw meanwhile (the path gpu_vs = 0 takes), and it's made at the end of a frame
     // (compile_pending). One took Mesa 852 ms, a frame of 4.5 fps on entering an area (log, 2026-11-21).
-    if (switch_uber_mode() && !vs_progs.count(vk.key)) {
+    // (with a shader_wait method too, whatever uber says: none of them compiles for a draw)
+    if ((switch_uber_mode() || wait_now()) && !vs_progs.count(vk.key)) {
         if (vs_pending_set.insert(vk.key).second) vs_pending.push_back({vk.key, vp.glsl});
         hw_fallbacks++;
         return false;
     }
-    bool uber;
-    const u64 fk = fs_choice(ds0, &uber), pk = pair_key(vk.key, fk);
-    if (!uber && fs_deferred(ds0, fk)) {
+    const FsPick pick = fs_pick(ds0);  // (shader_wait: its own shader, the uber one, a similar state's, or left out)
+    const bool uber = pick.how == FS_UBER;
+    const u64 fk = pick.fk;
+    if (pick.how == FS_SKIP) {
         if (frame_log == 2) log_draw(ds0, "GPU-shaded", d.count, vk.key, "its fragment shader isn't made yet");
         return true;
     }
-    const GLuint prog = uber ? uber_pipeline(vk.key, &vp.glsl, uber_variant(ds0)) : program(pk, vk.key, &vp.glsl, fk, fs_source(ds0, fk));
+    const GLuint prog = pick_pipeline(pick, ds0, vk.key, &vp.glsl);
     if (!prog) {  // a stage failed: the CPU shades this one
         hw_fallbacks++;
         return false;
@@ -3151,7 +3528,83 @@ bool gl_draw(const Gx2Draw &d) {
     const u64 t2a = now_ns();
     set_state(ds, dt != nullptr);
     const u64 t2b = now_ns();
-    if (frame_log == 2) log_draw(ds, uber ? "GPU-shaded (uber shader)" : "GPU-shaded", d.count, vk.key, nullptr);
+    if (frame_log == 2) {
+        log_draw(ds, uber ? "GPU-shaded (uber shader)" : pick.how == FS_LIKE ? "GPU-shaded (a similar state's shader)" : "GPU-shaded", d.count, vk.key, nullptr);
+        // its first two vertices as the GPU gets them, and the fixed values of the inputs no array feeds (texts drawn where nothing showed,
+        // a mod's, 2026-12-08: the same textures and shaders as the game's own that showed)
+        if (frame_log_n < 1500) {
+            char b[900];
+            int n = snprintf(b, sizeof b, "[frame]   vertices %u..%u from %08x,", minv, maxv, d.base);
+            if (d.indexed) {
+                n += snprintf(b + n, sizeof b - n, " indices at %08x:", d.index_addr);
+                for (u32 i = 0; i < d.count && i < 12; i++) {
+                    u32 v = ip[i];
+                    if (d.index_u16) {
+                        u16 h;
+                        memcpy(&h, ip + 2 * i, 2);
+                        v = h;
+                    }
+                    n += snprintf(b + n, sizeof b - n, " %u", v);
+                }
+                n += snprintf(b + n, sizeof b - n, ";");
+            }
+            n += snprintf(b + n, sizeof b - n, " inputs:");
+            for (u32 r = 0; r < 16 && n < (int)sizeof b - 120; r++) {
+                if (!(vp.inputs & (1u << r))) continue;
+                const s32 a = reg_attr[r];
+                const Gx2Attr *at = a >= 0 ? &d.attr[a] : nullptr;
+                float v[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+                const char *kind = "array";
+                if (!at) kind = "none";
+                else if (at->is_default) {
+                    kind = "fixed";
+                    memcpy(v[0], g.default_attr[a].v, 16);
+                    memcpy(v[1], g.default_attr[a].v, 16);
+                } else if (!at->elems || !at->stride) kind = "empty";
+                else {
+                    static const u32 k_size[4] = {1, 1, 2, 4};
+                    const u32 fmt = at->fmt & 3;
+                    const VertexArray &x = arrays[reg_array[r]];
+                    for (u32 k = 0; k < 2; k++) {
+                        const size_t at_byte = (size_t)array_off[reg_array[r]] + (at->offset - x.lo) + (size_t)k * at->stride;
+                        for (u32 e = 0; e < at->elems && e < 4; e++) {
+                            const size_t o = at_byte + e * k_size[fmt];
+                            if (o + k_size[fmt] > hw_vdata.size()) break;
+                            if (fmt == 0) v[k][e] = (float)(s8)hw_vdata[o];
+                            else if (fmt == 1) v[k][e] = (float)hw_vdata[o];
+                            else if (fmt == 2) {
+                                s16 s;
+                                memcpy(&s, &hw_vdata[o], 2);
+                                v[k][e] = (float)s;
+                            } else memcpy(&v[k][e], &hw_vdata[o], 4);
+                        }
+                    }
+                }
+                n += snprintf(b + n, sizeof b - n, " v%u %s (%g %g %g %g | %g %g %g %g);", r, kind, v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1],
+                              v[1][2], v[1][3]);
+            }
+            LOG("%s\n", b);
+            // the vertex shader's float uniforms that changed since the last draw logged (all of them for the first)
+            static float last_f[96][4];
+            static u32 last_n = ~0u;
+            const bool all = last_n == ~0u || frame_log_n < last_n;
+            last_n = frame_log_n;
+            n = snprintf(b, sizeof b, "[frame]   uniforms:");
+            bool any = false;
+            for (u32 i = 0; i < 96; i++) {
+                const float *f = (const float *)&g.vs.f[i];
+                if (!all && !memcmp(f, last_f[i], 16)) continue;
+                memcpy(last_f[i], f, 16);
+                any = true;
+                if (n > (int)sizeof b - 80) {
+                    LOG("%s\n", b);
+                    n = snprintf(b, sizeof b, "[frame]   uniforms:");
+                }
+                n += snprintf(b + n, sizeof b - n, " c%u %g %g %g %g;", i, f[0], f[1], f[2], f[3]);
+            }
+            if (any) LOG("%s\n", b);
+        }
+    }
     bind_textures(ds);
     const u64 t3 = now_ns();
     draw_sub_ns[0] += t2a - t2, draw_sub_ns[1] += t2b - t2a, draw_sub_ns[2] += t3 - t2b;
@@ -3338,6 +3791,7 @@ void reset_caches() {
     vs_pending_set.clear();
     fs_pending.clear();
     fs_pending_set.clear();
+    like_exact.clear(), like_loose.clear(), like_last = 0;  // (shader_wait's similar states: their shaders are gone)
     texcache_invalidate(0, 0xffffffffu);
     state_valid = pipe_valid = false;
     LOG("[gl] caches reset from the menu: textures, samplers, tables and shaders are made again\n");
@@ -3615,6 +4069,7 @@ bool gl_memory_fill(u32 start, u32 end, u32 value, u32 control) {
     hit->synced = true;
     hit->gpu_newer = true;  // (mark_drawn's, its aliases decided here)
     hit->seq = ++write_seq;
+    hit->drawn_frame = g_frame;
     for (auto &t : targets) {  // its aliases: the ones inside the fill hold the fill too (memory does once hit is written back)
         if (!same_memory(*t, *hit)) continue;
         if (t->addr < start || t->addr + t->bytes > end) {
@@ -4125,13 +4580,153 @@ void rescale(u32 s) {
     res_scale = s;
 }
 
-// The screens into the window, from the frontend's GPU thread. rects: where each goes, in a 1280x720 window with y down (w 0: not
-// shown). cpu_pixels converts a screen guest memory holds, for an LCD buffer no display image is for.
-void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[4], const int *widths, void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *),
-                const int *cross, const u32 *overlay, u32 overlay_version) {
+// The automatic step (auto_res_mode above), after each swap. Windows of 3 s: one is slow when 40% of it or more went waiting in the swap
+// and fewer than 92 of 100 VBlanks got a frame (the slow zones' log: 65% and 50 to 67 of 100; the faster ones: 14% at most; a game
+// that holds its own 30 doesn't wait in the swap), and calm under 15%. A slow window takes a step down. A step up comes after
+// `hold` seconds of calm windows since the last change, 60 at first: the GPU's load can't be read while it keeps up, so the step up is a
+// try, and one that is slow again within 30 s doubles `hold` (to 16 minutes at most) so the picture doesn't go back and forth; one that
+// lasts makes it 60 again. Not with vsync = 1 (the swap waits for the display then), nor while the menu is open (2026-12-08).
+std::atomic<u32> limit_pct{0}, limit_scale{0}, limit_shown{0};  // the verdict: % of the time waiting in the swap (0: not the limit), at which scale, frames per 100 VBlanks
+bool gl_gpu_limited(u32 *pct, u32 *per100) {
+    if (!limit_pct.load() || limit_scale.load() != res_scale) return false;
+    *pct = limit_pct.load(), *per100 = limit_shown.load();
+    return true;
+}
+// The CPU's verdict beside the GPU's (2026-12-08): 1 the game's own code is the limit, 2 our GPU (render) thread is, 0 neither.
+// *busy: that thread's % of the window, *per100: the game's frames per 100 VBlanks. Not tied to the scale: neither thread's work is
+// the GPU's pixels.
+std::atomic<u32> cpu_limit_kind{0}, cpu_limit_busy{0}, cpu_limit_shown{0};
+int gl_cpu_limited(u32 *busy, u32 *per100) {
+    const u32 k = cpu_limit_kind.load();
+    if (k) *busy = cpu_limit_busy.load(), *per100 = cpu_limit_shown.load();
+    return (int)k;
+}
+// Windows of 3 s since the game started, for the menu's recommended clocks (frontend_switch.cpp, kept per game across sessions): all
+// of them handheld and docked, the GPU's slow ones handheld and docked, and the ones where the game's own code or our GPU thread was
+// the limit (the verdicts' rules below, a window each, without the two in a row)
+std::atomic<u32> limit_windows[6];
+void gl_limit_windows(u32 out[6]) {
+    for (int i = 0; i < 6; i++) out[i] = limit_windows[i].load();
+}
+void auto_scale_step(u64 swap_dt) {
+    static u64 t0, frame0, waited, changed, calm_since, hold = 60;
+    static u32 shown, swaps0[2], made0;
+    static bool skip, raised;
+    const u64 now = now_ns();
+    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    if (switch_vsync() || menu_is_open || !t0) {  // (the verdict below stays as it was while the menu is open: the menu shows it)
+        t0 = now, frame0 = g_frame, waited = 0, shown = 0;
+        u32 a, b;
+        switch_busy_window(&a, &b);  // (the busy times start over with the window)
+        swaps0[0] = kernel::gsp_swaps(0), swaps0[1] = kernel::gsp_swaps(1), made0 = stages_made.load();
+        return;
+    }
+    waited += swap_dt, shown++;
+    if (now - t0 < 3000000000ull) return;
+    const u64 wall = now - t0, vblanks = g_frame - frame0;
+    const bool slow = waited * 100 >= wall * 40 && (u64)shown * 100 < vblanks * 92;
+    const bool calm = waited * 100 < wall * 15;
+    const u32 pct = (u32)(waited * 100 / wall), n = shown;
+    t0 = now, frame0 = g_frame, waited = 0, shown = 0;
+    // the same window's CPU side: how busy each thread was (the watchdog's measures), the game's own frames (a screen's buffer
+    // changes, the busier screen's), and whether a shader was made in it
+    u32 render_pct = 0, guest_pct = 0;
+    switch_busy_window(&render_pct, &guest_pct);
+    const u32 sw[2] = {kernel::gsp_swaps(0), kernel::gsp_swaps(1)}, made = stages_made.load();
+    const u32 frames = std::max(sw[0] - swaps0[0], sw[1] - swaps0[1]);
+    const bool compiling = made != made0;
+    swaps0[0] = sw[0], swaps0[1] = sw[1], made0 = made;
+    if (skip) {  // (the window a change fell in: every target was made again in it)
+        skip = false;
+        calm_since = now;
+        return;
+    }
+    // The verdict the menu shows beside the resolution (gl_gpu_limited): the GPU is the limit after two slow windows in a row (6 s of
+    // the measure above, not a guess from the game or the scale), and no longer after three that aren't; it holds for the scale it
+    // was measured at. The user asked for a warning there and no change of resolution behind their back (2026-12-08).
+    {
+        static u32 slow_run, ok_run;
+        if (slow) {
+            ok_run = 0;
+            if (++slow_run >= 2) {
+                if (!limit_pct.load())
+                    LOG("[gl] the GPU is the limit here at %ux: %u%% of the last 3 s waiting in the swap, %u frames in %llu VBlanks (the menu says so)\n",
+                        res_scale, pct, n, (unsigned long long)vblanks);
+                limit_pct = pct ? pct : 1, limit_scale = res_scale, limit_shown = vblanks ? (u32)((u64)n * 100 / vblanks) : 0;
+            }
+        } else {
+            slow_run = 0;
+            if (++ok_run >= 3 && limit_pct.exchange(0)) LOG("[gl] the GPU keeps the game's pace again\n");
+        }
+    }
+    // The CPU's verdict (gl_cpu_limited; 2026-12-08), by the same rule of two windows in a row to set and three to clear. A window
+    // counts when all of these hold:
+    // - the game is under a pace of its own. Nothing here knows the pace a game asks for (it waits for VBlanks itself, one, two or
+    //   three a frame), so a window is "on a pace" when its frames are 92 to 104 of 100 of the VBlanks, of half of them or of a third
+    //   (60, 30 or 20 a second; 92 is the GPU rule's, 104 allows a frame counted across the window's edge), and under one otherwise.
+    //   A game that holds its own 30 is on a pace and never counts, however busy. The other way round a 60 game that falls to a
+    //   steady 30 is not seen: it waits for every second VBlank and its thread is then not saturated either, so nothing false is
+    //   said, the case is only missed. Under 15 of 100 (9 a second) is taken for a loading screen, where the game's thread is busy
+    //   reading files and no advice applies. The bands and the 15 are design values, not yet measured on the console.
+    // - the swap's wait is small (`calm`, under 15%: the faster zones' log had 14% at most), so the GPU is not what is waited for.
+    // - one thread is saturated, 90% or more of the window (design value, not yet measured on the console; the measures are the
+    //   watchdog line's: the GPU thread's time in the game's command lists, and the samples, 234 a second, at which a guest thread
+    //   had the CPU, the guest's threads taking turns on one core). The GPU thread first: with it saturated the game's thread may be
+    //   counted busy while it waits for a list to end, and a game that is the limit itself leaves the GPU thread waiting for lists.
+    //   Its swap wait is outside its busy time, so 90% busy leaves 10% at most for the swap. Not told apart, and not yet measured:
+    //   time the GPU thread waits for the GPU inside a list (a target read back for the game), which counts as the thread's own.
+    //   A window in which a shader was made is not the GPU thread's verdict: that is the compile, and it passes.
+    {
+        static u32 cpu_run, cpu_ok, cpu_kind;
+        auto paced = [&](u64 k) { return frames * k * 100 >= vblanks * 92 && frames * k * 100 <= vblanks * 104; };
+        const bool under = vblanks && !paced(1) && !paced(2) && !paced(3) && (u64)frames * 100 >= vblanks * 15;
+        const u32 kind = !under || !calm ? 0 : render_pct >= 90 ? (compiling ? 0 : 2) : guest_pct >= 90 ? 1 : 0;
+        limit_windows[docked]++;
+        if (slow) limit_windows[2 + docked]++;
+        if (kind) limit_windows[3 + kind]++;
+        if (kind) {
+            cpu_ok = 0;
+            cpu_run = kind == cpu_kind ? cpu_run + 1 : 1, cpu_kind = kind;
+            if (cpu_run >= 2) {
+                if (cpu_limit_kind.load() != kind)
+                    LOG("[gl] the CPU is the limit here, %s: busy %u%% of the last 3 s (GPU thread %u%%, guest threads %u%%), %u game frames in "
+                        "%llu VBlanks, %u%% of the time waiting in the swap (the menu says so)\n",
+                        kind == 1 ? "the game's own code" : "our GPU thread", kind == 1 ? guest_pct : render_pct, render_pct, guest_pct, frames,
+                        (unsigned long long)vblanks, pct);
+                cpu_limit_busy = kind == 1 ? guest_pct : render_pct, cpu_limit_shown = (u32)((u64)frames * 100 / vblanks);
+                cpu_limit_kind = kind;
+            }
+        } else {
+            cpu_run = 0, cpu_kind = 0;
+            if (++cpu_ok >= 3 && cpu_limit_kind.exchange(0)) LOG("[gl] the CPU keeps the game's pace again\n");
+        }
+    }
+    if (!auto_res_mode || (docked && auto_res_mode < 2)) return;
+    const u32 cur = target_scale();
+    if (raised && now - changed >= 30000000000ull) raised = false, hold = 60;  // the step up lasted
+    if (slow && cur > 2) {
+        if (raised) hold = std::min<u64>(hold * 2, 960);
+        auto_drop++, changed = calm_since = now, raised = false, skip = true;
+        LOG("[gl] automatic resolution: %ux -> %ux, the GPU is the limit here (the last 3 s: %u%% of the time waiting in the swap, %u frames "
+            "in %llu VBlanks); back up after %llu calm seconds (auto_res = 0 in sdmc:/3ds-nx/switch.txt: never)\n",
+            cur, cur - 1, pct, n, (unsigned long long)vblanks, (unsigned long long)hold);
+    } else if (auto_drop) {
+        if (!calm) calm_since = now;
+        else if (now - calm_since >= hold * 1000000000ull && now - changed >= hold * 1000000000ull) {
+            auto_drop--, changed = calm_since = now, raised = true, skip = true;
+            LOG("[gl] automatic resolution: %ux -> %ux again, after %llu calm seconds\n", cur, cur + 1, (unsigned long long)hold);
+        }
+    }
+}
+
+// The screens into the window, from the frontend's GPU thread. rects: which screen (0 top, 1 bottom) and where it goes, in a 1280x720
+// window with y down; a layout may leave a screen out or show one more than once, drawn in order. cpu_pixels converts a screen guest
+// memory holds, for an LCD buffer no display image is for.
+void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[5], int nrects, const int *widths,
+                void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *), const int *cross, const u32 *overlay, u32 overlay_version) {
     state_valid = pipe_valid = false;
     if (!active || !ensure_gl()) return;
-    if (const u32 w = wanted_scale(); w != res_scale) rescale(w);
+    if (const u32 w = target_scale(); w != res_scale) rescale(w);
     trim_textures();
     const u64 present_t0 = now_ns();
     if (frame_log == 2) {
@@ -4224,8 +4819,8 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[4], const 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         check_gl("a shared screen");
     }
-    for (int s = 0; s < 2; s++) {
-        const int *r = rects[s];
+    for (int i = 0; i < nrects; i++) {
+        const int s = rects[i][0] ? 1 : 0, *r = rects[i] + 1;
         if (r[2] <= 0 || !fb[s].valid || !fb[s].addr_left) continue;
         glViewport(r[0], 720 - r[1] - r[3], r[2], r[3]);
         draw_screen(s);
@@ -4270,9 +4865,21 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[4], const 
     }
     const u64 swap_t0 = now_ns();
     eglSwapBuffers(egl_display, egl_surface);
-    swap_ns += now_ns() - swap_t0;
+    const u64 swap_dt = now_ns() - swap_t0;
+    swap_ns += swap_dt;
+    auto_scale_step(swap_dt);
     // a state the uber shader stands in for gets its own, one a frame: the uber shader is far slower to draw with on this GPU (log,
-    // 2026-11-21: 25% of the draws with it, 5 to 8 fps in Clock Town and the title screen; 30 once the 40 waiting were compiled)
+    // 2026-11-21: 25% of the draws with it, 5 to 8 fps in a town and the title screen; 30 once the 40 waiting were compiled)
+    {  // shader_wait: the method chosen in the menu since the last frame (the compile thread, if this is the first), and method 4's wait
+        static int wait_seen = wait_method.load();
+        const int wm = wait_method.load();
+        if (wm != wait_seen) {
+            wait_seen = wm;
+            LOG("[gl] shader_wait = %d now (%s), from the menu\n", wm, wait_name(wm));
+        }
+        if (wm && !async_tried) async_start();
+        wait_budget_ns = wm == 4 ? (u64)wait_ms.load() * 1000000 : 0;
+    }
     if (!compile_pending()) preload_step();  // (one shader a frame at most, the game's own first)
     if (reset_wanted.exchange(false)) reset_caches();
     if (const int c = clamp_wanted.exchange(-1); c >= 0) {
@@ -4290,8 +4897,27 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[4], const 
         last_log = g_frame;
         LOG("[gl] display transfers on the GPU: %u, done in memory after all: %u, display images %zu; into textures on the GPU %u\n", deferred_count,
             materialized_count, displays.size(), tex_transfers);
-        LOG("[gl] uber shader: %llu draws, %zu states waiting for their own shader; targets copied taller for sampling %llu\n",
-            (unsigned long long)uber_draws, fs_pending.size(), (unsigned long long)padded_copies);
+        LOG("[gl] uber shader: %llu draws, %zu states waiting for their own shader; targets copied taller for sampling %llu, textures inside "
+            "targets kept on the GPU %llu\n",
+            (unsigned long long)uber_draws, fs_pending.size(), (unsigned long long)padded_copies, (unsigned long long)piece_targets);
+        piece_targets = 0;
+        {  // shader_wait: to tell the methods apart in a log
+            u32 bg = sw_bg_made;
+#ifdef DKGL
+            static unsigned bg_seen;
+            unsigned waiting = 0, made = 0;
+            dkgl_compile_status(&waiting, &made);  // (dkgl.cpp's compile thread makes them)
+            bg = made - bg_seen, bg_seen = made;
+#endif
+            LOG("[gl] shader wait: method %d (asked %d: %s); draws left out %llu, with a similar state's shader %llu, with their own after a wait "
+                "%llu; stages made in the background %u, made or loaded on the GPU thread %u; the GPU thread making or waiting for shaders "
+                "%llu ms in all, %llu ms the longest\n",
+                wait_now(), wait_method.load(), wait_name(wait_method.load()), (unsigned long long)sw_skipped, (unsigned long long)sw_like,
+                (unsigned long long)sw_waited, bg, sw_here_made, (unsigned long long)(sw_wait_ns / 1000000), (unsigned long long)(sw_wait_max / 1000000));
+            sw_skipped = sw_like = sw_waited = 0;
+            sw_bg_made = sw_here_made = 0;
+            sw_wait_ns = sw_wait_max = 0;
+        }
         LOG("[gl] fills also cleared in larger targets over them: %u; depth targets made colour for sampling %llu\n", bands_cleared,
             (unsigned long long)depth_colour_passes);
         LOG("[gl] textures deleted unused: %u; waiting for the GPU in the stream ring: %llu ms\n", tex_trimmed, (unsigned long long)(ring_wait_ns / 1000000));

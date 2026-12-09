@@ -101,6 +101,67 @@ DrawState fs_normal(const DrawState &in) {
     return ds;
 }
 
+// fs_normal's state without the combiner stages whose result nothing reads. A game sets only the stages a material uses and leaves
+// the others as the last material had them; when a stage reads neither the previous one nor the buffer, everything before it is
+// computed and thrown away, and each material drawn before left another such remainder: game K's boss asked for 80 to 140 "new" shaders
+// each visit, most of them twins in all but those dead stages (console, 2026-12-08: 16382 combiner setups in its log, 2375 single
+// stages). Walked from the last stage back, keeping for each what is still read after it: the previous output, the buffer (a stage's
+// output reaches it two stages later, through nxt), each as colour and alpha. A stage nobody reads leaves the list, or, when a
+// stage that stays reads the buffer (which moves on once a stage), becomes a plain one. Lighting no stage reads is left out too.
+// For the shader's text only (gl_backend.cpp, tools/switch/fixed_shaders.cpp): the keys in the logs are as they were.
+DrawState fs_live(const DrawState &in) {
+    DrawState ds = in;
+    if (!ds.need_shade) return ds;
+    auto operands = [](u32 op) { return op == 4 || op == 8 || op == 9 ? 3 : op == 1 || op == 2 || op == 3 || op == 5 || op == 6 || op == 7 ? 2 : 1; };
+    const u32 n = ds.tev_count;
+    bool out_c = true, out_a = true, buf_c = false, buf_a = false, nxt_c = false, nxt_a = false;  // read after the stage
+    bool live[6] = {}, reads_buf = false, reads_light = false;
+    for (int p = (int)n - 1; p >= 0; p--) {
+        TevStageState &t = ds.tev[ds.tev_list[p]];
+        const bool whole = t.cop == 7;  // (dot3 into colour and alpha: the alpha is the colour's)
+        bool rc = out_c || (t.upd_rgb && nxt_c), ra = out_a || (t.upd_a && nxt_a);
+        if (!nxt_c) t.upd_rgb = false;
+        if (!nxt_a) t.upd_a = false;
+        // before the stage: nxt becomes the buffer, and stays nxt where the stage doesn't write it
+        const bool pn_c = buf_c || (!t.upd_rgb && nxt_c), pn_a = buf_a || (!t.upd_a && nxt_a);
+        bool po = false, pb = false;  // the previous output and the buffer, read by this stage (a modifier may take any channel)
+        if (whole) rc = rc || ra;
+        if (rc) {
+            for (int j = 0; j < operands(t.cop); j++) {
+                po |= t.csrc[j] == 15, pb |= t.csrc[j] == 13;
+                reads_light |= t.csrc[j] == 1 || t.csrc[j] == 2;
+            }
+        } else {
+            t.cop = 0, t.cmul = 1;
+            for (int j = 0; j < 3; j++) t.csrc[j] = t.cmod[j] = 0;
+        }
+        if (ra && !whole && t.aop != 6 && t.aop != 7) {
+            for (int j = 0; j < operands(t.aop); j++) {
+                po |= t.asrc[j] == 15, pb |= t.asrc[j] == 13;
+                reads_light |= t.asrc[j] == 1 || t.asrc[j] == 2;
+            }
+        } else if (!ra && !whole) {
+            t.aop = 0, t.amul = 1;
+            for (int j = 0; j < 3; j++) t.asrc[j] = t.amod[j] = 0;
+        }
+        live[p] = rc || ra;
+        reads_buf |= pb;
+        out_c = out_a = po;
+        buf_c = buf_a = pb;
+        nxt_c = pn_c, nxt_a = pn_a;
+    }
+    if (!reads_buf) {  // (no buffer to keep in step: the dead stages go, and nobody's output need reach it)
+        u32 k = 0;
+        for (u32 p = 0; p < n; p++) {
+            ds.tev[ds.tev_list[p]].upd_rgb = ds.tev[ds.tev_list[p]].upd_a = false;
+            if (live[p]) ds.tev_list[k++] = ds.tev_list[p];
+        }
+        ds.tev_count = k;
+    }
+    if (ds.lighting && !reads_light) ds.lighting = false;
+    return ds;
+}
+
 // the DrawState fields gen_fs() and build_pipeline() depend on, from a key (inverse of fs_key)
 DrawState decode_key(const std::string &k) {
     DrawState ds{};

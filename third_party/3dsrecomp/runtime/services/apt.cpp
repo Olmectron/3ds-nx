@@ -1,8 +1,11 @@
 // APT: applet manager. Only the application slot exists; the home menu and the applets are absent (library applets
 // run as HLE, system applets such as the browser close as soon as they start).
+#include <chrono>
 #include <deque>
+#include <thread>
 
 #include "../service.h"
+#include "../amiibo.h"
 #include "../swkbd.h"
 #include "services.h"
 
@@ -55,6 +58,28 @@ static void applet_receive(u32 id, u32 signal, u32 ptr, u32 size) {
 static void system_applet_receive(u32 id, u32 signal) {
     if (signal != 16) return;  // RequestForSysApplet
     send_parameter({id, 0x300, 3, nullptr, {}});   // Response
+    if (id == 0x119) {
+        // amiibo Settings: a game starts it for a figure with no owner and nickname yet, and scans the figure again when it is back. The
+        // host's own settings do that where there are some (amiibo::settings); the game is woken only when the player is done there.
+        // Without them it is woken after a moment, not at once: a game puts its sound to sleep for the applet, and one woken before
+        // that had finished lost its sound for good and then hung waiting for it (2026-12-09, after the second start).
+        bool not_set_up = true;
+        {
+            amiibo::Figure f;
+            uint32_t serial = 0;
+            if (amiibo::poll(&f, &serial)) not_set_up = !f.registered;
+        }
+        std::thread([id, not_set_up] {
+            const auto began = std::chrono::steady_clock::now();
+            const bool ran = amiibo::settings(not_set_up);
+            LOG("[apt] amiibo Settings: %s\n", ran ? "the console's own ran" : "none here, back to the game");
+            std::this_thread::sleep_until(began + std::chrono::milliseconds(1500));
+            Lock lk(kmutex);
+            run_when_quiescent([id] { send_parameter({id, 0x300, 10, nullptr, {}}); });  // WakeupByExit
+            schedule_async();
+        }).detach();
+        return;
+    }
     send_parameter({id, 0x300, 10, nullptr, {}});  // WakeupByExit: back to the application
 }
 
@@ -309,6 +334,12 @@ struct AptService : Service {
             u32 id = ipc[1], size = ipc[2], src = ipc[6];
             LOG("[apt] Start%sApplet %x size %x\n", ipc.cmd() == 0x1F ? "System" : "Library", id, size);
             std::vector<u8> buf(gptr(src), gptr(src) + size);
+            if (ipc.cmd() == 0x1F && id == 0x119) {  // (its request isn't documented anywhere: kept in the log to learn it)
+                std::string hex;
+                char b[4];
+                for (size_t i = 0; i < buf.size() && i < 0x60; i++) snprintf(b, sizeof b, "%02x%s", buf[i], (i & 3) == 3 ? " " : ""), hex += b;
+                LOG("[apt] amiibo Settings request: %s\n", hex.c_str());
+            }
             if (ipc.cmd() != 0x1F) applet_run(id, buf, get_object(ipc[4]));
             ipc.ok();
             break;

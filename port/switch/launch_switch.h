@@ -14,7 +14,22 @@ struct Options {
     bool gpu_effects;    // frame copies into textures on the GPU (gl_backend.cpp's gl_set_effects); off: through memory, slower, exact
     int gpu_vs;          // vertex programs: 1 on the GPU, 0 on the CPU (2: on the GPU, each checked once: switch.txt only)
     bool shader_bar;     // a bar at the bottom while shaders are made during the game
+    // readings under the frame rate while the game plays (the in-game menu's Advanced): the resolution; the clocks and their load.
+    // (The clock_* keys of 2026-12-08, the console's clocks for this game, are not read: nothing here changes a clock.)
+    bool show_res, show_stats;
+    int log_level;  // the log: 0 crashes only, 1 normal, 2 detailed (rt.h's rt_log_set_level; the in-game menu's Advanced)
     unsigned r3_layouts;  // the screen layouts R3 goes through, a bit each (frontend_switch.cpp's layouts); never 0
+    // The game's language (3DS numbers: 0 Japanese, 1 English, ... 11 Chinese (traditional)); -1 the console's. language_known: this
+    // file has it (else the game's settings.ini says, as before this screen had it). in: languages, the ones the game's regions have (a
+    // bit each), and console_language, the console's own as a 3DS number (-1 none)
+    int language;
+    bool language_known;
+    unsigned languages;
+    int console_language;
+    // The save slot (1-9; runtime's kernel::g_save_slot), chosen only here, before the game starts. in: slots_used, the slots with a
+    // save (bit n for slot n)
+    int save_slot;
+    unsigned slots_used;
 };
 // the options of a game that never changed one: what "Restore default options" sets
 Options defaults();

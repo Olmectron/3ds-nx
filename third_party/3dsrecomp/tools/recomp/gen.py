@@ -6,6 +6,7 @@ call chain whose host frames were unwound. Guest registers live in C locals insi
 across calls. Direct calls are C calls followed by a check that the callee returned where expected; tail branches
 and indirect jumps are `musttail` calls.
 """
+import bisect
 import os
 import re
 import struct
@@ -404,15 +405,27 @@ class Analyzer:
         p = img.read32(a - 4)
         if p is None or p >> 28 != 14 or (p >> 12) & 15 != rm:
             return None
+        size, first = 1, 2
         if (p & 0x0FF00FF0) == 0x07D00000:
             signed = False
         elif (p & 0x0FF00FF0) == 0x019000D0:
             signed = True
+        elif (p & 0x0FF00FF0) in (0x019000B0, 0x019000F0):
+            # the halfword form, the entry at base + 2 * index: `add rb, rb, rx ; ldr[s]h rm, [rb, rx]` or
+            # `add rx, rx, rx ; ldr[s]h rm, [rb, rx]` (GCC; a 3DS game's single-screen mod, 2026-12-08: a case of its file select
+            # menu was never recompiled). The index's `cmp` and the base's literal load come before that add.
+            signed = (p & 0xF0) == 0xF0
+            size, first = 2, 3
+            rb0, rx0 = (p >> 16) & 15, p & 15
+            q = img.read32(a - 8)
+            if q is None or q not in (0xE0800000 | rb0 << 16 | rb0 << 12 | rx0, 0xE0800000 | rx0 << 16 | rb0 << 12 | rb0,
+                                      0xE0800000 | rx0 << 16 | rx0 << 12 | rx0):
+                return None
         else:
             return None
         rb, rx = (p >> 16) & 15, p & 15
         n = base = None
-        for back in range(2, 40):
+        for back in range(first, 40):
             q = a - 4 * back
             w = img.read32(q)
             if w is None:
@@ -429,9 +442,10 @@ class Analyzer:
             elif n is None and self.writes(q, rx):
                 return None
             if base is None and self.writes(q, rb):
-                if (w & 0x0FFFF000) != (0x059F0000 | (rb << 12)) or w >> 28 != 14:
+                # ldr rb, [pc, #+-imm]: the literal pool can be behind the jump too (the halfword table above, `ldr r3, [pc, #-772]`)
+                if (w & 0x0F7FF000) != (0x051F0000 | (rb << 12)) or w >> 28 != 14:
                     return None
-                base = img.ro_read(q + 8 + (w & 0xFFF))
+                base = img.ro_read(q + 8 + ((w & 0xFFF) if w & 0x00800000 else -(w & 0xFFF)))
                 if base is None:
                     return None
             if n is not None and base is not None:
@@ -440,12 +454,19 @@ class Analyzer:
             return None
         targets = []
         for k in range(n):
-            s = img.seg_of(base + k)
-            if s is None:
-                return None
-            v = s.data[base + k - s.addr]
-            if signed and v >= 0x80:
-                v -= 0x100
+            if size == 2:
+                v = img.read16(base + 2 * k)
+                if v is None:
+                    return None
+                if signed and v >= 0x8000:
+                    v -= 0x10000
+            else:
+                s = img.seg_of(base + k)
+                if s is None:
+                    return None
+                v = s.data[base + k - s.addr]
+                if signed and v >= 0x80:
+                    v -= 0x100
             t = a + 8 + 4 * v
             if not img.in_text(t):
                 return None
@@ -708,6 +729,10 @@ class Emitter:
         # return site, so one decoder doesn't cost the whole game the fast code.
         self.safe_ranges = []
         self.cur_abi = False
+        # RECOMP_PROBE=addr,addr,... (hex, when the game is generated): a debugging aid. The code at each of those instructions first
+        # tells the runtime (rt_probe, core.cpp), which logs the registers there the first times and then how often: which way a
+        # game's or a mod's code goes, without a debugger (a mod's menu on the wrong screen, 2026-12-08). Not for a game's release.
+        self.probes = {int(x, 16) & ~1 for x in os.environ.get('RECOMP_PROBE', '').replace(' ', ',').split(',') if x.strip()}
 
     def is_safe(self, addr):
         return any(lo <= (addr & ~1) < hi for lo, hi in self.safe_ranges)
@@ -718,6 +743,13 @@ class Emitter:
     KEPT = (4, 5, 6, 7, 8, 9, 10, 11, 13)
     KEEP = 'u32 ' + ', '.join('k%d = c->r[%d]' % (r, r) for r in KEPT) + ';'
     BACK = ' '.join('c->r[%d] = k%d;' % (r, r) for r in KEPT)
+
+    def back(self, target):
+        """BACK for a call or jump from safe-mode code into fast code at target: the registers the target hands back on purpose
+        (custom_out) are its results, not stale slots. A code patch's hook redoes the instruction it replaced: one code mod's
+        at 0x0018b320 ends with add r4, r0, #0x100, and its caller, in game Z3's safe range, got its old r4 back (2026-12-07)"""
+        mo = mask_regs(self.custom_out.get(target, 0) | self.custom_out.get(target & ~1, 0))
+        return ' '.join('c->r[%d] = k%d;' % (r, r) for r in self.KEPT if r not in mo)
 
     def leaves_safe(self):
         """whether the function being emitted is safe-mode code in a build that also has fast code"""
@@ -826,7 +858,7 @@ class Emitter:
         # A piece that leaves by a branch into another one hands its registers on through c->r (SO before the tail call), so
         # what its first instruction pushes isn't only its own: a code patch's hook (the game branches into it mid-function: push
         # everything, call, pop everything, the instruction it replaced, branch back) loaded them as 0 and gave the rest of the
-        # game's function zeros in r4-r11. Project Restoration's characters stood still and the pad did nothing (2026-12-07).
+        # game's function zeros in r4-r11. one code mod's characters stood still and the pad did nothing (2026-12-07).
         leaves = abi and any((i.kind == B and ((i.target | th) in self.an.funcs) and i.target != start) or
                              (i.falls_through and i.addr + i.size not in insts) for i in insts.values())  # (falls into the next one)
         if abi and any(i.kind in (CALL, ICALL) for i in insts.values()):
@@ -920,6 +952,8 @@ class Emitter:
                 out.append('  goto L_%x;' % prev_falls)
             if a in labels:
                 out.append('L_%x:' % a)
+            if a in self.probes:  # (RECOMP_PROBE: the registers in the CPU first, as at a call)
+                out.append('  { void rt_probe(CPU *, u32); SO(); rt_probe(c, 0x%xu); }' % (a | th))
             out.append(self.emit_ins(i, key, insts))
             prev_falls = None
             if i.falls_through:
@@ -929,7 +963,7 @@ class Emitter:
                 else:
                     # a tail call into the following function
                     if self.leaves_safe() and not self.is_safe(nxt):
-                        out.append('  { SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(nxt | th), self.BACK))
+                        out.append('  { SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(nxt | th), self.back(nxt | th)))
                     elif abi and i.kind == CALL and i.target in an.setjmp:
                         # the game's setjmp has just returned: the rest of this function through the runtime, which comes back to it
                         # when the game's longjmp asks for this return address (Analyzer.find_setjmp)
@@ -956,7 +990,7 @@ class Emitter:
         elif i.kind == B:
             t = i.target
             if (t | th) in an.funcs and t != (key & ~1) and self.leaves_safe() and not self.is_safe(t):
-                body.append('{ SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(t | th), self.BACK))
+                body.append('{ SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(t | th), self.back(t | th)))
             elif (t | th) in an.funcs and t != (key & ~1):
                 body.append('c->pad = lr0; SO(); __attribute__((musttail)) return %s(c, 0x80000000u);' % fname(t | th))
             elif t <= i.addr:
@@ -977,11 +1011,16 @@ class Emitter:
         elif i.kind == CALL and self.cur_abi and self.is_safe(i.target):
             # Into safe-mode code from fast code: it gets every register, and may come back through the dispatcher any number of times
             # (its pieces return to each other in ways the calling convention doesn't describe) before it returns here.
-            body.append('SO(); %s(c, 0); while (__builtin_expect(c->pc != 0x%xu, 0)) rt_dispatch(c, 0); SI();' % (fname(i.target), i.link | th))
+            # It may also leave this function for it: a mod's hook, called with `bl` from the game's code, that ends by popping this
+            # function's frame or by branching to its epilogue returns to this function's caller, not here. The loop then ran the caller's
+            # return address as if it were more of the hook. game Z1's single-screen mod has seven such hooks (0x4191e4, 0x373ab0, 0x2d84c8,
+            # 0x42bf48, 0x2e27c0, 0x42c714, 0x3a75f0). The hook's code restored the saved registers into the CPU itself (2026-12-08).
+            body.append('SO(); %s(c, 0); while (__builtin_expect(c->pc != 0x%xu, 0)) { if (c->pc == lr0) return; rt_dispatch(c, 0); } SI();' % (
+                fname(i.target), i.link | th))
             self.stats['calls_into_safe'] += 1
         elif i.kind == CALL and self.leaves_safe() and not self.is_safe(i.target):
             body.append('{ SO(); %s %s(c, 0); %s if (__builtin_expect(c->pc != 0x%xu, 0)) return; SI(); }' % (
-                self.KEEP, fname(i.target), self.BACK, i.link | th))
+                self.KEEP, fname(i.target), self.back(i.target), i.link | th))
             self.stats['calls_out_of_safe'] += 1
         elif i.kind == ICALL and self.leaves_safe():
             body.append('{ SO(); c->pc = tpc; if (%s) rt_dispatch(c, 0); else { %s rt_dispatch(c, 0); %s } '
@@ -1095,7 +1134,8 @@ class Emitter:
     def flag_demand(self, key, insts, returns_flags, reading_tails):
         """What one function's flag liveness asks of the others: (the functions it calls with a flag live after the call, whether a
         flag is live at its entry). returns_flags: its callers read flags after it; reading_tails: the functions it leaves into that
-        read flags on entry. Both only ever add to the answer, which is what lets solve_flags ask again only where one changed."""
+        read flags on entry, and the functions it calls that do (the flags pass into the call). Both only ever add to the answer,
+        which is what lets solve_flags ask again only where one changed."""
         an = self.an
         start = key & ~1
         lo = flags.liveness(insts, key & 1, start, an.funcs, returns_flags, reading_tails)
@@ -1104,7 +1144,9 @@ class Emitter:
         entry = False
         if first is not None:
             r, w = flags.rw(first)
-            if first.kind in (CALL, ICALL):
+            if first.kind == CALL and first.target in reading_tails:
+                entry = True
+            elif first.kind in (CALL, ICALL):
                 entry = bool(flags.COND_READS[first.cond])
             else:
                 entry = bool((lo[start] & ~(w if first.cond == 14 else 0)) | r)
@@ -1117,10 +1159,13 @@ class Emitter:
         several instructions past its push.
         Every rule only adds marks, and a mark only makes a function's liveness ask for more, so the marks are the smallest set
         closed under the rules whatever the order they are applied in: a function is asked again (ask: flag_demand for a list of
-        (key, returns_flags, reading_tails)) only when one of the two things its answer depends on changed."""
+        (key, returns_flags, reading_tails)) only when one of the two things its answer depends on changed.
+        A function that reads flags on entry also takes them from the calls into it that have flags live after them (a mod's hook
+        standing in for one instruction of the game, flags.liveness): those callers are asked again when it is marked."""
         funcs = self.an.funcs
         fr, fre, tails = set(), set(), {}
         users = defaultdict(list)  # a function -> the functions that leave into it
+        callees, callers = defaultdict(set), defaultdict(set)  # the calls made with flags live after them, both ways
         for k, f in zip(keys, facts):
             fr.update(f[0])
             if f[1]:
@@ -1141,7 +1186,7 @@ class Emitter:
                         work.append(t)
 
         def asked(k):
-            return k in fr, tuple(t for t in tails.get(k, ()) if t in fre)
+            return k in fr, tuple(sorted({t for t in tails.get(k, ()) if t in fre} | {t for t in callees.get(k, ()) if t in fre}))
 
         new_fr, new_fre = set(fr), set(fre)
         close(new_fr)
@@ -1149,7 +1194,9 @@ class Emitter:
         todo, answers = keys, [f[3] for f in facts]
         while True:
             for k, (calls, entry) in zip(todo, answers):
+                callees[k].update(calls)
                 for t in calls:
+                    callers[t].add(k)
                     if t not in fr:
                         fr.add(t)
                         new_fr.add(t)
@@ -1157,7 +1204,7 @@ class Emitter:
                     fre.add(k)
                     new_fre.add(k)
             close(new_fr)
-            again = {k for k in new_fr if k in funcs} | {k for t in new_fre for k in users.get(t, ())}
+            again = {k for k in new_fr if k in funcs} | {k for t in new_fre for k in users.get(t, ())} | {k for t in new_fre for k in callers.get(t, ())}
             new_fr, new_fre = set(), set()
             jobs = [(k,) + asked(k) for k in sorted(again)]
             jobs = [j for j in jobs if j[1:] != last.get(j[0], (False, ()))]
@@ -1192,7 +1239,9 @@ class Emitter:
             if n.startswith('stm r13!') or n.startswith('vstm sp!') or n == 'push' or (n.startswith('str ') and '[r13' in n):  # a save
                 # a save doesn't define the register: code that reads it after the push still reads its caller's value. A code
                 # patch's hooks do this (push everything, mov r0, r6, call): read as defined, r6 came in as 0 (2026-12-07)
-                saved |= rd
+                # Only what still holds the caller's value is saved: a hook that redoes the instruction it replaced before its push
+                # (one code mod's at 0x003168fc: mov r4, r1, then push everything) hands that register back changed (2026-12-07)
+                saved |= rd & ~st
             else:
                 reads |= rd & ~st
             st |= wr
@@ -1451,6 +1500,68 @@ def jobs_wanted(arg):
     return max(1, n)
 
 
+def whole_pieces(an, keys, ranges, log=print):
+    """The safe ranges, each end moved up so that it doesn't cut a function between two of its pieces. A range given by a margin
+    (the video decoder's) ends at any address: game Z1's ended at 0x4c60fc, the return address of a blx in the function at
+    0x4c60c0 and a piece of its own. The first piece, safe, fell into the second, fast, as into a function that keeps the calling
+    convention: it put back r4-r11 and sp as they were before, over the ones the second piece had just popped, and the caller went
+    on with a stack pointer 32 bytes low. The game ended at "jump to 00000000" when a chest's item was taken (2026-12-09)."""
+    starts = sorted(set(k & ~1 for k in keys))
+    out = []
+
+    def unframed(key):
+        # A piece of the function before it, not a function of its own that happens to follow a call that never returns: it
+        # saves no lr at its start, yet takes registers off the stack (ldm sp!, {...}; Thumb pop). Without this test game K's
+        # range grew by 360 KB of functions that end in such calls.
+        if an.saves_lr(key):
+            return False
+        insts, _ = an.explore(key)
+        if key & 1:
+            return any((i.word & 0xFE00) == 0xBC00 for i in insts.values())
+        return any((i.word & 0x0FFF0000) == 0x08BD0000 for i in insts.values())
+    for lo, hi in ranges:
+        while True:
+            more = hi
+            for k in keys:
+                start, th = k & ~1, k & 1
+                if not lo <= start < hi:
+                    continue
+                insts, _ = an.explore(k)
+                for a, i in insts.items():
+                    nxt = a + i.size
+                    if i.falls_through and nxt not in insts and nxt >= hi and (nxt | th) in an.funcs and unframed(nxt | th):
+                        # the piece it falls into, up to the next function's start
+                        j = bisect.bisect_right(starts, nxt)
+                        more = max(more, starts[j] if j < len(starts) else nxt + 4)
+            if more == hi:
+                break
+            log('safe range %x-%x: its end cut a function in two, moved to %x' % (lo, hi, more))
+            hi = more
+        out.append((lo, hi))
+    # The same away from a range's end: a mod's hook that goes back into the middle of the game's function it was hooked from
+    # (one code mod's at 0x8762ec, back to 0x174e0c) runs on into that function's next piece, which pops the frame.
+    # That piece is made safe as well, as a range of its own.
+    while True:
+        new = set()
+        for k in keys:
+            start, th = k & ~1, k & 1
+            if not any(lo <= start < hi for lo, hi in out):
+                continue
+            insts, _ = an.explore(k)
+            for a, i in insts.items():
+                nxt = a + i.size
+                if (i.falls_through and nxt not in insts and (nxt | th) in an.funcs
+                        and not any(lo <= nxt < hi for lo, hi in out) and unframed(nxt | th)):
+                    j = bisect.bisect_right(starts, nxt)
+                    new.add((nxt, starts[j] if j < len(starts) else nxt + 4))
+        if not new:
+            break
+        for lo, hi in sorted(new):
+            log('safe range %x-%x added: safe code runs on into this piece of a function' % (lo, hi))
+        out += sorted(new)
+    return out
+
+
 def main():
     import argparse
     from .image import Image
@@ -1484,7 +1595,7 @@ def main():
     keys = an.discover()
     em = Emitter(an, args.outdir)
     em.abi = args.abi
-    em.safe_ranges = [tuple(int(x, 16) for x in r.split('-')) for r in args.safe_range]
+    em.safe_ranges = whole_pieces(an, keys, [tuple(int(x, 16) for x in r.split('-')) for r in args.safe_range])
     if pool:
         pool.tell('program', (keys, sorted(an.setjmp), em.abi, em.safe_ranges, em.flag_opt))
         an.cache.clear()  # (the other processes decode what they are given: this one is done with its instructions)

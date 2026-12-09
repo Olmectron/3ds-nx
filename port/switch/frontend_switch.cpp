@@ -14,6 +14,8 @@
 // C-stick. Touch the screen where the bottom screen is drawn. L-stick press: a pointer on the bottom screen (docked play), moved by the
 // left stick, ZR touches; L-stick press again gives the stick back to the game (as Toronja has it). R-stick press: the next screen
 // layout (of the ones the menu chose). + and - pressed together: the options menu; held together 6 s, the game closes cleanly.
+#include <dirent.h>
+#include <malloc.h>
 #include <switch.h>
 
 #include <pthread.h>
@@ -37,10 +39,12 @@
 #include <vector>
 
 #include "audio_iface.h"
+#include "clocks_switch.h"
 #include "frontend.h"
 #include "gpu_iface.h"
 #include "kernel.h"
 #include "launch_switch.h"
+#include "layouts_switch.h"
 #include "loader.h"
 #include "service.h"
 #include "services/services.h"
@@ -101,7 +105,22 @@ static struct {
     int texture_mb = 256;  // texture_mb: the texture pack's decoded pictures kept in memory
     bool mods = true;      // mods = 0|1: sdmc:/3ds-nx/mods/<title id>/romfs/ files over the game's (runtime/services/fs.cpp)
     bool shader_bar = true;  // shader_bar = 0|1: a bar at the bottom while shaders are made during the game (what a stutter then is)
+    int auto_res = 0;    // auto_res = 0|1|2: the resolution a step down where the GPU can't keep the game's pace: never, handheld, docked too
+    // Nothing here changes the console's clocks (the user, 2026-12-09: left to the tools that exist, sys-clk and the like; the menu had
+    // an overclocking view for a day). They are read: for the menu's recommendation and for show_stats.
+    bool show_res = false;    // Advanced > Show resolution: what the game is drawn at, under the frame rate
+    bool show_stats = false;  // Advanced > Show clocks and load: the CPU, GPU and memory clocks and how busy each is
+    int log_level = LOG_NORMAL;  // the log (rt.h): the game's own option, Advanced > Log
+    // shader_wait = 0-4: what a draw does while its shader is made (gl_backend.cpp's gl_set_shader_wait, 2026-12-08). 0: as before
+    // (uber and async_shaders decide); the rest make it on a background thread, the draw meanwhile 1: left out, 2: with the uber
+    // shader or left out, 3: with the uber or a similar state's shader, 4: waited for shader_wait_ms a frame (1-100), then as 3.
+    // The menu's Advanced has it too ("Shader compile"), for the session.
+    int shader_wait = 0, shader_wait_ms = 4;
+    // peek = a,b,...: guest words (hex addresses, up to 8) read at every VBlank, a line in the log each time one changes (500 lines at
+    // most): for finding what a game or a mod keeps in memory, as the PC build's RECOMP_PEEK
+    std::vector<u32> peek;
 } cfg;
+static int shader_wait_file;  // switch.txt's shader_wait: what "Restore default options" goes back to
 static void read_config() {
     FILE *f = fopen("sdmc:/3ds-nx/switch.txt", "r");
     if (!f) return;
@@ -124,12 +143,17 @@ static void read_config() {
         else if (k == "res_docked") cfg.res_docked = std::clamp(atoi(val), 1, 5);
         else if (k == "show_fps") cfg.show_fps = atoi(val) != 0;
         else if (k == "gpu_effects") cfg.gpu_effects = atoi(val) != 0;
-        else if (k == "layout") cfg.layout = std::clamp(atoi(val), 0, 3);
+        else if (k == "layout") cfg.layout = std::clamp(atoi(val), 0, layouts::MAX_LAYOUTS - 1);  // (held to the game's count at start)
         else if (k == "textures") cfg.textures = atoi(val) != 0;
         else if (k == "texture_mb") cfg.texture_mb = std::clamp(atoi(val), 32, 2048);
         else if (k == "mods") cfg.mods = atoi(val) != 0;
         else if (k == "shader_bar") cfg.shader_bar = atoi(val) != 0;
-        else if (k == "worker_cores") {
+        else if (k == "auto_res") cfg.auto_res = std::clamp(atoi(val), 0, 2);
+        else if (k == "shader_wait") cfg.shader_wait = shader_wait_file = std::clamp(atoi(val), 0, 4);
+        else if (k == "shader_wait_ms") cfg.shader_wait_ms = std::clamp(atoi(val), 1, 100);
+        else if (k == "peek") {
+            for (char *p = strtok(val, ", "); p && cfg.peek.size() < 8; p = strtok(nullptr, ", ")) cfg.peek.push_back((u32)strtoul(p, nullptr, 16));
+        } else if (k == "worker_cores") {
             cfg.worker_cores.clear();
             for (char *p = strtok(val, ", "); p; p = strtok(nullptr, ", ")) cfg.worker_cores.push_back(std::clamp(atoi(p), 0, 2));
         }
@@ -138,8 +162,12 @@ static void read_config() {
 }
 namespace gpu {
 void gl_set_scale(u32 handheld, u32 docked);  // gl_backend.cpp
+void gl_set_auto_res(int mode);               // gl_backend.cpp: switch.txt's auto_res
+bool gl_gpu_limited(u32 *pct, u32 *per100);   // gl_backend.cpp: the GPU is what holds the game under its pace now (measured)
+int gl_cpu_limited(u32 *busy, u32 *per100);   // gl_backend.cpp: 1 the game's own code is, 2 our GPU thread is (measured), 0 neither
 void gl_menu_open(bool open);                 // gl_backend.cpp: shaders waiting are made while it's open
 void gl_set_effects(bool on);                 // gl_backend.cpp: frame copies into textures on the GPU, or through memory
+void gl_set_shader_wait(int method, int ms);  // gl_backend.cpp: what a draw does while its shader is made (shader_wait)
 void gl_log_frame();                          // gl_backend.cpp: the next frame's draws into the log
 void gl_precise_position(int how);             // gl_backend.cpp: "precise" on vertex programs' positions (the game's render.txt)
 void gl_reset_caches();                       // gl_backend.cpp: textures, samplers, tables and shaders made again
@@ -149,6 +177,9 @@ void gl_compare_vertex(bool on);              // gl_backend.cpp: each vertex pro
 int gl_test_mode();  // gl_backend.cpp: the test it is running, -1 none
 void gl_preload_progress(u32 *done, u32 *total);  // gl_backend.cpp: the last sessions' shaders made so far, of how many
 }
+
+// The clocks really running, as the watchdog's clocks line reads them (CPU, GPU, memory, in Hz; 0 for one that can't be read)
+static void console_clocks(u32 hz[3]) { clocks::read(hz); }
 
 bool switch_gl_enabled() { return cfg.gl; }
 int switch_gpu_vs_mode() { return cfg.gpu_vs; }
@@ -167,9 +198,25 @@ void switch_gpu_worker_started(u32 tid) {
 // higher than the rest of our threads (0x3B, libnx's default; lower is higher): sound that's late is heard
 static void raise_priority() { svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C); }
 
-// measured for the watchdog: time the GPU thread spends on the game's command lists, and how often a guest thread wants the CPU
+// measured for the watchdog: time the GPU thread spends on the game's command lists, and how often a guest thread wants the CPU.
+// Running totals since 2026-12-08: the watchdog and switch_busy_window each take the difference since their own last reading.
 static std::atomic<u64> gpu_busy_ns{0};
 static std::atomic<u32> guest_samples{0}, guest_busy_samples{0};
+
+// The same two measures for gl_backend.cpp's windows (auto_scale_step, on the GPU thread: the CPU's verdict there): since the last
+// call, the GPU thread's time in command lists as % of the time passed, and the % of the hid thread's samples (234 a second) at
+// which a guest thread had the CPU. A window with under half a second of samples says 0 for the guest: too few to judge by.
+void switch_busy_window(u32 *render_pct, u32 *guest_pct) {
+    static u64 t_last, busy_last;
+    static u32 s_last, b_last;
+    const u64 now = armTicksToNs(armGetSystemTick()), busy = gpu_busy_ns.load();
+    const u32 s = guest_samples.load(), b = guest_busy_samples.load();
+    const u64 wall = now - t_last;
+    const u32 ds = s - s_last;
+    *render_pct = t_last && wall ? (u32)((busy - busy_last) * 100 / wall) : 0;
+    *guest_pct = ds >= 117 ? std::min<u32>((b - b_last) * 100 / ds, 100) : 0;
+    t_last = now, busy_last = busy, s_last = s, b_last = b;
+}
 
 // threads of our own with a stack size we choose (libnx's default pthread stack is small for the rasterizer)
 template <class F>
@@ -244,9 +291,15 @@ static void on_terminate() {
         }
     }
     LOG("[switch] std::terminate: %s\n", what.c_str());
+    clocks::release();
+    rt_log_crash("std::terminate");  // (crashes only: the lines kept in memory; and every level: to the card now)
     _exit(3);
 }
-static void on_exit() { LOG("[switch] exit() was called\n"); }
+static void on_exit() {
+    LOG("[switch] exit() was called\n");
+    clocks::release();
+    rt_log_sync();
+}
 
 void frontend_init() {
     log_memory("before the GPU");
@@ -284,22 +337,9 @@ static void gpu_thread() {
 }
 
 // ---------------------------------------------------------------- screen layouts
-struct Rect {
-    int x, y, w, h;
-    bool contains(int px, int py) const { return w > 0 && px >= x && py >= y && px < x + w && py < y + h; }
-};
-struct Layout {
-    const char *name;
-    Rect top, bottom;
-};
-// 1280x720: the top screen is 400x240, the bottom 320x240
-static const Layout layouts[] = {
-    {"side by side", {0, 120, 800, 480}, {800, 180, 480, 360}},
-    {"large top", {0, 72, 960, 576}, {960, 240, 320, 240}},
-    {"large bottom", {0, 0, 320, 192}, {320, 0, 960, 720}},
-    {"top only", {40, 0, 1200, 720}, {0, 0, 0, 0}},
-};
-constexpr int NLAYOUTS = sizeof layouts / sizeof *layouts;
+// layouts_switch.h: the five every game has, then the game's own (its layouts.txt, made in the PC tool)
+using layouts::Layout;
+using layouts::Rect;
 static std::atomic<int> layout_index{0};
 
 // the pointer, in bottom-screen pixels, while it's on (L3, docked play): shown until pointer_until (~0 while on, 0 off)
@@ -392,7 +432,6 @@ static void ov_text(int x, int y, const char *s, u32 c) {
 }
 static constexpr u32 OV_PANEL = 0xd8201810u, OV_TEXT = 0xffe8e8e8u, OV_DIM = 0xff909090u, OV_HI = 0xff40c8ffu, OV_BAR = 0xe0603020u;
 
-static const char *k_layout_names[] = {"Side by side", "Large top", "Large bottom", "Top only"};
 static const char *k_language_names[] = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)",
                                          "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
 // The menu has three views: the main one, the layouts R3 goes through, and Advanced (options only for a game that misbehaves with the
@@ -400,18 +439,32 @@ static const char *k_language_names[] = {"Japanese", "English", "French", "Germa
 enum MenuItem {
     M_RES_HANDHELD, M_RES_DOCKED, M_LAYOUT, M_R3_LAYOUTS, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_ADVANCED, M_RESTORE, M_CLOSE_GAME,
     M_BACK,
-    M_R3_0, M_R3_1, M_R3_2, M_R3_3,  // a layout each, in or out of R3's turn
-    M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME,
+    M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME, M_SHADER_WAIT,
+    M_LOG_LEVEL,  // the log: normal, detailed, crashes only (rt.h's rt_log_set_level)
+    M_SHOW_RES, M_SHOW_STATS,  // readings under the frame rate while the game plays: the resolution; the clocks and their load
     M_UP,  // back to the main view
     M_COUNT
 };
+constexpr int M_R3_BASE = 1000;  // M_R3_BASE + n: layout n, in or out of R3's turn (as many rows as the game has layouts)
 enum MenuView { V_MAIN, V_LAYOUTS, V_ADVANCED };
-static const std::vector<int> k_view_items[] = {
+static std::vector<int> k_view_items[] = {
     {M_RES_HANDHELD, M_RES_DOCKED, M_LAYOUT, M_R3_LAYOUTS, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_ADVANCED, M_RESTORE, M_CLOSE_GAME,
      M_BACK},
-    {M_R3_0, M_R3_1, M_R3_2, M_R3_3, M_UP},
-    {M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME, M_UP},
+    {M_UP},  // (menu_layout_rows: a row a layout, once the game's own are read)
+    {M_EFFECTS, M_VSHADERS, M_PRECISE, M_SHADER_WAIT, M_SHOW_RES, M_SHOW_STATS, M_LOG_LEVEL, M_LOGFRAME, M_UP},
 };
+// the row an item is on in a view (the row a view goes back to)
+static int view_row(int view, int item) {
+    const std::vector<int> &v = k_view_items[view];
+    return (int)(std::find(v.begin(), v.end(), item) - v.begin()) % (int)v.size();
+}
+static int main_row(int item) { return view_row(V_MAIN, item); }
+static void menu_layout_rows() {
+    std::vector<int> &v = k_view_items[V_LAYOUTS];
+    v.clear();
+    for (int i = 0; i < layouts::count(); i++) v.push_back(M_R3_BASE + i);
+    v.push_back(M_UP);
+}
 // what a view says above its rows
 static const std::vector<const char *> k_view_note[] = {
     {},
@@ -428,20 +481,84 @@ static int precise_choice = -1;       // exact vertex depth: -1 the game's own c
 static int precise_game = 1, precise_now = 1;  // the game's own choice (its render.txt), and the one this session runs with
 static std::atomic<int> quit_left{0};  // + and - held: seconds left before the game closes (0: not shown)
 
+// ---------------------------------------------------------------- the recommended clocks
+// The clocks recommended for this game (the user, 2026-12-08: the recommended ones said, per game; 2026-12-09: said in a line at the
+// top while the menu is open, for the player to set with a clock tool, as nothing here sets one). From what was
+// measured while it played, in this session and the ones before (gl_backend.cpp's 3 s windows, kept in
+// sdmc:/3ds-nx/launch/<game>.measured.txt): a CPU at 1785 MHz where the game's own code or our GPU thread held it under its pace, a GPU
+// at 460 MHz and memory at 1600 handheld where the GPU did, in 1% of the windows or more and 3 at least; the system's otherwise. Never
+// past the official maximums: those are the player's to choose. A game's render.txt can say its own (clock_cpu = 1785, ...; 0 the
+// system's), which come first. Docked, the GPU's official maximum is the system's own clock (768 MHz), so nothing past it is said.
+namespace gpu { void gl_limit_windows(u32 out[6]); }
+static u32 measured_base[6];          // the sessions before this one: windows handheld, docked; GPU slow handheld, docked; game code, GPU thread
+static int rec_game[clocks::COUNT] = {-1, -1, -1, -1};  // render.txt's, -1 none
+static std::string measured_path() { return std::string("sdmc:/3ds-nx/launch/") + RECOMP_GAME_NAME + ".measured.txt"; }
+static void measured_load() {
+    if (FILE *f = fopen(measured_path().c_str(), "r")) {
+        unsigned v[6];
+        char line[160];
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, " windows = %u %u %u %u %u %u", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6)
+                for (int i = 0; i < 6; i++) measured_base[i] = v[i];
+        fclose(f);
+    }
+}
+static void measured_all(u32 out[6]) {
+    u32 now[6];
+    gpu::gl_limit_windows(now);
+    for (int i = 0; i < 6; i++) out[i] = measured_base[i] + now[i];
+}
+static void measured_save() {
+    u32 v[6];
+    measured_all(v);
+    if (!v[0] && !v[1]) return;
+    if (FILE *f = fopen(measured_path().c_str(), "w")) {
+        fprintf(f, "# 3 s windows this game played (the in-game menu's recommended clocks): handheld, docked; the GPU the limit handheld,\n"
+                   "# docked; the game's own code the limit; our GPU thread the limit\nwindows = %u %u %u %u %u %u\n",
+                v[0], v[1], v[2], v[3], v[4], v[5]);
+        fclose(f);
+    }
+}
+// the recommended MHz per domain (0: the system's); *minutes: how long was measured
+static void recommended(int rec[clocks::COUNT], u32 *minutes) {
+    u32 w[6];
+    measured_all(w);
+    *minutes = (w[0] + w[1]) * 3 / 60;
+    auto often = [](u32 n, u32 of) { return n >= 3 && n * 100 >= of; };
+    const bool cpu = often(w[4] + w[5], w[0] + w[1]), gpu_hh = often(w[2], w[0]);
+    rec[clocks::CPU] = cpu ? 1785 : 0;
+    rec[clocks::GPU_HANDHELD] = gpu_hh ? 460 : 0;
+    rec[clocks::GPU_DOCKED] = 0;
+    rec[clocks::MEM] = gpu_hh ? 1600 : 0;
+    for (int d = 0; d < clocks::COUNT; d++)
+        if (rec_game[d] >= 0) rec[d] = rec_game[d];
+}
+
 static int precise_wanted() { return precise_choice < 0 ? precise_game : precise_choice; }
 static std::string menu_value(int item) {
+    if (item >= M_R3_BASE) return r3_layouts >> (item - M_R3_BASE) & 1 ? "On" : "Off";
     char b[64];
     switch (item) {
-    case M_RES_HANDHELD: snprintf(b, sizeof b, "%dx (%dx%d)", cfg.res_handheld, 400 * cfg.res_handheld, 240 * cfg.res_handheld); return b;
-    case M_RES_DOCKED: snprintf(b, sizeof b, "%dx (%dx%d)", cfg.res_docked, 400 * cfg.res_docked, 240 * cfg.res_docked); return b;
-    case M_FPS: return cfg.show_fps ? "On" : "Off";
-    case M_LAYOUT: return k_layout_names[layout_index.load() % NLAYOUTS];
-    case M_R3_LAYOUTS: {
-        const int n = __builtin_popcount(r3_layouts & 15);
-        snprintf(b, sizeof b, n == 4 ? "All 4  >" : "%d of 4  >", n);
+    case M_RES_HANDHELD:
+    case M_RES_DOCKED: {  // (what holds the game under its pace, and what to do about it, is above the rows: menu_advice)
+        const int s = item == M_RES_HANDHELD ? cfg.res_handheld : cfg.res_docked;
+        snprintf(b, sizeof b, "%dx (%dx%d)", s, 400 * s, 240 * s);
         return b;
     }
-    case M_R3_0: case M_R3_1: case M_R3_2: case M_R3_3: return r3_layouts >> (item - M_R3_0) & 1 ? "On" : "Off";
+    case M_LOG_LEVEL: {
+        static const char *const k[] = {"Crashes only", "Normal", "Detailed (bug report)"};
+        return k[std::clamp(cfg.log_level, 0, 2)];
+    }
+    case M_SHOW_RES: return cfg.show_res ? "On" : "Off";
+    case M_SHOW_STATS: return cfg.show_stats ? "On" : "Off";
+    case M_FPS: return cfg.show_fps ? "On" : "Off";
+    case M_LAYOUT: return layouts::at(layout_index).name.c_str();
+    case M_R3_LAYOUTS: {
+        const int n = __builtin_popcount(r3_layouts & layouts::all_bits()), all = layouts::count();
+        if (n == all) snprintf(b, sizeof b, "All %d  >", all);
+        else snprintf(b, sizeof b, "%d of %d  >", n, all);
+        return b;
+    }
     case M_EFFECTS: return cfg.gpu_effects ? "On" : "Off (slower, exact)";
     case M_VSHADERS: return cfg.gpu_vs ? "GPU" : "CPU (slower)";
     case M_PRECISE: {
@@ -451,6 +568,11 @@ static std::string menu_value(int item) {
         return s;
     }
     case M_SHADER_BAR: return cfg.shader_bar ? "On" : "Off";
+    case M_SHADER_WAIT: {  // (shader_wait: holds from the next draw; a test, with glitches while shaders are made)
+        static const char *k[] = {"Default", "1: skip the draw", "2: general shader or skip", "3: general or similar shader", "4: wait %d ms, then 3"};
+        snprintf(b, sizeof b, k[cfg.shader_wait], cfg.shader_wait_ms);
+        return b;
+    }
     case M_ADVANCED: return ">";
     case M_RESTORE: return restore_asked ? "press A again" : restored ? "done" : "press A";
     case M_LOGFRAME: return frame_asked ? "asked" : "press A";
@@ -472,18 +594,166 @@ static const char *menu_label(int item) {
     static const char *k[M_COUNT] = {"Resolution (handheld)", "Resolution (docked)", "Screen layout", "Layouts on R3", "Show FPS",
                                      "Shader compile bar", "Game language", "Share screens", "Advanced options", "Restore default options",
                                      "Close the game", "Back to the game",
-                                     "Side by side", "Large top", "Large bottom", "Top only",
                                      "GPU effects", "Vertex shaders", "Exact vertex depth", "Log one frame (bug report)",
-                                     "Back"};
+                                     "Shader compile", "Log", "Show resolution", "Show clocks and load", "Back"};
+    if (item >= M_R3_BASE) return layouts::at(item - M_R3_BASE).name.c_str();
     return k[item];
 }
+
+// What holds the game under its pace, and what to do about it: lines above the main view's rows, only while a verdict of
+// gl_backend.cpp's stands (gl_gpu_limited, gl_cpu_limited: measured over the 6 s before the menu was opened, kept while it is open).
+// The user asked for a warning with the real options and one recommended, not a change behind their back (2026-12-08). The first
+// line says what is the limit and the frame rate measured (frames per 100 VBlanks, as frames a second), the second the clocks really
+// running (console_clocks, the watchdog's clocks line), then the options, the recommended one first, chosen by rule:
+// - The GPU. Handheld, under 460 MHz: the GPU at 460 with a clock tool first, as it costs no picture (measured: one game at 3x,
+//   65% of the time waiting in the swap at 307 MHz); then the resolution a step down. In every other case the resolution a step
+//   down first, then a clock tool past the maximum. 460.8 MHz handheld and 768 MHz docked are the console's own
+//   maximums (its performance configurations); nothing changes a clock unless the player chooses it there, and
+//   anything past those is said to be at their own risk, with no value named: none was measured here.
+// - The game's own code. The resolution does not help and no row of the menu takes work off the game's core (vertex programs on
+//   the CPU, frame copies through memory and shader compiles are all the GPU thread's): a CPU overclock, up to 1785 MHz, the
+//   console's own maximum (what its loading mode runs at), is the one option.
+// - Our GPU thread. The rows that really load it, when they are off their defaults: Advanced's vertex shaders on the CPU and GPU
+//   effects off (both run on that thread); then the CPU overclock. Design choice, not yet measured on the console: how much each gives.
+// On the Switch 2 the clocks and sysmodules above don't apply: the resolution and the menu's own rows only.
+// The lines fit the panel: 52 characters.
+static std::vector<std::string> menu_advice() {
+    std::vector<std::string> a;
+    u32 pct = 0, per100 = 0, busy = 0;
+    const bool gpu_lim = gpu::gl_gpu_limited(&pct, &per100);
+    const int cpu_lim = gpu_lim ? 0 : gpu::gl_cpu_limited(&busy, &per100);
+    if (!gpu_lim && !cpu_lim) return a;
+    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    const int s = docked ? cfg.res_docked : cfg.res_handheld;
+    const u32 fps = per100 * 60 / 100;
+    char b[96];
+    int n = 0;
+    bool rec_given = false;
+    // an option, of one or two lines; the first that may be recommended is
+    auto opt = [&](const std::string &l1, const char *l2 = nullptr, bool may_rec = true) {
+        const bool rec = may_rec && !rec_given;
+        rec_given |= rec;
+        a.push_back("  " + std::to_string(++n) + ". " + l1 + (rec && !l2 ? " (recommended)" : ""));
+        if (l2) a.push_back(std::string("     ") + l2 + (rec ? " (recommended)" : ""));
+    };
+    auto res_step = [&] {
+        snprintf(b, sizeof b, "Resolution %dx -> %dx", s, s - 1);
+        if (s > 1) opt(b);
+    };
+#ifndef __SWITCH2__
+    u32 hz[3];
+    console_clocks(hz);
+    const u32 cpu_mhz = hz[0] / 1000000, gpu_mhz = hz[1] / 1000000;
+    auto cpu_overclock = [&] {
+        if (!cpu_mhz || cpu_mhz < 1780) opt("A clock tool (sys-clk): CPU 1785 MHz,", "the official maximum");
+    };
+#endif
+    if (gpu_lim) {
+        snprintf(b, sizeof b, "! The GPU is the limit here (about %u fps).", fps);
+        a.push_back(b);
+#ifdef __SWITCH2__
+        res_step();
+#else
+        if (gpu_mhz) {
+            snprintf(b, sizeof b, "  GPU %u MHz, CPU %u MHz, %s.", gpu_mhz, cpu_mhz, docked ? "docked" : "handheld");
+            a.push_back(b);
+        }
+        if (docked) {
+            res_step();
+            if (gpu_mhz && gpu_mhz < 760) opt("A clock tool (sys-clk): GPU docked 768 MHz", "(it runs under that now)");
+            else opt("A clock tool: GPU docked past 768 MHz,", "the official maximum: at your own risk", false);
+        } else if (gpu_mhz && gpu_mhz < 455) {
+            opt("A clock tool (sys-clk): GPU handheld 460", "MHz, the official maximum");
+            res_step();
+        } else {
+            res_step();
+            opt("A clock tool: GPU handheld past 460 MHz,", "the official maximum: at your own risk", false);
+        }
+#endif
+        if (s <= 1) a.push_back("  The resolution is already 1x.");
+    } else if (cpu_lim == 1) {
+        a.push_back("! The game's own code is the limit here:");
+        snprintf(b, sizeof b, "  its CPU core %u%% busy, about %u fps.", busy, fps);
+        a.push_back(b);
+#ifdef __SWITCH2__
+        a.push_back("  A lower resolution won't help.");
+#else
+        if (cpu_mhz) snprintf(b, sizeof b, "  CPU %u MHz. A lower resolution won't help.", cpu_mhz);
+        else snprintf(b, sizeof b, "  A lower resolution won't help.");
+        a.push_back(b);
+        cpu_overclock();
+        if (!n) a.push_back("  The CPU is at its official maximum already.");
+#endif
+        a.push_back("  No menu option takes work off that core.");
+    } else {
+        a.push_back("! Our render thread is the limit here:");
+#ifdef __SWITCH2__
+        snprintf(b, sizeof b, "  %u%% busy, about %u fps.", busy, fps);
+#else
+        if (cpu_mhz) snprintf(b, sizeof b, "  %u%% busy, about %u fps. CPU %u MHz.", busy, fps, cpu_mhz);
+        else snprintf(b, sizeof b, "  %u%% busy, about %u fps.", busy, fps);
+#endif
+        a.push_back(b);
+        if (!cfg.gpu_vs) opt("Advanced > Vertex shaders: GPU");
+        if (!cfg.gpu_effects) opt("Advanced > GPU effects: On");
+#ifndef __SWITCH2__
+        cpu_overclock();
+#endif
+        if (!n) a.push_back("  No option here lightens that thread.");
+    }
+    return a;
+}
+static std::atomic<bool> advice_shown{false};  // the menu shows advice now: redrawn once a second, as the clocks it quotes may change
+static std::string advice_logged;              // the advice last written to the log (menu_m held); empty again when the menu closes
 
 // The shaders made while the game plays (cfg.shader_bar): a bar at the bottom while they are, which is what a stutter then is. deko3d's
 // compile thread has a queue (made of made plus waiting since this burst began); OpenGL makes each on the spot, so its bar shows the
 // count made in this burst and stays a moment after the last. overlay_tick keeps these; the preload's own count (top right) comes first.
 static u32 bar_made, bar_total;   // in this burst: made, and made plus waiting (0: none waiting, a count only)
 static bool bar_shown;
-// the picture, again: the menu if it's open, the frame rate if it's asked for
+// Advanced > Show clocks and load (the user, 2026-12-09: the speeds the game runs at, CPU, GPU and memory, and how much of each is in
+// use; small, yet readable). Read once a second by overlay_tick:
+// - the clocks, as clocks_switch.cpp reads them (0 where the console doesn't say: the line then has no MHz);
+// - the CPU's load: the busier of the game's own threads and our GPU thread, each on a core of its own (what holds a game back is
+//   one core, not their mean);
+// - the GPU's: the driver's own figure, tenths of a percent (nvhost-ctrl-gpu's PMU load, what Status Monitor reads). Switch 1 only;
+// - the memory's: what the program has in use of what it was given, where the system's count tells (see below).
+extern "C" char *fake_heap_start, *fake_heap_end;  // (libnx: the heap malloc is given)
+static std::atomic<u32> stat_hz[3], stat_cpu{0}, stat_gpu{~0u}, stat_mem{0};  // (stat_gpu ~0: not known)
+static void stats_update() {
+    static u64 t_last, busy_last;
+    static u32 s_last, b_last;
+    const u64 now = armTicksToNs(armGetSystemTick()), busy = gpu_busy_ns.load();
+    const u32 sm = guest_samples.load(), bs = guest_busy_samples.load();
+    const u64 wall = now - t_last;
+    const u32 render = t_last && wall ? (u32)((busy - busy_last) * 100 / wall) : 0;
+    const u32 guest = sm != s_last ? (bs - b_last) * 100 / (sm - s_last) : 0;
+    t_last = now, busy_last = busy, s_last = sm, b_last = bs;
+    stat_cpu = std::min<u32>(100, std::max(render, guest));
+    u32 hz[3] = {};
+    clocks::read(hz);
+    for (int i = 0; i < 3; i++) stat_hz[i] = hz[i];
+    // (The system's count of what the program uses has the whole heap in it, taken at the start: 99% always. So that count less the
+    // heap, plus the part of the heap malloc has handed out.)
+    u64 used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    const u64 heap = (u64)(fake_heap_end - fake_heap_start), arena = mallinfo().arena;
+    if (used >= heap && arena <= heap) used = used - heap + arena;
+    // (97% and up: the program holds all its memory from the start, as on the Switch 2, where malloc has no heap of libnx's to
+    // subtract; that says nothing of what is in use, so no figure is shown)
+    const u32 mem = total ? (u32)(used * 100 / total) : ~0u;
+    stat_mem = mem >= 97 ? ~0u : mem;
+#ifndef __SWITCH2__
+    static int state;  // 0 not tried, 1 open, 2 refused
+    static u32 fd;
+    if (!state) state = R_SUCCEEDED(nvOpen(&fd, "/dev/nvhost-ctrl-gpu")) ? 1 : 2;
+    u32 load = 0;
+    stat_gpu = state == 1 && R_SUCCEEDED(nvIoctl(fd, 0x80044715, &load)) ? std::min<u32>(100, load / 10) : ~0u;
+#endif
+}
+
+// the picture, again: the menu if it's open, the frame rate and the readings if they're asked for
 static void build_overlay() {
     for (int j = ov_y0; j < ov_y1; j++) memset(&overlay_px[j * 1280 + ov_x0], 0, (ov_x1 - ov_x0) * 4);
     ov_x0 = 1280, ov_y0 = 720, ov_x1 = 0, ov_y1 = 0;
@@ -493,6 +763,31 @@ static void build_overlay() {
         else snprintf(b, sizeof b, "%u FPS", fps_shown.load());
         ov_rect(8, 8, (int)strlen(b) * 16 + 16, 24, 0xa0000000u);
         ov_text(16, 12, b, fps_shown >= 29 ? 0xff60ff60u : fps_shown >= 20 ? 0xff60ffffu : 0xff6060ffu);
+    }
+    // under the frame rate, in the same corner: the readings asked for and, while the menu is open, the clocks recommended
+    int top_y = cfg.show_fps ? 34 : 8;
+    auto top_line = [&](const char *t, u32 c) {
+        ov_rect(8, top_y, (int)strlen(t) * 16 + 16, 22, 0x90000000u);
+        ov_text(16, top_y + 3, t, c);
+        top_y += 22;
+    };
+    if (cfg.show_res) {
+        char b[32];
+        const int sc = appletGetOperationMode() == AppletOperationMode_Console ? cfg.res_docked : cfg.res_handheld;
+        snprintf(b, sizeof b, "%dx %dx%d", sc, 400 * sc, 240 * sc);
+        top_line(b, OV_TEXT);
+    }
+    if (cfg.show_stats) {
+        static const char *const k_name[3] = {"CPU", "GPU", "RAM"};
+        const u32 pct[3] = {stat_cpu.load(), stat_gpu.load(), stat_mem.load()};
+        for (int i = 0; i < 3; i++) {
+            char b[40], load[8] = "";
+            if (pct[i] != ~0u) snprintf(load, sizeof load, " %3u%%", pct[i]);
+            if (const u32 mhz = stat_hz[i] / 1000000) snprintf(b, sizeof b, "%s %4u MHz%s", k_name[i], mhz, load);
+            else if (*load) snprintf(b, sizeof b, "%s%s", k_name[i], load);
+            else continue;
+            top_line(b, pct[i] != ~0u && pct[i] >= 90 ? 0xff60ffffu : OV_TEXT);
+        }
     }
     {  // the shaders being made in the background: a count in the top right corner while it lasts
         u32 done = 0, total = 0;
@@ -522,7 +817,41 @@ static void build_overlay() {
         // once ran over its label). A value wider than the panel is cut.
         const int w = 880, pad = 24, max_chars = (w - 2 * pad) / 16;
         const std::vector<int> &items = k_view_items[menu_view];
-        const std::vector<const char *> &note = k_view_note[menu_view];
+        std::vector<std::string> note(k_view_note[menu_view].begin(), k_view_note[menu_view].end());
+        // The main view's advice while a verdict stands (menu_advice), and in the log once per change, so a console's log tells
+        // what the user saw (2026-12-08)
+        const std::vector<std::string> advice = menu_view == V_MAIN ? menu_advice() : std::vector<std::string>();
+        {
+            std::string &logged = advice_logged, all;
+            for (const std::string &l : advice) all += (all.empty() ? "" : " | ") + l;
+            if (menu_view == V_MAIN && all != logged) {
+                logged = all;
+                if (all.empty()) LOG("[switch] menu advice: none now (the verdict no longer stands)\n");
+                else LOG("[switch] menu advice shown: %s\n", all.c_str());
+            }
+            advice_shown = true;  // (redrawn once a second: the clocks running now, in the advice and in the line at the top)
+        }
+        note.insert(note.end(), advice.begin(), advice.end());
+#ifndef __SWITCH2__
+        {  // The clocks recommended for this game and not running now, for the player to set with a clock tool: one line at the top
+            int rec[clocks::COUNT];
+            u32 minutes, hz[3];
+            recommended(rec, &minutes);
+            console_clocks(hz);
+            const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+            const int want[3] = {rec[clocks::CPU], docked ? rec[clocks::GPU_DOCKED] : rec[clocks::GPU_HANDHELD], rec[clocks::MEM]};
+            static const char *const k_name[3] = {"CPU", "GPU", "RAM"};
+            std::string line;
+            for (int i = 0; i < 3; i++)
+                if (want[i] && hz[i] && (int)(hz[i] / 1000000) + 5 < want[i])
+                    line += (line.empty() ? "" : ", ") + std::string(k_name[i]) + " " + std::to_string(want[i]);
+            if (!line.empty()) line = "Recommended for this game: " + line + " MHz (now " + std::to_string(hz[0] / 1000000) + ", " +
+                                      std::to_string(hz[1] / 1000000) + ", " + std::to_string(hz[2] / 1000000) + ")";
+            else if (minutes < 5) line = "Clocks: little measured yet, play a few minutes";
+            else line = "Clocks: no change recommended for this game";
+            top_line(line.c_str(), line[0] == 'R' ? OV_HI : OV_DIM);
+        }
+#endif
         std::vector<std::string> values;
         std::vector<int> heights;
         int h = 56 + (int)note.size() * 20 + (note.empty() ? 0 : 12) + 44;
@@ -532,7 +861,8 @@ static void build_overlay() {
             const bool two = !v.empty() && 16 * ((int)strlen(menu_label(it)) + 2 + (int)v.size()) > w - 2 * pad;
             values.push_back(v), heights.push_back(two ? 54 : 34), h += heights.back();
         }
-        const int x = (1280 - w) / 2, y = std::max(0, (720 - h) / 2);
+        // (under the lines at the top left, where there is room for it)
+        const int x = (1280 - w) / 2, y = std::max(0, std::min(std::max((720 - h) / 2, top_y + 6), 720 - h));
         ov_rect(x, y, w, h, OV_PANEL);
         ov_rect(x, y, w, 40, OV_BAR);
         static const char *k_view_name[] = {"3ds-nx", "3ds-nx: layouts on R3", "3ds-nx: advanced"};
@@ -543,7 +873,8 @@ static void build_overlay() {
             ov_text(x + w - 20 - 16 * (int)strlen(title), y + 12, title, OV_DIM);
         }
         int ry = y + 56;
-        for (const char *l : note) ov_text(x + pad, ry, l, OV_DIM), ry += 20;
+        for (const std::string &l : note)
+            ov_text(x + pad, ry, l.c_str(), l[0] == '!' ? 0xff60ffffu : advice.empty() ? OV_DIM : OV_TEXT), ry += 20;
         if (!note.empty()) ry += 12;
         for (size_t i = 0; i < items.size(); i++) {
             const bool sel = (int)i == menu_sel;
@@ -565,13 +896,48 @@ static void build_overlay() {
     }
 }
 
+// the save slots that have a save (bit n for slot n), before the game is loaded: its program id from exheader.bin (loader.cpp reads
+// it there too), and in each slot's folder (services/fs.cpp's save_data_root) a savedata/ with something in it, or an extdata/
+static unsigned slots_used(const std::string &dir) {
+    u64 id = 0;
+    if (FILE *f = fopen((dir + "/exheader.bin").c_str(), "rb")) {
+        u8 b[8];
+        if (fseek(f, 0x200, SEEK_SET) == 0 && fread(b, 1, 8, f) == 8)
+            for (int i = 7; i >= 0; i--) id = id << 8 | b[i];
+        fclose(f);
+    }
+    if (!id) return 0;
+    char tid[32];
+    snprintf(tid, sizeof tid, "%016llx", (unsigned long long)id);
+    const std::string root = g_save_base + "/" + tid;
+    unsigned used = 0;
+    for (int n = 1; n <= 9; n++) {
+        const std::string d = n == 1 ? root : root + "/slot" + std::to_string(n);
+        bool has = false;
+        if (DIR *sd = opendir((d + "/savedata").c_str())) {
+            while (struct dirent *e = readdir(sd))
+                if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { has = true; break; }
+            closedir(sd);
+        }
+        if (!has)
+            if (DIR *ed = opendir((d + "/extdata").c_str())) has = true, closedir(ed);
+        if (has) used |= 1u << n;
+    }
+    return used;
+}
+
 // the game's options into its own file (launch_switch.cpp's), when the menu closes
 static void save_game_options() {
     launch::Options o = launch::defaults();
     o.res_handheld = cfg.res_handheld, o.res_docked = cfg.res_docked, o.layout = cfg.layout, o.show_fps = cfg.show_fps, o.soft = !cfg.gl;
     o.precise_choice = precise_choice, o.gpu_effects = cfg.gpu_effects, o.gpu_vs = cfg.gpu_vs ? 1 : 0, o.shader_bar = cfg.shader_bar;
     o.r3_layouts = r3_layouts;
+    o.show_res = cfg.show_res, o.show_stats = cfg.show_stats;
+    o.log_level = cfg.log_level;
+    o.language = g_settings.language, o.language_known = true;
+    o.save_slot = kernel::g_save_slot;
     launch::save_options(RECOMP_GAME_NAME, o, restored);  // (restored: the renderer and the screen before the game too)
+    measured_save();
 }
 
 // every option of the game back to its default: what launch::defaults() says, the language the console's
@@ -583,8 +949,11 @@ static void restore_defaults() {
     cfg.show_fps = d.show_fps, cfg.shader_bar = d.shader_bar;
     cfg.gpu_effects = d.gpu_effects, gpu::gl_set_effects(cfg.gpu_effects);
     cfg.gpu_vs = d.gpu_vs;
+    cfg.show_res = d.show_res, cfg.show_stats = d.show_stats;
+    cfg.log_level = d.log_level, rt_log_set_level(cfg.log_level);
     r3_layouts = d.r3_layouts;
     precise_choice = d.precise_choice;
+    cfg.shader_wait = shader_wait_file, gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);
     if (g_settings.language != -1) g_settings.language = -1, settings_save();
 }
 
@@ -599,22 +968,27 @@ static bool menu_input(u64 down, bool toggle) {
     if (down & HidNpadButton_Down) menu_sel = (menu_sel + 1) % n;
     bool close = toggle;
     auto go = [&](int view, int sel) { menu_view = view, menu_sel = sel, restore_asked = false; };
-    if ((down & HidNpadButton_B) && !close) {  // B: a view back to the main one, the main one closes
+    // a view back to the one it was opened from, on the row that opened it
+    auto back = [&] { go(V_MAIN, main_row(menu_view == V_LAYOUTS ? M_R3_LAYOUTS : M_ADVANCED)); };
+    if ((down & HidNpadButton_B) && !close) {  // B: a view back to the one before, the main one closes
         if (menu_view == V_MAIN) close = true;
-        else go(V_MAIN, menu_view == V_LAYOUTS ? 3 : 8);  // (the row it was opened from)
+        else back();
     } else if (step && !close) {
         const int it = items[menu_sel];
         switch (it) {
         case M_RES_HANDHELD: cfg.res_handheld = (cfg.res_handheld + step + 4) % 5 + 1; gpu::gl_set_scale(cfg.res_handheld, cfg.res_docked); break;
         case M_RES_DOCKED: cfg.res_docked = (cfg.res_docked + step + 4) % 5 + 1; gpu::gl_set_scale(cfg.res_handheld, cfg.res_docked); break;
-        case M_FPS: cfg.show_fps = !cfg.show_fps; break;
-        case M_LAYOUT: layout_index = (layout_index + NLAYOUTS + step) % NLAYOUTS; cfg.layout = layout_index; break;
-        case M_R3_LAYOUTS: if (down & (HidNpadButton_A | HidNpadButton_Right)) go(V_LAYOUTS, 0); break;
-        case M_R3_0: case M_R3_1: case M_R3_2: case M_R3_3: {
-            const unsigned bit = 1u << (it - M_R3_0);
-            if ((r3_layouts & ~bit) & 15) r3_layouts ^= bit;  // (one at least stays on)
+        case M_LOG_LEVEL:  // normal, detailed, crashes only; at once
+            cfg.log_level = cfg.log_level == LOG_NORMAL ? (step > 0 ? LOG_DETAILED : LOG_CRASHES)
+                          : cfg.log_level == LOG_DETAILED ? (step > 0 ? LOG_CRASHES : LOG_NORMAL)
+                                                         : (step > 0 ? LOG_NORMAL : LOG_DETAILED);
+            rt_log_set_level(cfg.log_level);
             break;
-        }
+        case M_SHOW_RES: cfg.show_res = !cfg.show_res; break;
+        case M_SHOW_STATS: cfg.show_stats = !cfg.show_stats; break;
+        case M_FPS: cfg.show_fps = !cfg.show_fps; break;
+        case M_LAYOUT: layout_index = (layout_index + layouts::count() + step) % layouts::count(); cfg.layout = layout_index; break;
+        case M_R3_LAYOUTS: if (down & (HidNpadButton_A | HidNpadButton_Right)) go(V_LAYOUTS, 0); break;
         case M_VSHADERS: cfg.gpu_vs = cfg.gpu_vs ? 0 : 1; break;  // switch_gpu_vs_mode() reads it at each draw
         case M_PRECISE: {  // game's choice, on, off; from the next start (gl_precise_position is read before the first shader)
             static const int k_order[] = {-1, 1, 0};
@@ -624,6 +998,10 @@ static bool menu_input(u64 down, bool toggle) {
             break;
         }
         case M_SHADER_BAR: cfg.shader_bar = !cfg.shader_bar; break;
+        case M_SHADER_WAIT:  // for this session (switch.txt's shader_wait is where each start begins); the GPU thread reads it at each draw
+            cfg.shader_wait = (cfg.shader_wait + 5 + step) % 5;
+            gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);
+            break;
         case M_ADVANCED: if (down & (HidNpadButton_A | HidNpadButton_Right)) go(V_ADVANCED, 0); break;
         case M_RESTORE:
             if (down & HidNpadButton_A) {
@@ -663,19 +1041,27 @@ static bool menu_input(u64 down, bool toggle) {
             if (down & HidNpadButton_A) close = true;
             break;
         case M_UP:
-            if (down & HidNpadButton_A) go(V_MAIN, menu_view == V_LAYOUTS ? 3 : 8);
+            if (down & HidNpadButton_A) back();
+            break;
+        default:
+            if (it >= M_R3_BASE) {  // a layout in or out of R3's turn
+                const unsigned bit = 1u << (it - M_R3_BASE);
+                if ((r3_layouts & ~bit) & layouts::all_bits()) r3_layouts ^= bit;  // (one at least stays on)
+            }
             break;
         }
     }
     if (close) {
         menu_open = false;
         frame_asked = restore_asked = false;
+        advice_shown = false, advice_logged.clear();  // (shown again at the next opening, it is logged again)
         cfg.layout = layout_index;  // (R3's last choice too: the layout shown is the one kept)
         save_game_options();
         restored = false;
         LOG("[switch] menu closed: resolution %dx handheld, %dx docked; fps %d; layout %d (R3 %x); gpu effects %d; vertex shaders %s; "
-            "language %d; exact vertex depth %d; shader bar %d\n", cfg.res_handheld, cfg.res_docked, (int)cfg.show_fps, cfg.layout, r3_layouts,
-            (int)cfg.gpu_effects, cfg.gpu_vs ? "GPU" : "CPU", g_settings.language, precise_choice, (int)cfg.shader_bar);
+            "language %d; exact vertex depth %d; shader bar %d; shader_wait %d; show resolution %d, clocks %d; log %d\n", cfg.res_handheld, cfg.res_docked, (int)cfg.show_fps,
+            cfg.layout, r3_layouts, (int)cfg.gpu_effects, cfg.gpu_vs ? "GPU" : "CPU", g_settings.language, precise_choice, (int)cfg.shader_bar, cfg.shader_wait,
+            (int)cfg.show_res, (int)cfg.show_stats, cfg.log_level);
     }
     overlay_dirty = true;
     return close;
@@ -690,7 +1076,8 @@ static bool overlay_tick() {  // true: the overlay's picture changed
         fps_shown = (u32)((sw - last_swaps) * 60 / std::max<u64>(1, g_frame - last_frame));
         last_swaps = sw;
         last_frame = g_frame;
-        if (cfg.show_fps) overlay_dirty = true;
+        if (cfg.show_stats) stats_update();
+        if (cfg.show_fps || cfg.show_stats || advice_shown) overlay_dirty = true;  // (the advice quotes the clocks: a change of the GPU clock row shows there)
     }
     {  // the shader count: redrawn twice a second while it runs, once more when it ends; and the console's fast-load mode for as long
         // (the system's own loading-screen mode, CPU at 1785 MHz: the compiling is this thread's, and a third shorter with it), off after
@@ -708,6 +1095,7 @@ static bool overlay_tick() {  // true: the overlay's picture changed
         if (running != boosting) {
             boosting = running;
             appletSetCpuBoostMode(running ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
+            clocks::boosting(running);  // (a CPU clock this game chose: asked for again when the mode ends)
         }
         // the shaders made during the game (after the preload): a burst begins with the first made or waiting, and ends a second after
         // the last, with none waiting
@@ -752,10 +1140,21 @@ static void hid_thread() {
     PadState pad;
     padInitializeAny(&pad);  // handheld, or the first controller
     hidInitializeTouchScreen();
-    HidSixAxisSensorHandle six[3];
-    hidGetSixAxisSensorHandles(&six[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
-    hidGetSixAxisSensorHandles(&six[1], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
+    // Motion as Toronja (Citra on the Switch, src/citra_switch/citra_switch.cpp's StartSixAxis and PollMotion) reads it, where it felt
+    // right: the sensor of whatever is held (handheld, a Pro Controller, both Joy-Con or one), and in handheld the console's own
+    // SevenSixAxis sensor first, which skips the Joy-Con's processing (an aim in game Z1 drifted slowly back on its own with
+    // the handheld Joy-Con's, 2026-12-08)
+    enum { kHandheld, kFullKey, kDualLeft, kDualRight, kLeft, kRight };
+    HidSixAxisSensorHandle six[6];
+    hidGetSixAxisSensorHandles(&six[kHandheld], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+    hidGetSixAxisSensorHandles(&six[kFullKey], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
+    hidGetSixAxisSensorHandles(&six[kDualLeft], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
+    hidGetSixAxisSensorHandles(&six[kLeft], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft);
+    hidGetSixAxisSensorHandles(&six[kRight], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyRight);
     for (auto &h : six) hidStartSixAxisSensor(h);
+    const bool seven_init = R_SUCCEEDED(hidInitializeSevenSixAxisSensor());
+    const bool seven = seven_init && R_SUCCEEDED(hidStartSevenSixAxisSensor());
+    if (!seven) LOG("[switch] no SevenSixAxis sensor: motion from the controllers' sensors only\n");
 #ifdef __SWITCH2__
     // A Joy-Con 2 slid on a table as a mouse (libounce's PadPointer, over hid's Nmouse): the bottom screen touched where it points, with
     // L/ZL or R/ZR held. A console or system that has no Nmouse just has no such pointer.
@@ -773,6 +1172,8 @@ static void hid_thread() {
         if (steady_clock::now() - next > period * 8) next = steady_clock::now();
         if (hid_stop) {
             for (auto &h : six) hidStopSixAxisSensor(h);
+            if (seven) hidStopSevenSixAxisSensor();
+            if (seven_init) hidFinalizeSevenSixAxisSensor();
 #ifdef __SWITCH2__
             if (R_SUCCEEDED(mouse_rc)) padPointerExit(&mouse);
 #endif
@@ -805,7 +1206,7 @@ static void hid_thread() {
             }
             if (const int l = share::take_layout_request(); l >= 0) layout_index = l == 1 ? 3 : l == 2 ? 2 : cfg.layout;
             if (const int f = share::take_fps_request(); f >= 0) cfg.show_fps = f != 0, overlay_dirty = true;
-            share::set_status(fps_shown, cfg.show_fps, layout_index == 3 ? 1 : layout_index == 2 ? 2 : 0);
+            share::set_status(fps_shown, cfg.show_fps, layout_index == 3 ? 1 : layout_index == 2 || layout_index == 4 ? 2 : 0);
             static int share_state;
             if (const int st = share::state(); st != share_state) share_state = st, overlay_dirty = true;  // (the menu shows it)
         }
@@ -856,10 +1257,10 @@ static void hid_thread() {
         }
         // R3: the next screen layout of the ones the menu's "Layouts on R3" has on (kept when the menu next closes)
         if (down & HidNpadButton_StickR) {
-            const int l = layout_index;
-            for (int k = 1; k <= NLAYOUTS; k++)
-                if (r3_layouts >> ((l + k) % NLAYOUTS) & 1) {
-                    layout_index = (l + k) % NLAYOUTS;
+            const int l = layout_index, n = layouts::count();
+            for (int k = 1; k <= n; k++)
+                if (r3_layouts >> ((l + k) % n) & 1) {
+                    layout_index = (l + k) % n;
                     break;
                 }
         }
@@ -872,22 +1273,22 @@ static void hid_thread() {
         // the touch screen, where the bottom screen is drawn
         bool touch = false;
         u16 tx = 0, ty = 0;
-        const Layout &lay = layouts[layout_index];
+        const Layout &lay = layouts::at(layout_index);  // (any of its bottom screens takes the touch)
         HidTouchScreenState ts{};
         if (hidGetTouchScreenStates(&ts, 1) && ts.count > 0) {
             const int px = (int)ts.touches[0].x, py = (int)ts.touches[0].y;
-            if (lay.bottom.contains(px, py)) {
+            if (const Rect *b = lay.bottom_at(px, py)) {
                 touch = true;
-                tx = (u16)std::clamp((px - lay.bottom.x) * 320 / lay.bottom.w, 0, 319);
-                ty = (u16)std::clamp((py - lay.bottom.y) * 240 / lay.bottom.h, 0, 239);
+                tx = (u16)std::clamp((px - b->x) * 320 / b->w, 0, 319);
+                ty = (u16)std::clamp((py - b->y) * 240 / b->h, 0, 239);
             }
         }
 #ifdef __SWITCH2__
         if (R_SUCCEEDED(mouse_rc)) {
             padPointerUpdate(&mouse, &pad);
-            if (mouse.engaged && lay.bottom.contains(mouse.x, mouse.y)) {
-                const int mx = std::clamp((mouse.x - lay.bottom.x) * 320 / lay.bottom.w, 0, 319);
-                const int my = std::clamp((mouse.y - lay.bottom.y) * 240 / lay.bottom.h, 0, 239);
+            if (const Rect *b = mouse.engaged ? lay.bottom_at(mouse.x, mouse.y) : nullptr) {
+                const int mx = std::clamp((mouse.x - b->x) * 320 / b->w, 0, 319);
+                const int my = std::clamp((mouse.y - b->y) * 240 / b->h, 0, 239);
                 if (!pointer_on) {  // (the cross shown where it points, for two seconds after it last moved)
                     pointer_x = mx, pointer_y = my, pointer_fx = (float)mx, pointer_fy = (float)my;
                     if (mouse.delta_x || mouse.delta_y || padPointerGetButtons(&mouse)) pointer_until = g_frame + 120;
@@ -909,7 +1310,7 @@ static void hid_thread() {
             overlay_dirty = true;
             LOG("[switch] pointer %s\n", pointer_on ? "on" : "off");
         }
-        const bool pointer_mode = pointer_on && lay.bottom.w;
+        const bool pointer_mode = pointer_on && lay.bottom();
         if (pointer_mode) {
             // 1.5 bottom screens a second at full tilt (this loop runs 234 times a second), slower near the centre for aiming
             const float lx = stick_axis(ls.x, 1000.0f) / 1000.0f, ly = stick_axis(ls.y, 1000.0f) / 1000.0f;
@@ -928,21 +1329,63 @@ static void hid_thread() {
         }
 
         // motion: the 3DS's accelerometer counts about 512 a g, its gyroscope about 14.375 a degree per second
+        // (the sensor picked as Toronja's PollMotion does; SevenSixAxis's unnamed values are acceleration then angular velocity, in
+        // the same units as SixAxis's: g and turns a second)
         HidSixAxisSensorState ss{};
-        for (auto &h : six)
-            if (hidGetSixAxisSensorStates(h, &ss, 1) && (ss.acceleration.x || ss.acceleration.y || ss.acceleration.z)) {
-                auto to_s16 = [](float v) { return (s16)std::clamp((int)lroundf(v), -32768, 32767); };
-                // The Switch's axes into the 3DS's: one rotation R, the same for both sensors (a = R a', w = R w'), so the gyroscope and the
-                // accelerometer's gravity agree (they didn't with pitch alone turned round, and game Z3, which corrects the gyroscope's drift with
-                // gravity, pulled the view back to where it started). R = (-x, z, y), a proper rotation, as Toronja (Citra on the Switch,
-                // github.com/Olmectron/toronja, src/citra_switch/input.cpp's ToConsoleFrame) has it, where motion works well. The one before,
-                // accelerometer (x, -z, -y) and gyroscope (-x, z, y), had gravity the wrong way: left and right turned round (2026-11-22).
-                const s16 accel[3] = {to_s16(-ss.acceleration.x * 512), to_s16(ss.acceleration.z * 512), to_s16(ss.acceleration.y * 512)};
-                const s16 gyro[3] = {to_s16(-ss.angular_velocity.x * 360 * 14.375f), to_s16(ss.angular_velocity.z * 360 * 14.375f),
-                                     to_s16(ss.angular_velocity.y * 360 * 14.375f)};
-                kernel::hid_motion(accel, gyro);
-                break;
+        bool have = false;
+        const u32 styles = padGetStyleSet(&pad);
+        if (seven && (styles & HidNpadStyleTag_NpadHandheld)) {
+            HidSevenSixAxisSensorState s7{};
+            size_t got = 0;
+            if (R_SUCCEEDED(hidGetSevenSixAxisSensorStates(&s7, 1, &got)) && got &&
+                (s7.unk_x18[0] || s7.unk_x18[1] || s7.unk_x18[2])) {
+                ss.acceleration = {s7.unk_x18[0], s7.unk_x18[1], s7.unk_x18[2]};
+                ss.angular_velocity = {s7.unk_x18[3], s7.unk_x18[4], s7.unk_x18[5]};
+                have = true;
             }
+        }
+        auto read = [&](int k) { return hidGetSixAxisSensorStates(six[k], &ss, 1) > 0; };
+        if (!have) {
+            if (styles & HidNpadStyleTag_NpadHandheld) have = read(kHandheld);
+            else if (styles & HidNpadStyleTag_NpadFullKey) have = read(kFullKey);
+            else if (styles & HidNpadStyleTag_NpadJoyDual) {
+                const u32 attr = padGetAttributes(&pad);
+                have = ((attr & HidNpadAttribute_IsLeftConnected) && read(kDualLeft)) ||
+                       ((attr & HidNpadAttribute_IsRightConnected) && read(kDualRight));
+            } else if (styles & HidNpadStyleTag_NpadJoyLeft) have = read(kLeft);
+            else if (styles & HidNpadStyleTag_NpadJoyRight) have = read(kRight);
+        }
+        // The receiver's motion (Toronja Link sends its console's sensor in the same units): whichever console is being moved is the
+        // one that aims, and it stays the one while the hands are still for a moment, as Toronja has it (game_share.cpp, 2026-12-09:
+        // the motion in the INPUT packet was read past and never used here)
+        if (has_remote && remote.has_motion) {
+            auto size = [](float x, float y, float z) { return sqrtf(x * x + y * y + z * z); };
+            const float there = size(remote.motion[3], remote.motion[4], remote.motion[5]);
+            const float here = have ? size(ss.angular_velocity.x, ss.angular_velocity.y, ss.angular_velocity.z) : 0.0f;
+            static bool use_remote = false;
+            if (there > 0.05f && there > here) {
+                if (!use_remote) LOG("[share] motion: the receiver's controller is the one moving\n");
+                use_remote = true;
+            }
+            else if (here > 0.05f && here > there) use_remote = false;
+            if (use_remote || !have) {
+                ss.acceleration = {remote.motion[0], remote.motion[1], remote.motion[2]};
+                ss.angular_velocity = {remote.motion[3], remote.motion[4], remote.motion[5]};
+                have = true;
+            }
+        }
+        if (have && (ss.acceleration.x || ss.acceleration.y || ss.acceleration.z)) {
+            auto to_s16 = [](float v) { return (s16)std::clamp((int)lroundf(v), -32768, 32767); };
+            // The Switch's axes into the 3DS's: one rotation R, the same for both sensors (a = R a', w = R w'), so the gyroscope and the
+            // accelerometer's gravity agree (they didn't with pitch alone turned round, and game Z3, which corrects the gyroscope's drift with
+            // gravity, pulled the view back to where it started). R = (-x, z, y), a proper rotation, as Toronja (Citra on the Switch,
+            // github.com/Olmectron/toronja, src/citra_switch/input.cpp's ToConsoleFrame) has it, where motion works well. The one before,
+            // accelerometer (x, -z, -y) and gyroscope (-x, z, y), had gravity the wrong way: left and right turned round (2026-11-22).
+            const s16 accel[3] = {to_s16(-ss.acceleration.x * 512), to_s16(ss.acceleration.z * 512), to_s16(ss.acceleration.y * 512)};
+            const s16 gyro[3] = {to_s16(-ss.angular_velocity.x * 360 * 14.375f), to_s16(ss.angular_velocity.z * 360 * 14.375f),
+                                 to_s16(ss.angular_velocity.y * 360 * 14.375f)};
+            kernel::hid_motion(accel, gyro);
+        }
 
         swkbd::Request kb;
         if (!kb_busy && swkbd::pending(&kb) && kb.serial != kb_serial) {
@@ -1058,10 +1501,11 @@ static void present_thread() {
             clears--;
             for (u32 y = 0; y < 720; y++) std::fill(px + y * stride, px + y * stride + 1280, RGBA8_MAXALPHA(0, 0, 0));
         }
-        const Layout &lay = layouts[li];
-        screen_pixels(kernel::gsp_framebuffer(0), 400, top);
-        blit(top, 400, lay.top, px, stride);
-        if (lay.bottom.w) {
+        const Layout &lay = layouts::at(li);
+        bool has[2] = {false, false};
+        for (const layouts::Item &it : lay.items) has[it.screen] = true;
+        if (has[0]) screen_pixels(kernel::gsp_framebuffer(0), 400, top);
+        if (has[1]) {
             screen_pixels(kernel::gsp_framebuffer(1), 320, bottom);
             if (g_frame < pointer_until) {  // a small cross where the pointer is
                 const int cx = pointer_x, cy = pointer_y;
@@ -1070,8 +1514,8 @@ static void present_thread() {
                     if (cy + d >= 0 && cy + d < 240) bottom[(cy + d) * 320 + cx] = RGBA8_MAXALPHA(255, 40, 40);
                 }
             }
-            blit(bottom, 320, lay.bottom, px, stride);
         }
+        for (const layouts::Item &it : lay.items) blit(it.screen ? bottom : top, it.screen ? 320 : 400, it.r, px, stride);
         overlay_tick();
         if (overlay_visible()) blend_overlay(px, stride);
         framebufferEnd(&fb);
@@ -1082,8 +1526,8 @@ static void present_thread() {
 // The same with the GPU renderer, on the GPU thread: gl_backend.cpp draws each screen from the GPU's image of it, or converts guest
 // memory when the game made the screen itself (screen_pixels)
 namespace gpu {
-void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[4], const int *widths, void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *),
-                const int *cross, const u32 *overlay, u32 overlay_version);
+void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[5], int nrects, const int *widths,
+                void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *), const int *cross, const u32 *overlay, u32 overlay_version);
 bool metal_active();
 }
 static std::atomic<bool> gl_present_due{false};
@@ -1105,16 +1549,22 @@ static void gl_present_if_due() {
     last_key = key;
     last_ov = ov_version;
     last_drawn = g_frame;
-    const Layout &lay = layouts[layout_index];
+    const Layout &lay = layouts::at(layout_index);
     const kernel::FramebufferInfo fb[2] = {kernel::gsp_framebuffer(0), kernel::gsp_framebuffer(1)};
-    const int rects[2][4] = {{lay.top.x, lay.top.y, lay.top.w, lay.top.h}, {lay.bottom.x, lay.bottom.y, lay.bottom.w, lay.bottom.h}};
+    int rects[layouts::MAX_ITEMS][5], nrects = 0;  // each: the screen, then where it goes
+    for (const layouts::Item &it : lay.items)
+        if (nrects < layouts::MAX_ITEMS) {
+            const int r[5] = {it.screen, it.r.x, it.r.y, it.r.w, it.r.h};
+            memcpy(rects[nrects++], r, sizeof r);
+        }
     const int widths[2] = {400, 320};
     int cross[2];
-    if (pointer_on && lay.bottom.w) {
-        cross[0] = lay.bottom.x + pointer_x * lay.bottom.w / 320;
-        cross[1] = lay.bottom.y + pointer_y * lay.bottom.h / 240;
+    const Rect *b = pointer_on ? lay.bottom() : nullptr;
+    if (b) {
+        cross[0] = b->x + pointer_x * b->w / 320;
+        cross[1] = b->y + pointer_y * b->h / 240;
     }
-    gpu::gl_present(fb, rects, widths, screen_pixels, pointer_on && lay.bottom.w ? cross : nullptr, overlay_visible() ? overlay_px : nullptr, ov_version);
+    gpu::gl_present(fb, rects, nrects, widths, screen_pixels, b ? cross : nullptr, overlay_visible() ? overlay_px : nullptr, ov_version);
     presented++;
 }
 
@@ -1208,31 +1658,34 @@ static void watchdog_thread() {
         }
         watch_stage = 3;
         const u64 f = g_frame, l = kernel::gx_stats.cmdlists, p = presented;
-        const u64 busy = gpu_busy_ns.exchange(0);
-        const u32 gs = guest_samples.exchange(0), gb = guest_busy_samples.exchange(0);
-        LOG("[watch] %us: game frames %.1f/s, GPU thread busy %u%%, guest threads busy %u%%, audio underruns %u\n", tick * 2,
-            (kernel::gsp_swaps(0) - last_swaps) / 2.0, (u32)(busy / 20000000), gs ? gb * 100 / gs : 0, switch_audio_underruns());
+        static u64 busy_seen;
+        static u32 gs_seen, gb_seen;
+        const u64 busy_all = gpu_busy_ns.load(), busy = busy_all - busy_seen;
+        const u32 gs_all = guest_samples.load(), gb_all = guest_busy_samples.load(), gs = gs_all - gs_seen, gb = gb_all - gb_seen;
+        busy_seen = busy_all, gs_seen = gs_all, gb_seen = gb_all;
+        // (the normal level: these two every 10 s, and any 2 s under 20 frames a second; detailed: every 2 s)
+        const double game_fps = (kernel::gsp_swaps(0) - last_swaps) / 2.0;
+        if (rt_log_level() >= LOG_DETAILED || tick % 5 == 0 || game_fps < 20) {
+            LOG("[watch] %us: game frames %.1f/s, GPU thread busy %u%%, guest threads busy %u%%, audio underruns %u\n", tick * 2, game_fps,
+                (u32)(busy / 20000000), gs ? gb * 100 / gs : 0, switch_audio_underruns());
+            LOG("[watch] %us: VBlanks %llu (+%llu), GPU lists %llu (+%llu), transfers %llu, presented %llu (+%llu), swaps %u/%u\n", tick * 2,
+                (unsigned long long)f, (unsigned long long)(f - last_frame), (unsigned long long)l, (unsigned long long)(l - last_lists),
+                (unsigned long long)kernel::gx_stats.transfers, (unsigned long long)p, (unsigned long long)(p - last_presented),
+                kernel::gsp_swaps(0), kernel::gsp_swaps(1));
+        }
         last_swaps = kernel::gsp_swaps(0);
-        LOG("[watch] %us: VBlanks %llu (+%llu), GPU lists %llu (+%llu), transfers %llu, presented %llu (+%llu), swaps %u/%u\n", tick * 2,
-            (unsigned long long)f, (unsigned long long)(f - last_frame), (unsigned long long)l, (unsigned long long)(l - last_lists),
-            (unsigned long long)kernel::gx_stats.transfers, (unsigned long long)p, (unsigned long long)(p - last_presented), kernel::gsp_swaps(0),
-            kernel::gsp_swaps(1));
+        clocks::tick();  // (this game's clocks, asked for again where the console changed them)
         watch_stage = 4;
         if (tick % 5 == 0) {  // the console's clocks, heat and charge, every 10 s: game Z3 drawing twice as slowly after 13 minutes (2026-11-22)
             static bool opened;
-            static ClkrstSession ck[3];
-            static bool ck_ok[3], ts_ok, psm_ok;
+            static bool ts_ok, psm_ok;
             if (!opened) {
                 opened = true;
-                static const PcvModuleId mods[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
-                if (R_SUCCEEDED(clkrstInitialize()))
-                    for (int i = 0; i < 3; i++) ck_ok[i] = R_SUCCEEDED(clkrstOpenSession(&ck[i], mods[i], 3));
                 ts_ok = R_SUCCEEDED(tsInitialize());
                 psm_ok = R_SUCCEEDED(psmInitialize());
             }
             u32 hz[3] = {};
-            for (int i = 0; i < 3; i++)
-                if (ck_ok[i]) clkrstGetClockRate(&ck[i], &hz[i]);
+            console_clocks(hz);  // (the menu's advice reads them there too)
             s32 soc = 0, pcb = 0;
             if (ts_ok) tsGetTemperature(TsLocation_External, &soc), tsGetTemperature(TsLocation_Internal, &pcb);
             u32 charge = 0;
@@ -1241,9 +1694,34 @@ static void watchdog_thread() {
                 hz[1] / 1000000, hz[2] / 1000000, soc, pcb, charge);
         }
         watch_stage = 5;
-        if (tick % 150 == 0 || l == last_lists) {  // (every 5 minutes, and whenever the game has made no list: only the threads that haven't ended)
+        // (every 5 minutes at the detailed level, and whenever the game has made no list: only the threads that haven't ended)
+        if ((tick % 150 == 0 && rt_log_level() >= LOG_DETAILED) || l == last_lists) {
             LOG("[watch] threads:\n");
             kernel::dump_threads();  // (takes the kernel lock: if this is the last line, a thread holds it)
+        }
+        // A game stuck with its thread busy (no list for 6 s): the profiler samples where the threads are, for 20 s, once a session.
+        // game M1 stopped after its third level with the game's thread at 100% in a loop the thread dump only hints at
+        // (2026-12-08): tools/switch/prof_symbols.py names the places from the build's .elf
+        {
+            static int still, sampling;
+            static bool done;
+            still = l == last_lists ? still + 1 : 0;
+            if (still == 3 && !done && !profiling) {
+                done = true, sampling = 10;
+                LOG("[watch] no GPU list for 6 s: sampling where the game's threads are for 20 s\n");
+                if (rt_log_level() == LOG_CRASHES) rt_log_crash("a freeze (no GPU list for 6 s)");
+                prof::start();
+                // (asked for with a file on the card, sdmc:/3ds-nx/freeze-dump.txt: the game's memory as it is now, beside its log, to
+                // read on the PC what the loop is walking)
+                struct stat fst;
+                if (stat("sdmc:/3ds-nx/freeze-dump.txt", &fst) == 0) {
+                    kernel::dump_memory((kernel::save_root() + "/freeze").c_str());
+                    LOG("[watch] the game's memory written to %s/freeze_<address>.bin\n", kernel::save_root().c_str());
+                }
+            } else if (sampling && --sampling == 0) {
+                prof::stop();
+                if (rt_log_level() == LOG_CRASHES) rt_log_crash("the freeze's samples");
+            }
         }
         last_frame = f;
         last_lists = l;
@@ -1271,6 +1749,11 @@ void frontend_run() {
         if (steady_clock::now() - next_vblank > frame * 8) next_vblank = steady_clock::now();
         kernel::gsp_vblank();
         g_frame = ++frames;
+        if (!cfg.peek.empty()) {  // switch.txt's peek
+            static u32 last[8], lines;
+            for (size_t i = 0; i < cfg.peek.size() && lines < 500; i++)
+                if (const u32 v = r32(cfg.peek[i]); v != last[i] || frames == 1) LOG("[peek] %08x = %08x\n", cfg.peek[i], v), last[i] = v, lines++;
+        }
         if (steady_clock::now() >= next_time) {
             update_shared_page_time();
             next_time = steady_clock::now() + seconds(1);
@@ -1293,6 +1776,8 @@ void frontend_run() {
     audoutStopAudioOut();
     appletSetMediaPlaybackState(false);
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);  // (the loading bar's, if the game closed during it)
+    clocks::release();  // (the system's clocks, before the HOME menu or the next program)
+    measured_save();
     hid_stop = true;  // (before _exit closes hid: see hid_stop)
     gpu_park = true;  // (and vi and nvservices: see gpu_park)
     kernel::frontend_wake();
@@ -1300,6 +1785,7 @@ void frontend_run() {
     if (gl_presents && !gpu_parked) LOG("[switch] the GPU thread didn't stop in 2 s: closing anyway\n");
     if (!kernel::stop_for_exit(1000)) LOG("[switch] a thread of the game was still in a host call after 1 s: closing anyway\n");
     LOG("[switch] closed\n");
+    rt_log_sync();
     fflush(nullptr);
     // The whole process, not just this program: the Homebrew loader would take back a process where the game's threads still run. With
     // __nx_applet_exit_mode 1 (below) libnx ends it through the applet manager's own exit, as a game does: svcExitProcess alone left the
@@ -1354,12 +1840,35 @@ int main(int argc, char **argv) {
     if (FILE *f = fopen((dir + "/render.txt").c_str(), "r")) {
         char line[128];
         int v;
-        while (fgets(line, sizeof line, f))
+        while (fgets(line, sizeof line, f)) {
             if (sscanf(line, " precise_position = %d", &v) == 1) precise_position = v < 0 ? 0 : v > 2 ? 1 : v;
+            // the clocks this game recommends (the overclocking view's *), MHz, 0 the system's
+            static const char *const k_rec[clocks::COUNT] = {" clock_cpu = %d", " clock_gpu_handheld = %d", " clock_gpu_docked = %d",
+                                                             " clock_mem = %d"};
+            for (int d = 0; d < clocks::COUNT; d++)
+                if (sscanf(line, k_rec[d], &v) == 1) rec_game[d] = std::max(v, 0);
+        }
         fclose(f);
     }
+    // the console's language, for a game that has it (services/cfg.cpp: the game's settings.ini, set from the menu, comes first)
+    if (R_SUCCEEDED(setInitialize())) {
+        u64 code = 0;
+        SetLanguage lang;
+        if (R_SUCCEEDED(setGetSystemLanguage(&code)) && R_SUCCEEDED(setMakeLanguage(code, &lang))) {
+            static const s8 k_3ds[SetLanguage_Total] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2, 5, 6, 11, 9};
+            kernel::g_system_language = lang < SetLanguage_Total ? k_3ds[lang] : -1;
+        }
+        setExit();
+    }
+    std::string layout_problems;
+    const int own_layouts = layouts::load(dir, &layout_problems);  // (before the options: they count the layouts)
+    menu_layout_rows();
+    r3_layouts = layouts::all_bits();
+    launch::Options o = launch::defaults();  // (switch.txt's, for what the game's own file doesn't have yet)
     {  // the screen before the game: settings, and which renderer's NRO starts it (launch_switch.cpp)
-        launch::Options o = launch::defaults();  // (switch.txt's, for what the game's own file doesn't have yet)
+        o.languages = kernel::regions_languages(smdh_regions(dir + EXEFS_PREFIX "icon.bin"));
+        o.console_language = kernel::g_system_language;
+        o.slots_used = slots_used(dir);
         o.res_handheld = cfg.res_handheld, o.res_docked = cfg.res_docked, o.layout = cfg.layout, o.show_fps = cfg.show_fps, o.soft = !cfg.gl;
         o.precise = precise_position, o.gpu_effects = cfg.gpu_effects, o.gpu_vs = cfg.gpu_vs, o.shader_bar = cfg.shader_bar;
         const launch::Result r = launch::run(RECOMP_GAME_NAME, o, argc, argv);
@@ -1370,11 +1879,15 @@ int main(int argc, char **argv) {
         }
         cfg.res_handheld = o.res_handheld, cfg.res_docked = o.res_docked, cfg.layout = o.layout, cfg.show_fps = o.show_fps, cfg.gl = !o.soft;
         cfg.gpu_effects = o.gpu_effects, cfg.shader_bar = o.shader_bar;
+        cfg.show_res = o.show_res, cfg.show_stats = o.show_stats;
+        cfg.log_level = o.log_level;
+        rt_log_set_level(cfg.log_level);  // (the lines before this were the normal level's)
         if (o.gpu_vs != (cfg.gpu_vs != 0)) cfg.gpu_vs = o.gpu_vs;  // (switch.txt's 2, checked once, stays while the game says GPU)
         r3_layouts = o.r3_layouts;  // (the layout it starts in may be one R3 skips: R3 then goes to the next it has)
         precise_choice = o.precise_choice, precise_game = precise_position;
         precise_from_screen = o.precise != precise_position;
         precise_position = precise_now = o.precise;
+        kernel::g_save_slot = o.save_slot;  // (the runtime's save folders: services/fs.cpp's save_data_root)
         if (r == launch::Result::Leave) exit(0);
     }
     setenv("GPU_THREADS", std::to_string(cfg.gpu_threads).c_str(), 0);
@@ -1399,21 +1912,18 @@ int main(int argc, char **argv) {
     if (cfg.profile) profiling = true, prof::start();
     g_fatal_hook = show_fatal;
     gpu::gl_set_scale(cfg.res_handheld, cfg.res_docked);
+    gpu::gl_set_auto_res(cfg.auto_res);
+    measured_load();
     gpu::gl_set_effects(cfg.gpu_effects);
+    gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);
+    cfg.layout = std::clamp(cfg.layout, 0, layouts::count() - 1);
     layout_index = cfg.layout;
-    // the console's language, for a game that has it (services/cfg.cpp: the game's settings.ini, set from the menu, comes first)
-    if (R_SUCCEEDED(setInitialize())) {
-        u64 code = 0;
-        SetLanguage lang;
-        if (R_SUCCEEDED(setGetSystemLanguage(&code)) && R_SUCCEEDED(setMakeLanguage(code, &lang))) {
-            static const s8 k_3ds[SetLanguage_Total] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2, 5, 6, 11, 9};
-            kernel::g_system_language = lang < SetLanguage_Total ? k_3ds[lang] : -1;
-        }
-        setExit();
-    }
     std::set_terminate(on_terminate);
     atexit(on_exit);
     LOG("[switch] 3ds-nx: %s, from %s, applet type %d\n", g_game.name.c_str(), dir.c_str(), (int)at);
+    if (own_layouts || !layout_problems.empty())
+        LOG("[switch] layouts: %d of the game's own (layouts.txt) after the %d built in%s%s\n", own_layouts, layouts::BUILT_IN,
+            layout_problems.empty() ? "" : "; ", layout_problems.c_str());
     {
         std::string cores;
         for (int c : cfg.worker_cores) cores += (cores.empty() ? "" : ",") + std::to_string(c);
@@ -1421,11 +1931,24 @@ int main(int argc, char **argv) {
             cfg.gpu_vs, cfg.gpu_threads, cores.c_str());
     }
     gpu::gl_precise_position(precise_position);
-    LOG("[switch] shader bar: %s; R3 layouts %x\n", cfg.shader_bar ? "on" : "off", r3_layouts);
+    LOG("[switch] shader bar: %s; R3 layouts %x; shader_wait %d (%d ms)\n", cfg.shader_bar ? "on" : "off", r3_layouts, cfg.shader_wait, cfg.shader_wait_ms);
+    // (said at every start: turned off once in a menu, it stayed off for a day in every game, and the battles of one ran at 23 fps
+    // with nothing in the log to say why, 2026-12-08)
+    LOG("[switch] frame copies into textures on the GPU: %s; resolution %dx handheld, %dx docked\n",
+        cfg.gpu_effects ? "on" : "OFF (Advanced in the menu: through memory, slower)", cfg.res_handheld, cfg.res_docked);
     LOG("[switch] exact vertex depth (precise position): %s, %s\n", precise_position == 2 ? "on, another way" : precise_position ? "on" : "off",
         precise_from_screen ? "chosen in the menu (Advanced)" : "the game's own (render.txt)");
+    LOG("[switch] save slot %d: %s\n", kernel::g_save_slot, kernel::save_data_root().c_str());
     LOG("[switch] start: settings\n");
     settings_load();
+    // the language the screen before the game chose: the game is told it from its start (services/cfg.cpp reads settings.ini's). A
+    // game file without one (written before the screen had it) takes settings.ini's, the in-game menu's choice until then
+    if (o.language_known && g_settings.language != o.language) {
+        g_settings.language = o.language;
+        settings_save();
+    } else if (!o.language_known) {
+        save_game_options();
+    }
     LOG("[switch] start: services\n");
     kernel::init_services();
     LOG("[switch] start: GPU and audio\n");

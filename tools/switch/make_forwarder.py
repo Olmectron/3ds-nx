@@ -4,7 +4,7 @@ hacBrewPack and your own console's keys. Started this way the game has the appli
     python tools/switch/make_forwarder.py games/<name> --keys <prod.keys> --hbloader <nx-hbloader source> --hacbrewpack <hacbrewpack.exe> [--out dir]
 
 The NRO must be at sdmc:/switch/3ds-nx/<name>.nro (build_switch.py --sd lays it out so). The title ID is 01FF3D followed by the 3DS
-title's own digits, so each game's forwarder has its own. Installing it needs a CFW with signature patches (Atmosphere and its
+title's own digits, so each game's forwarder has its own. A second folder of the same title (a copy built with a mod) gets the next ID. Installing it needs a CFW with signature patches (Atmosphere and its
 sigpatches); the keys are only read, by hacBrewPack, and never copied anywhere.
 """
 import argparse
@@ -39,6 +39,8 @@ def main():
     ap.add_argument('--hacbrewpack', required=True)
     ap.add_argument('--out', default=ROOT + '/build_switch/nsp')
     ap.add_argument('--work', default=None)
+    ap.add_argument('--video-capture', action='store_true',
+                    help="let the console's capture button record video in this game (the HOME menu's NACP VideoCapture: Enable)")
     args = ap.parse_args()
     # absolute: hacBrewPack runs in the work folder, where a relative path (the window's third_party/nxtools/...) means nothing
     args.keys, args.hbloader, args.hacbrewpack = (os.path.abspath(p) for p in (args.keys, args.hbloader, args.hacbrewpack))
@@ -47,7 +49,21 @@ def main():
     name = os.path.basename(game_dir.rstrip('/'))
     with open(game_dir + '/info.json', encoding='utf-8') as f:
         program = int(json.load(f)['program_id'], 16)
-    tid = '01ff3d%06x0000' % ((program >> 8) & 0xffffff)  # 0004000000033500 -> 01ff3d0003350000 (npdmtool takes no higher)
+    # Two folders of one 3DS title (a game and a copy of it built with a mod) would get the same ID, and installing one forwarder would
+    # replace the other's: the others, in name order after the shortest, go 0x2000 apart (application IDs are multiples of that)
+    same = []
+    for other in os.listdir(os.path.dirname(game_dir)):
+        try:
+            with open(f'{os.path.dirname(game_dir)}/{other}/info.json', encoding='utf-8') as f:
+                if int(json.load(f)['program_id'], 16) == program:
+                    same.append(other)
+        except (OSError, KeyError, ValueError):
+            pass
+    same.sort(key=lambda n: (len(n), n))
+    variant = same.index(name) if name in same else 0
+    if variant > 7:
+        sys.exit(f'{len(same)} folders of this title: only 8 can have a forwarder each')
+    tid = '01ff3d%06x%04x' % ((program >> 8) & 0xffffff, variant * 0x2000)  # 0004000000123400 -> 01ff3d0001234000 (npdmtool takes no higher)
     long_name, publisher = build_switch.game_names(game_dir)
     title = long_name or name
     work = (args.work or ROOT + '/build_switch') + f'/forwarder_{name}'
@@ -86,6 +102,11 @@ def main():
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if r.returncode:
         sys.exit(r.stdout)
+    # recording with the capture button: the NACP's VideoCapture byte (0x3035; 0 disabled, nacptool's default, 2 enabled)
+    with open(control + '/control.nacp', 'r+b') as f:
+        f.seek(0x3035)
+        f.write(bytes([2 if args.video_capture else 0]))
+    print('video recording with the capture button: ' + ('on' if args.video_capture else 'off'))
     icon = build_switch.game_icon(game_dir, work + '/icon.jpg')
     if icon:
         shutil.copy(icon, control + '/icon_AmericanEnglish.dat')

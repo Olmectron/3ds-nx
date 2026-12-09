@@ -833,6 +833,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
     case 0x02: c->r[0] = svc_query_memory(c); break;
     case 0x03:
         LOG("[svc] ExitProcess\n");
+        rt_log_sync();
         _exit(0);
     case 0x08: {  // CreateThread(prio=r0, entry=r1, arg=r2, stack=r3, core=r4)
         s32 prio = (s32)c->r[0];
@@ -983,7 +984,10 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
         u32 addr = c->r[1];
         if (addr && mem::lent(addr, sm->size)) { c->r[0] = RES_INVALID_ADDRESS; break; }
         VLOG("[svc] MapMemoryBlock %s at %08x (backing %08x size %x)\n", sm->name.c_str(), addr, sm->backing, sm->size);
-        if (addr && sm->backing && addr != sm->backing) {
+        if (addr && sm->copies_ok && sm->mapped && sm->backing && addr != sm->backing) {
+            memmove(gptr(addr), gptr(sm->backing), sm->size);
+            if (std::find(sm->copies.begin(), sm->copies.end(), addr) == sm->copies.end()) sm->copies.push_back(addr);
+        } else if (addr && sm->backing && addr != sm->backing) {
             // No aliasing: the block moves to where the game maps it.
             memmove(gptr(addr), gptr(sm->backing), sm->size);
             sm->backing = addr;
@@ -991,7 +995,8 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
         } else if (addr) {
             sm->backing = addr;
         }
-        add_region(sm->backing, (sm->size + 0xFFF) & ~0xFFFu, c->r[2], 6);
+        if (addr) sm->mapped = true;
+        add_region(addr ? addr : sm->backing, (sm->size + 0xFFF) & ~0xFFFu, c->r[2], 6);
         c->r[0] = RES_OK;
         break;
     }
@@ -1374,7 +1379,14 @@ void dump_threads() {
         std::string w;
         for (auto &o : t->wait_objs) w += " " + (o->name.empty() ? std::string("?") : o->name);
         if (t->status != TStatus::Dead && t->status != TStatus::Dormant) w += guest_backtrace(t);
-        if (t->status == TStatus::Running || t->status == TStatus::Ready) w += guest_stack_scan(t);
+        if (t->status == TStatus::Running || t->status == TStatus::Ready) {
+            char regs[160];  // (as last stored: a function in the middle of its work keeps some in the host's registers)
+            snprintf(regs, sizeof regs, " r0-r12 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", t->cpu.r[0], t->cpu.r[1],
+                     t->cpu.r[2], t->cpu.r[3], t->cpu.r[4], t->cpu.r[5], t->cpu.r[6], t->cpu.r[7], t->cpu.r[8], t->cpu.r[9], t->cpu.r[10],
+                     t->cpu.r[11], t->cpu.r[12]);
+            w += regs;
+            w += guest_stack_scan(t);
+        }
         LOG("[thread %u] prio %d %s pc=%08x lr=%08x sp=%08x arb=%08x%s\n", t->id, t->priority, st[(int)t->status],
             t->cpu.pc, t->cpu.r[14], t->cpu.r[13], t->arb_addr, w.c_str());
     }

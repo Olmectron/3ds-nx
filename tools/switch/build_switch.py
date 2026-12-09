@@ -21,6 +21,7 @@ Needs devkitPro with devkitA64 and libnx (pacman: switch-dev). DEVKITPRO says wh
 """
 import argparse
 import concurrent.futures
+import contextlib
 import glob
 import hashlib
 import os
@@ -29,7 +30,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import card_copy  # noqa: E402
@@ -193,6 +201,51 @@ def note_sums(sums, deps, before):
     os.replace(tmp, sums)
 
 
+JOBS = 0  # --jobs (main sets it)
+_slots = threading.local()
+
+
+@contextlib.contextmanager
+def gcc_slot():
+    """One of the PC's compile slots, shared by every build running at once (the window's queue, the Switch and Switch 2 queues side by
+    side): as many gcc processes as the PC has threads (or --jobs, if more), not that many per build. Two builds of 8 jobs each ran 16
+    gcc on 8 threads, each 360 to 700 MB (measured 2026-12-08: a 1.5 MB file of game code, cc1's peak working set) on a PC with 2 GB
+    free, for no more throughput than 8. Slot i is a lock on file gcc-slot-<i>.lock, held through an open file each thread keeps
+    (the system lets it go if the build dies)."""
+    n = max(os.cpu_count() or 4, JOBS)
+    files = getattr(_slots, 'files', None)
+    if files is None:
+        files = _slots.files = {}
+    d = os.path.join(tempfile.gettempdir(), '3ds-nx-tools')
+    while True:
+        for i in range(n):
+            f = files.get(i)
+            if f is None:
+                os.makedirs(d, exist_ok=True)
+                f = files[i] = open(os.path.join(d, f'gcc-slot-{i}.lock'), 'a+b')
+            try:
+                if os.name == 'nt':
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            try:
+                yield
+            finally:
+                try:
+                    if os.name == 'nt':
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            return
+        time.sleep(0.2)
+
+
 def compile_one(src, obj, cmd, not_deps=()):
     """recompiles when the source, a header it read (the .d file) or the command line changed. not_deps: headers whose date doesn't
     count (lower case, forward slashes).
@@ -218,7 +271,8 @@ def compile_one(src, obj, cmd, not_deps=()):
     began = time.time()
     if os.path.exists(sums):
         os.remove(sums)
-    r = subprocess.run(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    with gcc_slot():
+        r = subprocess.run(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     if r.returncode:
         return f'{os.path.basename(src)}:\n{r.stdout[-3000:]}'
     # the object is as old as its compile's start: a source saved while it compiled is newer than it, and is compiled again by the
@@ -444,7 +498,18 @@ def build_game(name, gen_dir, jobs, opt):
     for o in glob.glob(obj_dir + '/*.o'):  # a new generation can come in fewer files
         if o.replace('\\', '/') not in wanted:
             os.remove(o)
-    compile_all(items, jobs, 'game code')
+
+    # The longest first, by each file's last compile (its object is dated at the compile's start, obj.sums at its end; a file with no
+    # object yet first of all), so the slowest don't start last with the other cores idle. The files are all about 1.5 MB, but one
+    # takes 3 to 220 s in a build (one game, 2026-12-08: code_039 34 s on its own, its functions of 50 to 66 KB): their size says
+    # nothing. From the day's measured times, a game's compile in this order: 863 -> 831 s, its Switch 2 build 453 -> 435 s,
+    # another game 134 -> 127 s; the others within a few seconds. Only the order changes: the link takes the objects by name, as before.
+    def last_took(it):
+        try:
+            return os.path.getmtime(it[1] + '.sums') - os.path.getmtime(it[1])
+        except OSError:
+            return float('inf')
+    compile_all(sorted(items, key=last_took, reverse=True), jobs, 'game code')
     return sorted(wanted)
 
 
@@ -582,7 +647,7 @@ def make_nro(name, elf, title, icon, version, author='3ds-nx'):
     icon = icon or (LIBNX + '/default_icon.jpg' if os.path.exists(LIBNX + '/default_icon.jpg') else None)
     # (made of the ELF, by its date, the names and the icon's picture: the same ones give the NRO there is)
     with open(icon, 'rb') if icon else open(os.devnull, 'rb') as f:
-        key = stamp([title, author, version, str(os.path.getmtime(elf)), hashlib.sha1(f.read()).hexdigest()])
+        key = stamp([title, author, version, str(os.path.getmtime(elf)), hashlib.sha1(f.read()).hexdigest(), 'nacp utf-8'])  # (the last: NROs made before the UTF-8 names, made again)
     if os.path.exists(nro) and os.path.exists(nro + '.cmd') and open(nro + '.cmd').read() == key:
         print(f'{nro}: {os.path.getsize(nro) >> 20} MB (the one there was: nothing it is made of changed)')
         return nro
@@ -591,6 +656,21 @@ def make_nro(name, elf, title, icon, version, author='3ds-nx'):
     r = subprocess.run([TOOLS + 'nacptool' + EXE, '--create', title, author, version, nacp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if r.returncode:
         sys.exit(r.stdout)
+    # The title and author in UTF-8, which the homebrew menu reads: nacptool gets its arguments in Windows' ANSI code page, and
+    # "game P game P" came out with a lone 0xe9 byte for the é (its Switch 2 NRO, 2026-12-08). Each of the 16 languages' entries
+    # (0x300 bytes: the name in 0x200, the author in 0x100) is written again here.
+    with open(nacp, 'r+b') as f:
+        data = bytearray(f.read())
+        for i in range(16):
+            for text, at, room in ((title, i * 0x300, 0x200), (author, i * 0x300 + 0x200, 0x100)):
+                b = text.encode('utf-8')[:room - 1]
+                while b and (b[-1] & 0xc0) == 0x80:  # (not a character cut in two)
+                    b = b[:-1]
+                if b and b[-1] >= 0xc0:
+                    b = b[:-1]
+                data[at:at + room] = b + bytes(room - len(b))
+        f.seek(0)
+        f.write(data)
     cmd = [TOOLS + 'elf2nro' + EXE, elf, nro, f'--nacp={nacp}']
     if icon:
         cmd.append(f'--icon={icon}')
@@ -606,11 +686,25 @@ def link_or_copy(src, dst):
     if os.path.exists(dst):
         if os.path.getsize(dst) == os.path.getsize(src) and os.path.getmtime(dst) >= os.path.getmtime(src):
             return
+    try:
+        same_drive = os.stat(src).st_dev == os.stat(os.path.dirname(os.path.abspath(dst))).st_dev
+    except OSError:
+        same_drive = False
+    if not same_drive:
+        card_copy.room(dst, os.path.getsize(src))  # (before the old one goes: a card without the room keeps the file it had)
+    if os.path.exists(dst):
         os.remove(dst)
     try:
         os.link(src, dst)  # romfs.bin can be gigabytes: a hard link when the card's folder is on the same drive
     except OSError:
-        shutil.copy2(src, dst)
+        try:
+            shutil.copy2(src, dst)
+        except OSError:
+            try:
+                os.remove(dst)  # (half a RomFS on the card: the game would start and stop where its files end)
+            except OSError:
+                pass
+            raise
 
 
 def lay_out_sd(sd, name, nro, game_dir):
@@ -619,20 +713,22 @@ def lay_out_sd(sd, name, nro, game_dir):
     # (the Switch 2's beside the Switch's, under its own name: the game's files are the same for both)
     # Only what changed is written (card_copy.py): the NRO is 20 to 200 MB, and a card takes that at a few MB a second
     card_copy.copy(nro, f'{sd}/switch/3ds-nx/{name}{"-switch2" if TARGET == "switch2" else "-dk" if BACKEND == "deko3d" else ""}.nro')
-    if BACKEND == 'deko3d' or ONE:  # the shaders every game needs, compiled (tools/switch/dk_shaders.py fixed): dkgl.cpp finds them by their text's hash
+    if BACKEND == 'deko3d' or ONE:
         import dk_shaders
         dk_shaders.card_folder(sd)  # (one another compiler filled moved aside: 3ds-nx/dksh-old-<n>)
-        fixed = glob.glob(f'{PORT}/switch/dksh/*.dksh')
-        for f in fixed:
-            card_copy.copy(f, f'{sd}/3ds-nx/dksh/{os.path.basename(f)}')
-        if not fixed:
-            print(f'  (no compiled shaders in {PORT}/switch/dksh: run  python tools/switch/dk_shaders.py fixed  first, or the screen stays black)')
+        # The shaders every game needs (port/switch/dksh) are not copied to the card: they are in the NRO (write_fixed_shaders), where
+        # dkgl.cpp looks before the card. Copied as loose files they were never read, and only grew the card's folder (2026-12-08).
     gd = f'{sd}/3ds-nx/games/{name}'
     os.makedirs(gd + '/exefs', exist_ok=True)
+    # your own screen layouts (tools/switch/layouts.py, made in the window): the game's layouts.txt as they are now
+    import layouts
+    n = layouts.sync_game(game_dir)
+    if n is not None:
+        print(f'layouts of your own: {n}', flush=True)
     # the game's files, an update's RomFS (update_romfs.bin) and DLC (dlc_contents.bin, dlc_<n>...): flat, as fs.cpp opens them
     for f in glob.glob(game_dir + '/*'):
         b = os.path.basename(f)
-        if os.path.isfile(f) and (b.endswith(('.bin', '.romfs')) or b.startswith('dlc_') or b in ('info.json', 'render.txt')):
+        if os.path.isfile(f) and (b.endswith(('.bin', '.romfs')) or b.startswith('dlc_') or b in ('info.json', 'render.txt', 'layouts.txt')):  # (layouts.txt: the game's own screen layouts, layouts_switch.h)
             link_or_copy(f, f'{gd}/{b}')
     for f in glob.glob(f'{game_dir}/exefs/*'):
         if os.path.isfile(f):
@@ -672,26 +768,46 @@ def learn_missing(game_dir, sd):
     Returns how many were new."""
     import json
     try:
-        tid = json.load(open(f'{game_dir}/info.json'))['program_id'].lower()
+        info = json.load(open(f'{game_dir}/info.json'))
+        tid = info['program_id'].lower()
         size = struct.unpack_from('<I', open(f'{game_dir}/exheader.bin', 'rb').read(0x40), 0x18)[0]
     except (OSError, KeyError, ValueError, struct.error):
         return 0
     root = os.path.abspath(sd + os.sep if len(sd) == 2 and sd[1] == ':' else sd)
-    met = os.path.join(root, '3ds-nx', 'saves', tid, 'missing_functions.txt')
+    return learn_missing_file(game_dir, os.path.join(root, '3ds-nx', 'saves', tid, 'missing_functions.txt'))
+
+
+def learn_missing_file(game_dir, met):
+    """learn_missing with the console's list as a file anywhere (the window fetches it over the network too)"""
+    import json
+    try:
+        info = json.load(open(f'{game_dir}/info.json'))
+        size = struct.unpack_from('<I', open(f'{game_dir}/exheader.bin', 'rb').read(0x40), 0x18)[0]
+    except (OSError, KeyError, ValueError, struct.error):
+        return 0
     if not os.path.isfile(met):
         return 0
     path = f'{game_dir}/functions.txt'
     known = set()
     if os.path.isfile(path):
         known = {int(x, 16) for x in open(path).read().split()}
-    got = set()
+    # the program's text (CRO code goes through cro_entries.py), and the code a mod added in the data segment (info.json's
+    # "extra_texts", builder/mods.py): an address there was dropped, and another code mod's 0x005c79f0 would have stopped the
+    # game at every build (2026-12-08). Two builds of one title (a game and its modded copy) share the card's list: each takes
+    # only what lies in its own code
+    code = [(0x100000, 0x100000 + size)] + [(e['addr'], e['addr'] + e['size']) for e in info.get('extra_texts', ())]
+    got, outside = set(), 0
     for x in open(met).read().split():
         try:
             a = int(x, 16)
         except ValueError:
             continue
-        if 0x100000 <= a < 0x100000 + size or 0x100000 <= a & ~1 < 0x100000 + size:  # the program's text (CRO code goes through cro_entries.py)
+        if any(lo <= a & ~1 < hi for lo, hi in code):
             got.add(a)
+        elif a:
+            outside += 1
+    if outside:
+        print(f'{outside} addresses in {met} are outside the code of this game (another build of the same title, or a jump gone wrong): not added', flush=True)
     new = got - known
     if new:
         with open(path, 'w', newline='\n') as f:
@@ -768,6 +884,14 @@ def regenerate(game_dir, name, gen, full=False):
         g.mixed()
     if gen and g.gen != gen:  # an explicit --gen that this game's analysis wouldn't pick: use it as it is
         return
+    # gen.py's RECOMP_PROBE (a debugging aid) is in the C it writes: the C is made again whenever it changes, coming or going, so a
+    # build after a probed one never keeps the probes
+    probes = os.environ.get('RECOMP_PROBE', '')
+    probes_mark = f'{g.gen_dir}/probes.txt'
+    if probes != (open(probes_mark).read() if os.path.isfile(probes_mark) else ''):
+        full = True
+    if build3ds.code_changed(g):  # (the game's code itself changed: all of it made again, not patched with the new entries)
+        full = True
     if not full and not build3ds.need_gen(g):
         return
     table = f'{g.gen_dir}/table.c'
@@ -781,6 +905,10 @@ def regenerate(game_dir, name, gen, full=False):
     t = time.time()
     build3ds.do_gen(g, None)
     took = time.time() - t
+    if probes:
+        open(probes_mark, 'w').write(probes)
+    elif os.path.isfile(probes_mark):
+        os.remove(probes_mark)
     same, n = keep_dates(g.gen_dir, before)
     print(f'[time] the recompiler alone: {took:.1f} s; {same} of {n} files came out as they were (not compiled again)', flush=True)
 
@@ -819,6 +947,8 @@ def main():
                     help="deko3d: don't compile the game's shaders on this PC (dk_shaders.py prepare): the console then compiles each the "
                          "first time it appears, a stutter each")
     args = ap.parse_args()
+    global JOBS
+    JOBS = args.jobs
     if args.work:
         global WORK
         WORK = os.path.abspath(args.work).replace('\\', '/')
@@ -859,10 +989,16 @@ def main():
     for f in ('exheader.bin', 'code.bin'):
         if not os.path.exists(f'{game_dir}/{f}'):
             sys.exit(f'no {f} in {game_dir}: extract the game first (tools/extract_game.py)')
-    if args.sd and not args.no_gen:
-        learn_missing(game_dir, args.sd)
     if not args.no_gen:
-        regenerate(game_dir, name, args.gen, args.full_gen)
+        # One game to C at a time among builds running at once (the window's queue): the recompiler already takes every core and
+        # gigabytes, and three side by side filled 16 GB and ran ~100 times slower (2026-12-07). gcc's part still runs side by side.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import build_lock
+        with build_lock.held(os.path.join(tempfile.gettempdir(), '3ds-nx-tools', 'recompiler.lock'),
+                             'waiting for another build to finish turning its game into C (one at a time: each takes every core)'):
+            if args.sd:
+                learn_missing(game_dir, args.sd)
+            regenerate(game_dir, name, args.gen, args.full_gen)
     step_done('the game to C (entries learnt, recompiled or patched)')
     gen = args.gen or next((g for g in ('gen_mixed', 'gen_abi', 'gen_safe') if os.path.isdir(f'{game_dir}/{g}')), 'gen_abi')
     gen_dir = f'{game_dir}/{gen}'
@@ -873,9 +1009,13 @@ def main():
         print(f'warning: no functions.txt in {game_dir}: code reached only by hand-written jumps (video decoders) will be missing, and the '
               f'game stops there. Run  tools/find_entries.py {game_dir} --write  and  tools/cro_entries.py {game_dir}  (this build recompiles to C again by itself).', flush=True)
     os.makedirs(f'{WORK}/{name}', exist_ok=True)
-    objs = build_runtime(name, args.jobs)
-    if ONE:
-        objs = one_nro_objects(objs, args.jobs)
+    # (the runtime's objects are every game's: another build at the same time waits for these, build_lock.py)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import build_lock
+    with build_lock.held(f'{WORK}/runtime.lock', 'waiting for another build to finish the runtime it shares with this one'):
+        objs = build_runtime(name, args.jobs)
+        if ONE:
+            objs = one_nro_objects(objs, args.jobs)
     step_done('runtime compiled')
     objs += build_game(name, gen_dir, args.jobs, args.opt)
     step_done("the game's C compiled")

@@ -782,7 +782,7 @@ void frontend_run() {
     gfx_may_close = true;
     OSJoinThread(gpu, nullptr);
     // The sound system is always shut down before the game goes: left running, its voices play from memory the system is about to take back, and
-    // the Wii U Menu hangs as it starts (testers' game M2 and 3D Land, 2026-11-09). The audio thread used to get 100 ms to stop, and a late one
+    // the Wii U Menu hangs as it starts (testers' game M2 and game M1, 2026-11-09). The audio thread used to get 100 ms to stop, and a late one
     // meant no shutdown at all, with nothing logged. A busy game's can be late, so it gets 2 s, and the shutdown happens either way.
     const OSTime audio_asked = OSGetSystemTime();
     for (int i = 0; i < 1000 && !audio_parked; i++) OSSleepTicks(OSMillisecondsToTicks(2));

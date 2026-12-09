@@ -55,4 +55,9 @@ Result write_app_area(uint32_t serial, uint32_t access_id, const uint8_t *data, 
 // (lock released) Creates the figure's application area for this access id, with this data, and writes it.
 Result create_app_area(uint32_t serial, uint32_t access_id, const uint8_t *data, uint32_t size);
 
+// (lock released, on a thread of its own) The game started the 3DS's "amiibo Settings" to have a figure never set up given its owner and
+// nickname: the host's own settings for that, if it has them. It comes back when the player is done there, true if it ran at all. The
+// game then scans the figure again.
+bool settings(bool figure_not_set_up);
+
 }  // namespace amiibo

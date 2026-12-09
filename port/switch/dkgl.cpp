@@ -29,6 +29,7 @@
 #include <EGL/egl.h>
 #include <glad/glad.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -665,6 +666,27 @@ struct PackAt {
 std::unordered_map<u64, PackAt> pack_index;
 FILE *pack_r, *pack_w, *pack_idx_w;
 bool pack_read;
+// The card's loose <v|f>_<hash>.dksh files (the PC's, from before the pack), listed once at start. find_shader opened the file of
+// every shader it didn't have, on the GPU thread, to learn that it wasn't there: the card answered after the game's own reads,
+// 180 to 250 ms a shader, while game K met new ones as an area loaded (console, 2026-12-08: 20 compiled here in 30 ms each, 4 s
+// of the GPU thread waiting for the card).
+std::unordered_set<u64> loose_dksh;
+void loose_list() {
+    DIR *d = opendir(k_shader_dir);
+    if (!d) return;
+    while (dirent *e = readdir(d)) {
+        const char *n = e->d_name;
+        if (strlen(n) != 23 || (n[0] != 'v' && n[0] != 'f') || n[1] != '_' || strcmp(n + 18, ".dksh")) continue;
+        char hex[17];
+        memcpy(hex, n + 2, 16);
+        hex[16] = 0;
+        char *end;
+        const u64 h = strtoull(hex, &end, 16);
+        if (*end) continue;
+        loose_dksh.insert(h ^ (n[0] == 'v' ? 0x7600000000000000ull : 0));
+    }
+    closedir(d);
+}
 void pack_preload(u64 pack_size);  // below
 void game_pack_load();  // below
 void pack_open() {
@@ -689,6 +711,8 @@ void pack_open() {
         fclose(f);
     }
     LOG("[dk] shader pack: %zu shaders in %s/pack.bin (%llu KB)\n", pack_index.size(), k_shader_dir, (unsigned long long)(pack_size >> 10));
+    loose_list();
+    if (!loose_dksh.empty()) LOG("[dk] %zu loose shader files in %s\n", loose_dksh.size(), k_shader_dir);
     pack_preload(pack_size);
     game_pack_load();
 }
@@ -736,10 +760,20 @@ bool shader_from_bytes(ShaderEnt &se, const u8 *d, u32 size, bool vertex) {
 // asked for them, each a seek and a read of the card (and those not packed yet, an open each: 10 to 30 ms), game K's first minutes
 // with a card of 9000 stuttered all through (console, 2026-11-27).
 void pack_preload(u64 pack_size) {
-    if (!pack_r || pack_index.empty() || !pack_size || pack_size > (256ull << 20)) return;
+    if (!pack_r || pack_index.empty() || !pack_size) return;
+    // (said, not passed over: its shaders are then read one by one as the game asks for them, each a stutter)
+    if (pack_size > (256ull << 20)) {
+        LOG("[dk] shader pack: %llu MB is more than is read at start (256 MB): its shaders are read as the game asks for them\n",
+            (unsigned long long)(pack_size >> 20));
+        return;
+    }
     const u64 t0 = armTicksToNs(armGetSystemTick());
     u8 *all = (u8 *)malloc((size_t)pack_size);
-    if (!all) return;
+    if (!all) {
+        LOG("[dk] shader pack: no memory for its %llu MB at start: its shaders are read as the game asks for them\n",
+            (unsigned long long)(pack_size >> 20));
+        return;
+    }
     fseek(pack_r, 0, SEEK_SET);
     const size_t got = fread(all, 1, (size_t)pack_size, pack_r);
     const u64 t1 = armTicksToNs(armGetSystemTick());
@@ -817,23 +851,82 @@ void game_pack_load() {
         (unsigned long long)(size >> 10), (unsigned long long)((armTicksToNs(armGetSystemTick()) - t0) / 1000000));
 }
 
-// a shader loaded from its own file goes into the pack, for the next start
-void pack_add(u64 hash, bool vertex, const void *control, u32 control_size, const void *code, u32 code_size) {
-    char path[96];
+// a shader loaded from its own file, or compiled here, goes into the pack, for the next start. Written by a thread of its own at the
+// lowest priority: done on the GPU thread, each one's write and the two flushes to the card were up to a quarter of a second, the game's
+// frames waiting (game K with every shader_wait method, Switch 1, 2026-12-08: "the GPU thread making or waiting for shaders 797 ms",
+// 223 ms the longest, while the shaders themselves were compiled on another thread). pack_r is that thread's while it runs: a read of
+// it elsewhere takes pack_mu (only when the pack was too big to read whole at start).
+std::mutex pack_mu, pw_mu;
+std::condition_variable pw_cv;
+struct PackWrite {
+    u64 hash;
+    bool vertex;
+    std::string bytes;  // (the control section, then the code)
+};
+std::deque<PackWrite> pw_q;
+bool pw_started;
+void pack_write_now(const PackWrite &w) {
+    std::lock_guard<std::mutex> lk(pack_mu);
     static bool tried;
     if (!tried) {
         tried = true;
+        char path[96];
         pack_w = pack_r;
         snprintf(path, sizeof path, "%s/pack.idx", k_shader_dir);
         pack_idx_w = fopen(path, "ab");
     }
     if (!pack_w || !pack_idx_w) return;
     fseek(pack_w, 0, SEEK_END);
-    PackEntry e{hash, vertex ? 1u : 0u, control_size + code_size, (u64)ftell(pack_w)};
-    if (fwrite(control, 1, control_size, pack_w) != control_size || fwrite(code, 1, code_size, pack_w) != code_size) return;
+    PackEntry e{w.hash, w.vertex ? 1u : 0u, (u32)w.bytes.size(), (u64)ftell(pack_w)};
+    if (fwrite(w.bytes.data(), 1, w.bytes.size(), pack_w) != w.bytes.size()) return;
     fflush(pack_w);
     fwrite(&e, 1, sizeof e, pack_idx_w);
     fflush(pack_idx_w);
+}
+// the lowest priority at or above 'want' that this process may give its threads: a game's own NPDM (applet type 0) can stop at
+// 0x3b, and then a thread asked for at 0x3f isn't made at all (game K, Switch 1, 2026-12-08: no compile thread, the count grew)
+int low_prio(int want) {
+    u64 mask = 0;
+    if (R_FAILED(svcGetInfo(&mask, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0)) || !mask) return 0x3b;
+    for (int p = want; p >= 0x2c; --p)
+        if (mask >> p & 1) return p;
+    return 0x3b;
+}
+
+void *pack_writer(void *) {
+    svcSetThreadPriority(CUR_THREAD_HANDLE, low_prio(0x3f));
+    for (;;) {
+        PackWrite w;
+        {
+            std::unique_lock<std::mutex> lk(pw_mu);
+            pw_cv.wait(lk, [] { return !pw_q.empty(); });
+            w = std::move(pw_q.front());
+            pw_q.pop_front();
+        }
+        pack_write_now(w);
+    }
+    return nullptr;
+}
+void pack_add(u64 hash, bool vertex, const void *control, u32 control_size, const void *code, u32 code_size) {
+    PackWrite w{hash, vertex, std::string((const char *)control, control_size)};
+    w.bytes.append((const char *)code, code_size);
+    std::lock_guard<std::mutex> lk(pw_mu);
+    if (!pw_started) {
+        pw_started = true;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 64 << 10);
+        pthread_t t;
+        if (pthread_create(&t, &attr, pack_writer, nullptr) == 0) pthread_detach(t);
+        else pw_started = false;
+        pthread_attr_destroy(&attr);
+    }
+    if (!pw_started) {  // (no thread: here, as before)
+        pack_write_now(w);
+        return;
+    }
+    pw_q.push_back(std::move(w));
+    pw_cv.notify_one();
 }
 
 }  // namespace
@@ -1117,9 +1210,17 @@ void compile_later(u64 key, u64 hash, bool vertex, const char *src, size_t len) 
     if (cj_failed.count(key) || cj_done.count(key) || !cj_queued.insert(key).second) return;
     if (!cj_started) {
         cj_started = true;
-        // core 0 at a priority under the game's threads (0x2c): what they leave of that core. 1 MB of stack: Mesa's compiler recurses.
-        if (R_SUCCEEDED(threadCreate(&cj_thread, compile_main, nullptr, nullptr, 1u << 20, 0x3b, 0))) threadStart(&cj_thread);
-        else LOG("[dk] no compile thread: shaders only from the PC\n");
+        // core 0 at the lowest priority (0x3f, or the lowest this process may use: low_prio): what the others there leave of it. At 0x3b, libnx's default, it took turns with the GPU
+        // worker on that core, about 80 ms a shader, and the frames that waited for that worker's vertices dropped (game K, Switch 1,
+        // 2026-12-08: no shader_wait method helped). 1 MB of stack: Mesa's compiler recurses.
+        int prio = low_prio(0x3f);
+        Result rc = threadCreate(&cj_thread, compile_main, nullptr, nullptr, 1u << 20, prio, 0);
+        if (R_FAILED(rc) && prio != 0x3b) rc = threadCreate(&cj_thread, compile_main, nullptr, nullptr, 1u << 20, prio = 0x3b, 0);
+        if (R_SUCCEEDED(rc)) {
+            threadStart(&cj_thread);
+            LOG("[dk] compile thread made at priority %#x\n", prio);
+        } else
+            LOG("[dk] no compile thread (%#x): shaders only from the PC\n", rc);
     }
     // vertex programs first: their draws are shaded on the CPU meanwhile, the slower stand-in (a fragment state's is the uber shader)
     if (vertex) cj_queue.push_front({key, hash, vertex, std::string(src, len)});
@@ -1173,8 +1274,13 @@ const ShaderEnt *find_shader(bool vertex, const char *src, size_t len) {
     bool packed = false;
     std::string made;  // (compiled on the console: read from memory, then into the pack)
     if (auto it = pack_index.find(key); it != pack_index.end() && pack_r) {
-        f = pack_r, base = (long)it->second.off, packed = true;
-        fseek(f, base, SEEK_SET);
+        {  // (read whole, under pack_mu: the pack's writer thread may be adding to it)
+            std::lock_guard<std::mutex> lk(pack_mu);
+            made.resize(it->second.size);
+            fseek(pack_r, (long)it->second.off, SEEK_SET);
+            if (fread(made.data(), 1, made.size(), pack_r) != made.size()) made.clear();
+        }
+        f = made.empty() ? nullptr : fmemopen(made.data(), made.size(), "rb"), packed = true;
         snprintf(path, sizeof path, "%c_%016llx in the pack", vertex ? 'v' : 'f', (unsigned long long)h);
     } else if (const DkglFixedShader *e = embedded_shader(h, vertex)) {  // one of the build's own (build_switch.py)
         f = fmemopen((void *)e->data, e->size, "rb"), packed = true;
@@ -1183,7 +1289,7 @@ const ShaderEnt *find_shader(bool vertex, const char *src, size_t len) {
     } else if (take_compiled(key, made) || (::dkgl_compile_inline && !by_name && compile_inline(key, vertex, src, len, made))) {
         f = fmemopen(made.data(), made.size(), "rb");
         snprintf(path, sizeof path, "%c_%016llx compiled here", vertex ? 'v' : 'f', (unsigned long long)h);
-    } else {
+    } else if (loose_dksh.count(key)) {  // (only one the card has: see loose_list)
         f = fopen(path, "rb");
         if (f && sync_shader) submit(true);
     }
@@ -1667,6 +1773,15 @@ Tex &scratch_color(u32 w, u32 h) {
 
 void upload_color(Tex &t, u32 level, u32 x, u32 y, u32 w, u32 h, const void *data) {
     EV("upload %ux%u at %u,%u level %u of %ux%u (%u levels), desc %d\n", w, h, x, y, level, t.w, t.h, t.levels, t.desc);
+    // More than half the upload ring: in strips of rows. A texture pack's 4096x4096 picture (game Z3's letters, 64 MB) went into
+    // the 24 MB ring in one piece: 40 MB written past its end, the letters' rows swapped for others in the dialogs, and a crash (2026-12-07)
+    const u32 most = stage.size / 2;
+    if ((u64)w * h * 4 > most && h > 1) {
+        const u32 rows = std::max(1u, most / (w * 4));
+        for (u32 r = 0; r < h; r += rows)
+            upload_color(t, level, x, y + r, w, std::min(rows, h - r), (const u8 *)data + (size_t)r * w * 4);
+        return;
+    }
     const u32 bytes = w * h * 4, off = stage.take(bytes, 64);
     memcpy(stage.cpu + off, data, bytes);
     const DkImageView v = view_of(t, level);
@@ -2357,6 +2472,34 @@ extern "C" void dkgl_compile_status(unsigned *waiting, unsigned *made) {
         *waiting = (unsigned)cj_queued.size();
     }
     *made = cj_compiled + cj_bad;
+}
+// gl_backend.cpp's shader_wait (2026-12-08), for a shader find_shader gave to the compile thread, by its name (its text's hash).
+// 1: the thread still has it; 2: compiled, and loaded when it is asked for again; 0: neither (it failed, or was never given)
+extern "C" int dkgl_shader_pending(unsigned long long hash, int vertex) {
+    const u64 key = hash ^ (vertex ? 0x7600000000000000ull : 0);
+    std::lock_guard<std::mutex> lk(cj_mutex);
+    return cj_bytes.count(key) ? 2 : cj_queued.count(key) ? 1 : 0;
+}
+// its turn next with the compile thread, and waited for, us microseconds at most. 1: compiled (asked for again, it is loaded)
+extern "C" int dkgl_compile_wait(unsigned long long hash, int vertex, unsigned us) {
+    const u64 key = hash ^ (vertex ? 0x7600000000000000ull : 0), t0 = armTicksToNs(armGetSystemTick());
+    for (bool first = true;; first = false) {
+        {
+            std::lock_guard<std::mutex> lk(cj_mutex);
+            if (cj_bytes.count(key)) return 1;
+            if (!cj_queued.count(key)) return 0;
+            if (first)
+                for (auto j = cj_queue.begin(); j != cj_queue.end(); ++j)
+                    if (j->key == key) {
+                        CompileJob job = std::move(*j);
+                        cj_queue.erase(j);
+                        cj_queue.push_front(std::move(job));
+                        break;
+                    }
+        }
+        if (armTicksToNs(armGetSystemTick()) - t0 >= (u64)us * 1000) return 0;
+        svcSleepThread(250000);
+    }
 }
 namespace {
 // ---- fences

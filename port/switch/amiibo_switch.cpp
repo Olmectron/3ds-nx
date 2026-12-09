@@ -16,6 +16,7 @@
 
 #include "amiibo.h"
 #include "rt.h"
+#include "share_switch.h"
 
 namespace {
 
@@ -23,6 +24,7 @@ static_assert(offsetof(NfpData, mii_v3_crc16) - offsetof(NfpData, mii_v3) == 0x5
 
 constexpr s32 MAX_DEVICES = 4;
 constexpr auto POLL = std::chrono::milliseconds(50);
+constexpr auto GRACE = std::chrono::milliseconds(400);  // scanning stopped this long before the reader is let go
 constexpr auto RETRY = std::chrono::seconds(1);  // the reader again after it couldn't be had (a controller may be connected meanwhile)
 
 // The figure as poll() hands it out: held only to copy it, as poll() is called with the kernel lock held.
@@ -30,6 +32,7 @@ std::mutex snap_mtx;
 amiibo::Figure snap;
 bool snap_present = false;
 uint32_t snap_serial = 0, last_serial = 0;
+std::atomic<bool> last_set_up{false};  // the last figure read had its owner and nickname (it is gone from the snapshot once the reader is off)
 
 // One caller of nfp at a time: the reader thread, or an app area call from the game's thread.
 std::mutex nfp_mtx;
@@ -45,6 +48,10 @@ uint32_t app_id = 0;
 std::chrono::steady_clock::time_point retry_at;
 std::atomic<bool> told_no_reader{false};  // logged once each time the game starts scanning
 bool told_detect = false;     // a StartDetection failure, logged once a session
+// A figure on the reader of the console this one's screen is shared with (Toronja Link, share_switch.cpp): it read it and sent
+// it whole, so the game is answered from the snapshot, and what the game writes goes back to that console to be written there.
+std::atomic<uint32_t> remote_serial{0};  // the snapshot's serial while it is that figure; 0 otherwise
+uint8_t remote_uid[7];
 
 // What the thread is asked to do
 std::mutex ctl_mtx;
@@ -68,6 +75,7 @@ void publish(const amiibo::Figure *f) {
     std::lock_guard<std::mutex> l(snap_mtx);
     if (f) {
         snap = *f;
+        last_set_up = f->registered;
         if (++last_serial == 0) last_serial = 1;
         snap_serial = last_serial;
         snap_present = true;
@@ -90,6 +98,30 @@ void utf8_to_16(const char *s, uint16_t *out, int n) {
     out[k] = 0;
 }
 
+// What nfp:dbg's GetAll gives, in the figure's terms
+void from_all(const NfpData &all, amiibo::Figure &f) {
+    f.version = (u8)all.version;
+    f.write_year = all.last_write_date.year;
+    f.write_month = all.last_write_date.month;
+    f.write_day = all.last_write_date.day;
+    f.write_counter = all.write_counter;
+    f.registered = (all.flags & NfpAmiiboFlag_Valid) != 0;
+    if (f.registered) {
+        memcpy(f.mii, &all.mii_v3, sizeof f.mii);
+        for (int i = 0; i < 10; i++) f.name[i] = all.amiibo_name[i];
+        f.font_region = all.font_region;
+        f.setup_year = all.first_write_date.year;
+        f.setup_month = all.first_write_date.month;
+        f.setup_day = all.first_write_date.day;
+    }
+    f.app_area_known = true;
+    f.app_area_exists = (all.flags & NfpAmiiboFlag_ApplicationAreaExists) != 0;
+    if (f.app_area_exists) {
+        f.access_id = all.access_id;
+        memcpy(f.app_area, all.application_area, sizeof f.app_area);
+    }
+}
+
 // (nfp_mtx held) The mounted figure, all of it the game may ask about.
 bool read_figure(const NfcDeviceHandle &d, amiibo::Figure &f) {
     NfpTagInfo ti{};
@@ -110,26 +142,7 @@ bool read_figure(const NfcDeviceHandle &d, amiibo::Figure &f) {
         memset(&all, 0, sizeof all);
         rc = nfpGetAll(&d, &all);
         if (R_SUCCEEDED(rc)) {
-            f.version = (u8)all.version;
-            f.write_year = all.last_write_date.year;
-            f.write_month = all.last_write_date.month;
-            f.write_day = all.last_write_date.day;
-            f.write_counter = all.write_counter;
-            f.registered = (all.flags & NfpAmiiboFlag_Valid) != 0;
-            if (f.registered) {
-                memcpy(f.mii, &all.mii_v3, sizeof f.mii);
-                for (int i = 0; i < 10; i++) f.name[i] = all.amiibo_name[i];
-                f.font_region = all.font_region;
-                f.setup_year = all.first_write_date.year;
-                f.setup_month = all.first_write_date.month;
-                f.setup_day = all.first_write_date.day;
-            }
-            f.app_area_known = true;
-            f.app_area_exists = (all.flags & NfpAmiiboFlag_ApplicationAreaExists) != 0;
-            if (f.app_area_exists) {
-                f.access_id = all.access_id;
-                memcpy(f.app_area, all.application_area, sizeof f.app_area);
-            }
+            from_all(all, f);
             return true;
         }
         log_rc("GetAll", rc);  // then as nfp:user would
@@ -165,6 +178,7 @@ void restart_detection(int i) {
 // (nfp_mtx held) The reader off: the figure let go, detection stopped, the service closed, so the controller's NFC is off too.
 void close_session(bool logged = true) {
     if (!session) return;
+    publish(nullptr);  // (first: the game must not be shown a figure that is being let go)
     if (mounted >= 0) nfpUnmount(&dev[mounted]);
     for (s32 i = 0; i < ndev; i++) nfpStopDetection(&dev[i]);
     nfpExit();
@@ -264,6 +278,7 @@ void step() {
             }
             mounted = i;
             app_open = false;
+            remote_serial = 0;
             publish(&f);
             {
                 std::lock_guard<std::mutex> l(snap_mtx);
@@ -277,6 +292,54 @@ void step() {
     if (failed && failed == ndev) close_session();  // every controller gone (disconnected, or the console slept)
 }
 
+// (nfp_mtx held) A figure the receiver read, if it sent one: it is the one on the reader unless this console's own has one
+void remote_step() {
+    static share::RemoteAmiibo r;
+    if (!share::take_amiibo(r)) return;
+    if (mounted >= 0) return;
+    if (remote_serial && !memcmp(remote_uid, r.uid, 7)) return;  // (it sends a figure three times, against loss)
+    static NfpData all;
+    static_assert(sizeof all == sizeof r.nfp, "libnx's NfpData is what the receiver sends");
+    memcpy(&all, r.nfp, sizeof all);
+    amiibo::Figure f;
+    f.uid_len = 7;
+    memcpy(f.uid, r.uid, 7);
+    f.character[0] = (u8)r.character, f.character[1] = (u8)(r.character >> 8), f.character[2] = r.variant;
+    f.series = r.series;
+    f.model_number = r.model;
+    f.type = r.type;
+    from_all(all, f);
+    publish(&f);
+    memcpy(remote_uid, r.uid, 7);
+    {
+        std::lock_guard<std::mutex> l(snap_mtx);
+        remote_serial = snap_serial;
+    }
+    LOG("[nfc] figure read on the other console's reader: %s\n", f.app_area_exists ? "app data present" : "no app data");
+}
+
+// (nfp_mtx held) The game stopped looking: the other console's figure is off, as this console's own is
+void remote_off() {
+    if (!remote_serial) return;
+    remote_serial = 0;
+    publish(nullptr);
+}
+
+// The figure `serial` is the other console's
+bool is_remote(uint32_t serial) { return serial != 0 && serial == remote_serial; }
+
+amiibo::Result remote_result(int r) {
+    switch (r) {
+    case 0: return amiibo::OK;
+    case 1: return amiibo::GONE;
+    case 3: return amiibo::ACCESS_ID_MISMATCH;
+    case 4: return amiibo::NEED_CREATE;
+    case 5: return amiibo::ALREADY_CREATED;
+    }
+    if (r < 0) LOG("[nfc] the other console didn't answer the write (an older Toronja Link can't write a figure)\n");
+    return amiibo::IO_ERROR;
+}
+
 struct Reader {
     std::thread t;
     void run() {
@@ -286,12 +349,17 @@ struct Reader {
                 std::unique_lock<std::mutex> l(ctl_mtx);
                 ctl_cv.wait(l, [] { return quit || want || session; });
                 if (quit) break;
+                // The reader is let go only when the game has stayed out of scanning for a moment. A game that saves to a figure stops
+                // scanning and starts again at once, then writes: the reader closed in between took the figure with it, the game still
+                // saw the one read before, and its write failed at once however long the figure was held (2026-12-09).
+                if (!want && session) ctl_cv.wait_for(l, GRACE, [] { return quit || want; });
+                if (quit) break;
                 on = want;
             }
             {
                 std::lock_guard<std::mutex> l(nfp_mtx);
-                if (on) step();
-                else close_session();
+                if (on) remote_step(), step();
+                else remote_off(), close_session();
             }
             std::unique_lock<std::mutex> l(ctl_mtx);
             ctl_cv.wait_for(l, session || !on ? POLL : RETRY, [on] { return quit || want != on; });
@@ -336,6 +404,7 @@ void update_snapshot(uint32_t serial, uint32_t id, const uint8_t *data, uint32_t
 namespace amiibo {
 
 void scan(bool on) {
+    share::set_amiibo_wanted(on);
     {
         std::lock_guard<std::mutex> l(ctl_mtx);
         if (on && !want) told_no_reader = false;
@@ -343,6 +412,37 @@ void scan(bool on) {
         if (on) reader.start();
     }
     ctl_cv.notify_all();
+}
+
+// The console's own amiibo settings (the cabinet applet), for the owner and nickname of a figure that has none: the player holds
+// the figure to the reader again there. Only that one of its four modes is ever started: the others erase what is on the figure.
+bool settings(bool figure_not_set_up) {
+    if (!figure_not_set_up || last_set_up) {
+        LOG("[nfc] amiibo Settings asked for a figure already set up: not started (only owner and nickname are done here)\n");
+        return false;
+    }
+    const AppletType at = appletGetAppletType();
+    if (at != AppletType_Application && at != AppletType_SystemApplication) {
+        LOG("[nfc] amiibo Settings needs the game opened in application mode\n");
+        return false;
+    }
+    std::lock_guard<std::mutex> l(nfp_mtx);  // (the reader is the applet's meanwhile)
+    remote_off();
+    close_session();
+    NfpLaAmiiboSettingsStartParam param{};
+    NfpTagInfo tag{};
+    NfcDeviceHandle handle{};
+    bool has_info = false;
+    static NfpRegisterInfo info;
+    memset(&info, 0, sizeof info);
+    LOG("[nfc] the console's amiibo settings: owner and nickname\n");
+    ::Result rc = nfpLaStartNicknameAndOwnerSettings(&param, nullptr, nullptr, &tag, &handle, &has_info, &info);
+    if (R_FAILED(rc)) {
+        log_rc("the console's amiibo settings", rc);
+        return false;
+    }
+    LOG("[nfc] the console's amiibo settings: %s\n", has_info ? "the figure has its owner and nickname now" : "left without setting the figure up");
+    return true;
 }
 
 bool poll(Figure *out, uint32_t *serial) {
@@ -353,6 +453,14 @@ bool poll(Figure *out, uint32_t *serial) {
 }
 
 Result open_app_area(uint32_t serial, uint32_t access_id, uint8_t *out) {
+    if (is_remote(serial)) {  // (read whole by the other console: answered from what it sent)
+        std::lock_guard<std::mutex> l(snap_mtx);
+        if (snap_serial != serial) return GONE;
+        if (!snap.app_area_exists) return NEED_CREATE;
+        if (snap.access_id != access_id) return ACCESS_ID_MISMATCH;
+        memcpy(out, snap.app_area, APP_AREA_SIZE);
+        return OK;
+    }
     std::lock_guard<std::mutex> l(nfp_mtx);
     if (!current(serial)) return GONE;
     ::Result rc = nfpOpenApplicationArea(&dev[mounted], access_id);
@@ -368,6 +476,12 @@ Result open_app_area(uint32_t serial, uint32_t access_id, uint8_t *out) {
 }
 
 Result write_app_area(uint32_t serial, uint32_t access_id, const uint8_t *data, uint32_t size) {
+    if (is_remote(serial)) {
+        size = std::min(size, APP_AREA_SIZE);
+        const Result r = remote_result(share::amiibo_write(false, access_id, remote_uid, data, size));
+        if (r == OK) update_snapshot(serial, access_id, data, size);
+        return r;
+    }
     std::lock_guard<std::mutex> l(nfp_mtx);
     if (!current(serial)) return GONE;
     size = std::min(size, APP_AREA_SIZE);
@@ -390,6 +504,12 @@ Result write_app_area(uint32_t serial, uint32_t access_id, const uint8_t *data, 
 }
 
 Result create_app_area(uint32_t serial, uint32_t access_id, const uint8_t *data, uint32_t size) {
+    if (is_remote(serial)) {
+        size = std::min(size, APP_AREA_SIZE);
+        const Result r = remote_result(share::amiibo_write(true, access_id, remote_uid, data, size));
+        if (r == OK) update_snapshot(serial, access_id, data, size);
+        return r;
+    }
     std::lock_guard<std::mutex> l(nfp_mtx);
     if (!current(serial)) return GONE;
     size = std::min(size, APP_AREA_SIZE);

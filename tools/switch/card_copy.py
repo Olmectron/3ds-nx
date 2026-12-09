@@ -31,12 +31,24 @@ def _load():
     return _notes
 
 
+_mine = {}  # the notes this build made: what it writes over the file's (another build at once writes its own, build_lock.py)
+
+
 def _save():
+    import build_lock
     os.makedirs(os.path.dirname(NOTES), exist_ok=True)
-    tmp = NOTES + '.new'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(_notes, f)
-    os.replace(tmp, NOTES)
+    with build_lock.held(NOTES + '.lock'):
+        try:
+            with open(NOTES, encoding='utf-8') as f:
+                disk = json.load(f)
+        except (OSError, ValueError):
+            disk = {}
+        disk.update(_mine)
+        _notes.update(disk)
+        tmp = '%s.%d.new' % (NOTES, os.getpid())
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(disk, f)
+        os.replace(tmp, NOTES)
 
 
 def _key(dst):
@@ -65,7 +77,7 @@ def _note(dst, digest):
     t = os.stat(dst).st_mtime_ns // 2_000_000_000 * 2_000_000_000
     os.utime(dst, ns=(t, t))
     st = os.stat(dst)
-    _load()[_key(dst)] = [st.st_size, st.st_mtime_ns, digest]
+    _load()[_key(dst)] = _mine[_key(dst)] = [st.st_size, st.st_mtime_ns, digest]
     _save()
 
 
@@ -77,9 +89,44 @@ def copy(src, dst):
     digest = h.hexdigest()
     if _there(dst, digest):
         return False
-    shutil.copy2(src, dst)
+    room(dst, os.path.getsize(src))
+
+    def shown():
+        try:
+            st = os.stat(dst)
+            return st.st_size, st.st_mtime_ns
+        except OSError:
+            return None
+    before = shown()
+    try:
+        shutil.copy2(src, dst)
+    except OSError:
+        # half a file there is worse than none: a game started from a cut NRO or RomFS stops, with nothing to say why. Only if the
+        # copy got as far as changing it (one that could not even open the file leaves what was there)
+        if shown() != before:
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        raise
     _note(dst, digest)
     return True
+
+
+def room(dst, size):
+    """Stops before anything is written when dst's volume hasn't the room: a card that filled halfway through a copy was left with a
+    cut file (one had 460 MB free with a 200 MB NRO to write, 2026-12-08). What dst holds now is counted: it is written over."""
+    try:
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(dst))).free
+    except OSError:
+        return
+    try:
+        free += os.path.getsize(dst)
+    except OSError:
+        pass
+    if size + (1 << 20) > free:
+        raise OSError(28, f'not enough room for {dst}: {size >> 20} MB to write, {free >> 20} MB free there (counting the file it replaces). '
+                          'Free some space on the card and build again; nothing of this file was written')
 
 
 def write(dst, data):

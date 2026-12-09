@@ -28,6 +28,7 @@ std::string fs_key(const DrawState &ds);
 constexpr u32 FS_KEY_WORDS = 64;
 u32 fs_key_words(const DrawState &ds, u32 *w);  // the same key as words, without making a string; returns how many
 DrawState fs_normal(const DrawState &ds);
+DrawState fs_live(const DrawState &ds);  // fs_normal's, without the combiner stages nothing reads (the Switch shaders' texts)
 DrawState decode_key(const std::string &k);
 u64 fnv64(const void *p, size_t n);
 extern u64 shipped_set_id;  // a hash of the shipped shaders.idx (gx2_backend.cpp): the console's own compile cache goes with it

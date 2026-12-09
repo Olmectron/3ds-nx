@@ -16,6 +16,10 @@ using Handle = u32;
 
 namespace kernel {
 std::string save_root();  // <save base>/<title id>: saves, log.txt
+// The save slot the game plays on (1-9, chosen before it starts: port/switch/launch_switch.cpp), and the folder of its savedata/ and
+// extdata/: save_root() itself for slot 1 (every save made before slots), <save root>/slot<n> for the others
+extern int g_save_slot;
+std::string save_data_root();
 u32 alloc_linear(u32 size);  // (lock held) linear heap memory for HLE objects the GPU may read (0 if none)
 
 constexpr u32 RES_OK = 0;
@@ -141,6 +145,11 @@ struct SharedMem : Object {
     u32 size = 0;
     u32 my_perm = 0, other_perm = 0;
     void (*on_move)(u32 addr) = nullptr;  // fix up contents after MapMemoryBlock moved the block
+    // Mapped again at another address: with copies_ok the block stays where it was first mapped and the new address gets a copy,
+    // which the service keeps up to date (no aliasing here). One game's mod maps ir:rst at 0x13F00000 and reads it there, then libctru's
+    // irrstInit in the same mod maps it again elsewhere: moved, the mod's first copy stopped changing and ZR did nothing (2026-12-08).
+    bool copies_ok = false, mapped = false;
+    std::vector<u32> copies;
     Type type() const override { return Type::SharedMem; }
 };
 

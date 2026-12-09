@@ -27,6 +27,7 @@ __attribute__((weak)) bool poll(Figure *, uint32_t *serial) {
 __attribute__((weak)) Result open_app_area(uint32_t, uint32_t, uint8_t *) { return GONE; }
 __attribute__((weak)) Result write_app_area(uint32_t, uint32_t, const uint8_t *, uint32_t) { return GONE; }
 __attribute__((weak)) Result create_app_area(uint32_t, uint32_t, const uint8_t *, uint32_t) { return GONE; }
+__attribute__((weak)) bool settings(bool) { return false; }
 }  // namespace amiibo
 
 namespace kernel {
@@ -785,6 +786,99 @@ struct Iru : Service {
     }
 };
 
+// ir:rst: the New 3DS's own C-stick and ZL/ZR, in a shared memory ring like HID's pad (0x98 bytes: the ticks at 0 and 8, the
+// latest entry's index at 0x10, eight entries from 0x18 of {held, pressed, released, c-stick x, y}; ZL bit 14, ZR bit 15, the
+// C-stick as directions in bits 24 to 27). A 3DS game's single-screen mod reads ZR from here for an item (2026-12-08): with only a
+// stub, the host's ZR went to the game as R and Link raised his shield. While a game has it initialised, ZL and ZR are its own.
+struct IrRst : Service {
+    using Service::Service;
+    std::shared_ptr<SharedMem> mem;
+    std::shared_ptr<Event> update = make_event(ONESHOT, "ir:rst update");
+    u32 period_ms = 0, generation = 0, last = 0;
+    bool on = false;
+
+    ~IrRst() override { stop(); }
+    void stop() {
+        ++generation;
+        if (on) --extra_connections;
+        on = false;
+    }
+    void ensure() {
+        if (mem) return;
+        mem = std::make_shared<SharedMem>();
+        mem->name = "ir:rst";
+        mem->size = 0x98;
+        mem->backing = mem::hle_alloc(0x1000);
+        mem->copies_ok = true;  // (a mod's own mapping and libctru's irrstInit's, in one game)
+        for (u32 i = 0; i < 0x98; i += 4) w32(mem->backing + i, 0);
+    }
+    void write() {  // (kernel lock held)
+        const u32 b = mem->backing, held = extra_buttons | extra_live_buttons;
+        const int x = extra_x * 0x9C / 0x7FF, y = extra_y * 0x9C / 0x7FF, th = 0x9C / 2;
+        u32 s = (held & 1 ? 1u << 14 : 0) | (held & 2 ? 1u << 15 : 0);
+        if (x >= th) s |= 1u << 24;
+        if (x <= -th) s |= 1u << 25;
+        if (y >= th) s |= 1u << 26;
+        if (y <= -th) s |= 1u << 27;
+        const u32 idx = (r32(b + 0x10) + 1) % 8;
+        if (idx == 0) {
+            w64(b + 0x08, r64(b + 0x00));
+            w64(b + 0x00, system_tick());
+        }
+        const u32 e = b + 0x18 + idx * 0x10;
+        w32(e, s);
+        w32(e + 4, s & ~last);
+        w32(e + 8, last & ~s);
+        w16(e + 12, (u16)(s16)x);
+        w16(e + 14, (u16)(s16)y);
+        w32(b + 0x10, idx);
+        for (u32 c : mem->copies) memcpy(gptr(c), gptr(b), 0x98);
+        last = s;
+        update->signal();
+    }
+    void schedule() {
+        std::weak_ptr<Service> weak = weak_from_this();
+        const u32 g = generation;
+        add_timeout(now_ns() + period_ms * 1000000ull, [weak, g] {
+            if (auto service = weak.lock()) static_cast<IrRst *>(service.get())->poll(g);
+        });
+    }
+    void poll(u32 g) {  // (kernel lock held)
+        if (g != generation || !on) return;
+        write();
+        schedule();
+    }
+    void handle(IPC &ipc) override {
+        switch (ipc.cmd()) {
+        case 0x0001:  // GetHandles: the shared memory and the update event
+            ensure();
+            ipc.ok(1, 3);
+            ipc.set(2, 1u << 26);
+            ipc.set(3, add_handle(mem));
+            ipc.set(4, add_handle(update));
+            break;
+        case 0x0002:  // Initialize(update period in ms, raw C-stick)
+            ensure();
+            stop();
+            period_ms = std::clamp<u32>(ipc[1], 1, 100);
+            on = true;
+            ++extra_connections;
+            LOG("[ir:rst] the game reads the C-stick and ZL/ZR every %u ms (ZL and ZR are its own now, not L and R)\n", period_ms);
+            write();
+            schedule();
+            ipc.ok();
+            break;
+        case 0x0003:  // Shutdown
+            stop();
+            ipc.ok();
+            break;
+        default:
+            VLOG("[ir:rst] command %04x\n", ipc.cmd());
+            ipc.ok();
+        }
+    }
+};
+
 struct Uds : Service {
     using Service::Service;
     std::shared_ptr<Event> status = make_event(ONESHOT, "uds status");
@@ -1398,6 +1492,7 @@ void register_misc() {
     register_service(std::make_shared<Mic>("mic:u"));
     register_service(std::make_shared<Ir>("ir:USER"));
     register_service(std::make_shared<Iru>("ir:u"));
+    register_service(std::make_shared<IrRst>("ir:rst"));
     register_service(std::make_shared<Uds>("nwm::UDS"));
     register_service(std::make_shared<Am>("am:app"));  // was Generic: game M2's Coin Rush read its own request back as thousands of DLC tickets (2026-11-07)
     register_service(std::make_shared<DlpSrvr>("dlp:SRVR"));

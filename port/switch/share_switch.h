@@ -23,12 +23,32 @@ struct Pad {
     int16_t lx, ly, rx, ry;
     bool touching;
     uint16_t tx, ty;
+    bool has_motion;   // the receiver sent its motion sensor: acceleration x y z (g), angular velocity x y z (turns a second),
+    float motion[6];   // libnx's six-axis units and axes
 };
 bool remote_pad(Pad &out);
 bool take_menu_request();  // the receiver asked for this console's menu
 int take_layout_request(); // -1 none; 0 this console's own layout, 1 top only, 2 bottom only
 int take_fps_request();    // -1 none; 0 or 1: this console's frame rate counter
 void set_status(uint32_t game_fps, bool fps_counter, int layout);
+
+// An amiibo on the receiver's reader. While the game looks for one (set_amiibo_wanted) the receiver is told so and reads the figure
+// put on its own reader: take_amiibo gives it once. libnx's NfpData as nfp:dbg's GetAll gives it, then what its tag and model info say.
+struct RemoteAmiibo {
+    uint8_t nfp[0x298];
+    uint8_t uid[7];
+    uint16_t character;
+    uint8_t variant, type;
+    uint16_t model;
+    uint8_t series;
+};
+void set_amiibo_wanted(bool wanted);
+bool take_amiibo(RemoteAmiibo &out);
+bool receiver_connected();
+// The game's app data written to the figure with that UID on the receiver's reader (create: its app area made for this access id).
+// Waits for the receiver's answer, some seconds at most: 0 written, 1 that figure isn't on its reader, 2 the write failed, 3 the
+// area is another access id's, 4 there is no area yet, 5 there is one already; -1 no answer (a receiver that can't write, or gone)
+int amiibo_write(bool create, uint32_t access_id, const uint8_t uid[7], const uint8_t *data, uint32_t size);
 
 void audio(const int16_t *stereo, size_t frames);  // the game's sound as it's mixed, 32728 Hz (any thread)
 }  // namespace share

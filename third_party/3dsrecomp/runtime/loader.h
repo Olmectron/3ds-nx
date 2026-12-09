@@ -20,4 +20,5 @@ extern GameInfo g_game;
 void load_game(const std::string &dir);
 std::string smdh_title(const std::string &path);  // an SMDH's English (else Japanese) short title, as UTF-8
 std::vector<u32> smdh_icon(const std::string &path);  // its 48x48 icon as RGBA (empty without one)
+u32 smdh_regions(const std::string &path);  // its region lockout bits (0 JPN ... 6 TWN), 0 without any (before load_game too)
 void update_shared_page_time();

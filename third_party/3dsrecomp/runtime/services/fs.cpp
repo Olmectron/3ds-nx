@@ -92,6 +92,9 @@ std::string save_root() {
     return g_save_base + "/" + std::string(tid);
 }
 
+int g_save_slot = 1;
+std::string save_data_root() { return g_save_slot > 1 && g_save_slot <= 9 ? save_root() + "/slot" + std::to_string(g_save_slot) : save_root(); }
+
 }  // namespace kernel
 // Held while the game writes its save, and while cloud saves read it (runtime/cloud.mm): never half a write
 static std::mutex g_save_mx;
@@ -101,7 +104,7 @@ namespace kernel {
 // A change to the game's own save (savedata/, extdata/): cloud saves upload it a little later
 static void save_changed(const std::string &path) {
     SAVE_DIRTY();
-    static const std::string root = save_root() + "/";
+    static const std::string root = save_data_root() + "/";
     if (path.compare(0, root.size(), root)) return;
     stacks::save_written(path);  // (before the cloud copy is made: the stacks file goes with the save)
     cloud_save_written();
@@ -561,7 +564,7 @@ static void log_romfs_read(u64 off) {
 // A RomFS read takes as long as on a 3DS (the game card's latency and speed, as measured for Citra on an old 3DS
 // and a 2DS: 94 ns per byte + 0.58 ms, at least 0.66 ms): the reading thread sleeps that long after the reply.
 // Games load in the background and expect the rest of the frame to go on meanwhile; an instant read can finish a
-// load before the code that started it has set up for its end (game A's map process cleared
+// load before the code that started it has set up for its end (game A: game A's map process cleared
 // its own "ready" flag after a synchronous load, leaving the village's bottom screen blank and untouchable).
 // What the read itself took here (spent_ns) counts towards it: a console's storage is no faster than a game card.
 // RECOMP_FS_DELAY=0 turns it off.
@@ -572,7 +575,7 @@ static void romfs_read_delay(IPC &ipc, u32 len, u64 spent_ns) {
 }
 
 static std::string archive_dir(u32 id, const LowPath &p) {
-    std::string root = save_root();
+    std::string root = save_data_root();
     switch (id) {
     case 4: return root + "/savedata";
     case 6:
@@ -1168,7 +1171,7 @@ struct FsUser : Service {
         }
         case 0x080F:    // FormatThisUserSaveData
         case 0x084C: {  // FormatSaveData
-            std::string d = save_root() + "/savedata";
+            std::string d = save_data_root() + "/savedata";
             std::error_code ec;
             // size in 512-byte blocks, directories, files, two bucket counts, duplicate data: after the archive's path in FormatSaveData
             const int at = ipc.cmd() == 0x084C ? 4 : 1;
@@ -1201,7 +1204,7 @@ struct FsUser : Service {
         case 0x0852: {  // DeleteExtSaveData(info)
             char b[64];
             snprintf(b, sizeof b, "/extdata/%08x%08x", ipc[3], ipc[2]);
-            const std::string d = save_root() + b;
+            const std::string d = save_data_root() + b;
             if (ipc.cmd() == 0x0852) {  // what a game does before it makes its extra data anew ("initialize")
                 std::error_code ec;
                 SAVE_SETTLE(d, true);

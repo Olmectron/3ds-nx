@@ -15,7 +15,15 @@ bool rt_log_busy();  // a thread holds the log's lock (for a hang report)
 #define FATAL(...) rt_fatal(__VA_ARGS__)
 // Also write the log to a file (truncated; the previous run's log is kept as <path>.prev).
 void rt_log_open(const std::string &path);
+void rt_log_sync();  // what is logged so far, to the card now (the Switch queues lines: before any exit)
 bool rt_log_read_whole(const std::string &path, std::string &out);  // the log as it is now, if path is the log's (not on the Wii U)
+// How much goes to the log (the Switch; elsewhere everything does): 0 crashes only (the last lines stay in memory and are written
+// only with a crash, a FATAL or a freeze: rt_log_crash), 1 normal (the lines that repeat during play left out), 2 detailed (all).
+// The in-game menu's Advanced sets it per game; 1 until then.
+enum { LOG_CRASHES = 0, LOG_NORMAL = 1, LOG_DETAILED = 2 };
+void rt_log_set_level(int level);
+int rt_log_level();
+void rt_log_crash(const char *why);  // crashes only: the lines kept in memory to the log now, under a line that says why
 // Called with the message before a fatal error exits (the frontend shows it in a dialog).
 extern void (*g_fatal_hook)(const char *msg);
 extern std::string g_save_base;  // save/ (or Application Support/3dsrecomp in an app bundle)

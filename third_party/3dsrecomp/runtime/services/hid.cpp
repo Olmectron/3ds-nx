@@ -282,7 +282,17 @@ void hid_update(u32 buttons, s16 cx, s16 cy, bool touch, u16 tx, u16 ty) {
     w32(b + 0xC4, touch ? 1 : 0);
     hid.ev_pad0->signal();
     hid.ev_pad1->signal();
-    if (hid.accel_on && !getenv("RECOMP_NO_ACCEL")) {
+    // Motion samples at the 3DS's own rates, as Citra (and so Toronja, where motion felt right) gives them: the accelerometer about 104
+    // times a second and the gyroscope about 101, not once per pad sample (234 a second here), since a game may count the new entries
+    // to know how much time went by. Each also fills its "raw" entry the way Citra makes it up (2026-12-08).
+    static u64 next_accel, next_gyro;
+    const u64 accel_ticks = 268111856u / 104, gyro_ticks = 268111856u / 101;
+    auto due = [&](u64 &next, u64 period) {
+        if (now < next) return false;
+        next = (now - next > period * 4) ? now + period : next + period;
+        return true;
+    };
+    if (hid.accel_on && !getenv("RECOMP_NO_ACCEL") && due(next_accel, accel_ticks)) {
         u32 aidx = (r32(b + 0x118) + 1) % 8;
         if (aidx == 0) {
             w64(b + 0x110, r64(b + 0x108));
@@ -293,9 +303,12 @@ void hid_update(u32 buttons, s16 cx, s16 cy, bool touch, u16 tx, u16 ty) {
         w16(ae, (u16)motion_accel[0]);
         w16(ae + 2, (u16)motion_accel[1]);
         w16(ae + 4, (u16)motion_accel[2]);
+        w16(b + 0x120, (u16)(s16)(-2 * motion_accel[0]));  // raw: x = -2x, y = -2z, z = 2y
+        w16(b + 0x122, (u16)(s16)(-2 * motion_accel[2]));
+        w16(b + 0x124, (u16)(s16)(2 * motion_accel[1]));
         hid.ev_accel->signal();
     }
-    if (hid.gyro_on) {
+    if (hid.gyro_on && due(next_gyro, gyro_ticks)) {
         u32 gidx = (r32(b + 0x168) + 1) % 32;
         if (gidx == 0) {
             w64(b + 0x160, r64(b + 0x158));
@@ -306,6 +319,9 @@ void hid_update(u32 buttons, s16 cx, s16 cy, bool touch, u16 tx, u16 ty) {
         w16(ge, (u16)motion_gyro[0]);
         w16(ge + 2, (u16)motion_gyro[1]);
         w16(ge + 4, (u16)motion_gyro[2]);
+        w16(b + 0x170, (u16)motion_gyro[0]);  // raw: x, y = z, z = -y
+        w16(b + 0x172, (u16)motion_gyro[2]);
+        w16(b + 0x174, (u16)(s16)-motion_gyro[1]);
         hid.ev_gyro->signal();
     }
     schedule_async();

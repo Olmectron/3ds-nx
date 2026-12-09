@@ -65,7 +65,8 @@ sin ellos, game Z1 se detuvo al reproducir el video de una piedra. El `trial` en
 al análisis estático: ese código simplemente falta. El trial lo encuentra y lo agrega a `functions.txt`. Después vuelve a correr `gen`.
 
 Si aun así la consola llega a una dirección sin código, la guarda en `sdmc:/3ds-nx/saves/<title id>/missing_functions.txt`.
-Compila otra vez con `--sd <la tarjeta>` y el build la suma sola a `functions.txt`. Cuando son pocas direcciones nuevas no se
+Compila otra vez con `--sd <la tarjeta>` y el build la suma sola a `functions.txt`. En la ventana: Juego > «¿Se cerró en la consola?» la lee
+también por FTP o Toronja Transfer. Cuando son pocas direcciones nuevas no se
 recompila el juego entero a C: solo se escriben esas funciones (`tools/switch/patch_entries.py`, en `code_patch_NNN.c`) y se
 vuelve a enlazar, unos minutos en lugar de la hora del juego más grande. `--full-gen` lo regenera todo.
 
@@ -85,7 +86,7 @@ El menú del juego (L3) escribe este archivo de nuevo al cerrarse. También se p
 res_handheld = 3       # resolución interna, en veces la del 3DS (1 a 5), en modo portátil
 res_docked = 4         # ... y en dock (4x = 1600x960 la pantalla superior)
 show_fps = 1           # fps en una esquina
-layout = 0             # 0 lado a lado, 1 superior grande, 2 inferior grande, 3 solo superior
+layout = 0             # 0 lado a lado, 1 superior grande, 2 inferior grande, 3 solo superior, 4 solo inferior, 5 en adelante los propios (layouts.txt)
 renderer = gl          # gl: la GPU del Switch (OpenGL/Mesa); soft: el rasterizador por software
 uber = 1               # un shader nuevo se dibuja al instante con uno general (sin tirón); el suyo se compila en los cuadros siguientes, uno por cuadro, y se guarda para el siguiente inicio
 gpu_vs = 1             # vertex shaders: 0 en la CPU, 1 en la GPU, 2 en la GPU comparando cada uno con la CPU (diagnóstico)
@@ -94,69 +95,48 @@ worker_cores = 0,1     # el core de cada worker después del hilo de GPU
 textures = 1           # texture packs de sdmc:/3ds-nx/textures/<title id>/ (solo con renderer = gl)
 texture_mb = 256       # MB de imágenes de los packs que se guardan decodificadas (las menos usadas se sueltan)
 mods = 1               # archivos de sdmc:/3ds-nx/mods/<title id>/romfs/ en lugar de los del juego
+shader_wait = 0        # qué hace un dibujo cuyo shader aún no está hecho (también en el menú: Avanzado > Shader compile):
+                       #   0 como siempre; 1 se omite hasta que esté listo; 2 shader general donde sirve y si no se omite;
+                       #   3 como 2, y donde no sirve el general usa el de un estado parecido ya listo (colores aproximados);
+                       #   4 espera el suyo hasta shader_wait_ms por cuadro y luego hace lo de 3
+shader_wait_ms = 4     # para shader_wait = 4: de 1 a 100 ms por cuadro
+auto_res = 0           # 1: baja la resolución un paso sola (nunca menos de 2x) cuando la GPU no alcanza, en portátil; 2: también en dock
 ```
 
-Cada 2 segundos, `log.txt` anota los fps del juego, qué tan ocupados están el hilo de GPU y los hilos del juego, y los
-*underruns* de audio. Con esos números se decide qué ajustar.
+Cuando la GPU o la CPU es lo que tiene al juego por debajo de su ritmo (medido en los últimos segundos antes de abrir el
+menú, no supuesto por el juego), el menú lo avisa junto a la resolución y dice qué opciones hay, con una recomendada. No
+cambia nada por su cuenta.
 
-Cada etapa de shader (vertex y fragment) se compila una sola vez y se combinan con *program pipelines*. Todas las que usa
-una sesión se anotan en `sdmc:/3ds-nx/cache/<title id>/`, y al iniciar el juego se compilan todas antes del primer cuadro
-(una pantalla negra más larga al principio, y luego sin tirones donde ya se jugó). Compilar en otro hilo no funciona con
-este Mesa (los programas de un contexto compartido no son válidos en el otro) y no tiene caché de disco.
+Con el log en **Normal** (el de fábrica), `log.txt` anota cada 10 segundos (y cada 2 segundos que el juego baje de 20 fps) los
+fps del juego, qué tan ocupados están el hilo de GPU y los hilos del juego, y los *underruns* de audio. Con esos números se
+decide qué ajustar. El menú lo cambia por juego en Advanced > Log:
 
-## Texture packs y mods (sin recompilar)
+- **Normal**: todo menos las líneas que se repiten mientras se juega (una por shader compilado, los resúmenes del GPU cada
+  10 s, los tiempos del candado del kernel).
+- **Detailed (bug report)**: todo, cada 2 segundos; para reportar un problema.
+- **Crashes only**: solo el inicio. Las últimas 256 KB de líneas se guardan en memoria y se escriben en `log.txt` únicamente si
+  el juego truena (un FATAL, una excepción) o se congela (6 s sin dibujar).
 
-- **Texture packs** con el formato de Citra/Azahar/Toronja: la carpeta del juego, `<title id>` en 16 dígitos hexadecimales
-  (p. ej. `0004000000033500`), en `sdmc:/3ds-nx/textures/` (o `sdmc:/3ds-nx/load/textures/`), con los PNG en cualquier
-  subcarpeta (`tex1_<ancho>x<alto>_<HASH>_<formato>[_mip<n>].png`) y su `pack.json` si lo trae (`use_new_hash`,
-  `skip_mipmap`, `flip_png_files`, y `"textures"` que da a un archivo más hashes). Sin `pack.json` se usa el hash antiguo,
-  como en Citra. Las imágenes se decodifican en otro hilo: la textura del juego se ve hasta que la suya está lista. Solo PNG
-  (los DDS/KTX y los mapas normales `.norm.png` se ignoran); solo con `renderer = gl`.
-- **Mods de RomFS** al estilo LayeredFS de Luma: `sdmc:/3ds-nx/mods/<title id>/romfs/<ruta>` reemplaza ese archivo del
-  RomFS (el del update, si el update lo trae). Por ahora solo archivos que el juego ya tiene; los nuevos se ignoran.
-- `log.txt` dice qué se encontró: `[tex] pack: N replacements ...` y `[mods] N romfs files replaced ...`.
+Las líneas van a la SD desde un hilo propio cada 100 ms, sin detener al juego, en cualquier nivel.
 
-## Mods en la herramienta (ventana «Compilar un juego»)
+## Relojes (solo Switch 1)
 
-En «Actualización, DLC y mods» se añaden varios mods, cada uno como carpeta, `.zip`, `.7z` o `.rar` (los dos últimos los lee el
-`tar.exe` de Windows), en el orden de la lista. Cada fila dice qué hará con él:
+3ds-nx no cambia los relojes de la consola: solo los lee y recomienda. Para cambiarlos usa una herramienta de relojes como
+sys-clk, bajo tu propio riesgo al pasar de los máximos oficiales (CPU 1785, GPU 460 en portátil y 768 en dock, memoria 1600 MHz).
 
-- **Se compila dentro**: lo de Luma (`luma/titles/<title id>/`): `code.bin`, `code.ips`/`code.bps`, `exheader.bin` y `romfs/`. Necesita
-  elegir el dump del juego (se extrae de nuevo con los mods; `games/<nombre>/mods.txt` dice con cuáles se extrajo). Si el mod trae
-  varias versiones del parche (una carpeta por versión del juego, p. ej. `v100/3ds`, `v110/citra`), se usa la que su `code.bps` dice
-  hecha para el código del juego. Del `exheader.bin` de un mod solo se toma la distribución del código (sus bytes 0x10–0x3F); el title
-  id, el de las partidas y los permisos siguen siendo los del juego. Si el parche agrega código donde crece la sección de datos (como
-  lo hacen algunos parches grandes), ese código se detecta y se recompila también (`extra_texts` en `info.json`).
-- **Se copia al final a la tarjeta**: un texture pack (`load/textures/<title id>/`, `tex1_*.png`, `pack.json`) va a
-  `games/<nombre>/card/` y el build lo deja en `3ds-nx/textures/<title id>/` de la carpeta lista. Esto funciona también con una carpeta
-  ya extraída (sin dump). Los archivos de otro title id (otra región) del mismo paquete se ignoran.
-
-En «Enviar a la consola», además de tarjeta SD, FTP y Toronja Transfer, **Carpeta local** deja el port en cualquier carpeta de la PC con
-las carpetas de la tarjeta (`switch/3ds-nx/`, `3ds-nx/games/`, `3ds-nx/textures/`, `3ds-nx/nsp/`...), listo para copiarlo a la raíz de
-una tarjeta después.
-
-## Controles
-
-| Switch | 3DS |
-|---|---|
-| A B X Y, cruceta, L R | igual |
-| ZL ZR | L R; o ZL ZR del Circle Pad Pro / New 3DS si el juego los lee |
-| + / − | Start / Select |
-| Stick izquierdo | Circle Pad |
-| Stick derecho | C-stick |
-| Pantalla táctil | pantalla inferior, donde esté dibujada |
-| Presionar el stick izquierdo (L3) | activa o quita el puntero para tocar la pantalla de abajo (en dock o sin tocar la pantalla): el stick izquierdo lo mueve y ZR toca |
-| + y − juntos | menú: resolución portátil/dock, layout, layouts de R3, mostrar fps, idioma del juego, opciones avanzadas, restaurar opciones, cerrar el juego |
-| Presionar el stick derecho (R3) | siguiente layout de pantalla, de los marcados en el menú |
-| Mantener B al abrir el juego | muestra la pantalla de inicio aunque se haya ocultado (renderizador, resolución, layout) |
-| Mantener + y − juntos 6 s | cerrar el juego de forma limpia, con cuenta regresiva (logs completos, vuelve al menú HOME) |
-| Giroscopio de los Joy-Con | giroscopio y acelerómetro (la orientación de los ejes no está calibrada) |
+- Al abrir el menú, arriba a la izquierda sale una línea: «Recommended for this game: CPU 1785, GPU 460 MHz (now ...)», o que no
+  hace falta cambiar nada, o que aún hay poco medido.
+- La recomendación sale de lo medido mientras jugaste ese juego (`sdmc:/3ds-nx/launch/<juego>.measured.txt`): CPU 1785 si el
+  código del juego o el hilo de GPU lo tuvieron por debajo de su ritmo, GPU 460 y memoria 1600 en portátil si fue la GPU. Nunca
+  recomienda pasar de los máximos oficiales. El `render.txt` de un juego puede fijar la suya (`clock_cpu = 1785`, ...).
+- Advanced > «Show resolution» y «Show clocks and load» ponen lecturas pequeñas bajo los fps mientras juegas: la resolución, y
+  CPU, GPU y memoria con su velocidad y su porcentaje de uso (`show_res`, `show_stats` en `sdmc:/3ds-nx/launch/<juego>.txt`).
 
 En el menú: arriba/abajo elige, izquierda/derecha o A cambia, B regresa o cierra; + y − juntos también lo cierran. El juego no
 recibe botones mientras está abierto. Todas las opciones son de cada juego (`sdmc:/3ds-nx/launch/<juego>.txt`); "Restore
 default options" (A dos veces) las regresa a las de fábrica. "Advanced options" tiene solo lo que sirve para un juego no
-probado que se vea o corra mal con lo de fábrica: GPU effects, vertex shaders en CPU, exact vertex depth y Log one frame
-(para un reporte).
+probado que se vea o corra mal con lo de fábrica: GPU effects, vertex shaders en CPU, exact vertex depth, shader compile,
+Show resolution, Show clocks and load, Log (normal, detallado o solo crashes) y Log one frame (para un reporte).
 El idioma se toma de la consola la primera vez; el que se elige en el menú se guarda para ese juego (`settings.ini` en su
 carpeta de partidas) y se aplica al reiniciar el juego. Un shader nuevo se dibuja unos cuadros con el shader general (lento en esta GPU) mientras se compila el suyo, uno por cuadro.
 
@@ -256,7 +236,7 @@ tiene: la revisión de vértices de `gpu_vs = 2`.
 ## Si el juego se congela o se cierra
 
 - `sdmc:/3ds-nx/saves/<title id>/log.txt` (y `log.txt.prev`, la sesión anterior): cada 10 s los relojes del CPU y GPU, la
-  temperatura, y los tiempos del GPU.
+  temperatura, y los tiempos del GPU. Para reportar un problema, pon Advanced > Log en «Detailed» y repítelo.
 - `sdmc:/3ds-nx/hang.txt`: si el vigilante deja de dar vueltas 8 s, otro hilo que no toma ningún candado escribe aquí quién tiene
   el candado del kernel y qué hace cada hilo del juego.
 - `sdmc:/atmosphere/crash_reports/`: el reporte de Atmosphère; con el `.elf` de ese mismo build (`build_switch/<nombre>/`) cada

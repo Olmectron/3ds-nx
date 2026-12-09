@@ -32,7 +32,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = '0.5.0'  # the tool's release (0.x.y: y for small updates, x for larger ones)
+VERSION = '0.6.0'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
@@ -537,7 +537,7 @@ def entries_argvs(game_dir, python=None):
 
 def nsp_argv(s, game_dir, out_dir, work, python=None):
     return [python or sys.executable, '-u', os.path.join(HERE, 'make_forwarder.py'), game_dir, '--keys', s['keys'], '--hbloader', s['hbloader'],
-            '--hacbrewpack', s['hacbrewpack'], '--out', out_dir, '--work', work]
+            '--hacbrewpack', s['hacbrewpack'], '--out', out_dir, '--work', work] + (['--video-capture'] if s.get('m_nsp_video') else [])
 
 
 def ready_folder(work, name, target='switch'):
@@ -648,6 +648,30 @@ def link_target(kind, s):
 def open_link(kind, s):
     import console_link
     return console_link.open_link(link_target(kind, s))
+
+
+def console_missing(kind, s, game_dir):
+    """The code the console met and had no translation for, taken into the game's functions.txt: the game writes each such address to
+    3ds-nx/saves/<title id>/missing_functions.txt on the card just before it stops, and the next build translates it. Read through
+    the connection chosen in Console (card, folder, FTP or Toronja Transfer). (the game's list was on the console, addresses new)."""
+    import json
+    import tempfile
+    try:
+        tid = json.load(open(os.path.join(game_dir, 'info.json')))['program_id'].lower()
+    except (OSError, KeyError, ValueError):
+        raise RuntimeError(tr('this game has not been extracted yet: build it once first', 'este juego aún no se ha extraído: compílalo una vez primero'))
+    remote = f'/3ds-nx/saves/{tid}/missing_functions.txt'
+    link = open_link(kind, s)
+    try:
+        if not link.exists(remote):
+            return False, 0
+        tmp = os.path.join(tempfile.gettempdir(), '3ds-nx-tools', f'missing-{tid}.txt')
+        os.makedirs(os.path.dirname(tmp), exist_ok=True)
+        link.get(remote, tmp)
+    finally:
+        link.close()
+    import build_switch
+    return True, build_switch.learn_missing_file(game_dir, tmp)
 
 
 def ttx_ping(link):

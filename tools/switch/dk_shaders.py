@@ -66,7 +66,9 @@ def compile_folder(folder, jobs=4, shared=None):
     Games share most fragment shaders (the same generator, the same few combiner setups)."""
     uam_tool()
     own_compiler(folder)
-    todo = [g for g in sorted(glob.glob(f'{folder}/[vf]_*.glsl')) if not os.path.exists(g[:-5] + '.dksh')]
+    packed = pack_names(folder)  # (a card's folder: what its pack holds has no file of its own any more, write_pack)
+    todo = [g for g in sorted(glob.glob(f'{folder}/[vf]_*.glsl'))
+            if not os.path.exists(g[:-5] + '.dksh') and os.path.basename(g)[:-5] + '.dksh' not in packed]
     if shared:
         os.makedirs(shared, exist_ok=True)
         own_compiler(shared)
@@ -201,37 +203,39 @@ def uam_tool():
     h.update(open(f'{ROOT}/tools/switch/uam_host.cpp', 'rb').read())
     os.makedirs(TOOLS_CACHE, exist_ok=True)
     exe = os.path.join(TOOLS_CACHE, f'uam_{h.hexdigest()[:16]}{EXE}').replace('\\', '/')
-    if not os.path.exists(exe):
-        for old in glob.glob(os.path.join(TOOLS_CACHE, 'uam_*')):
-            if os.path.isfile(old):
-                try:
-                    os.remove(old)
-                except OSError:
-                    pass
-        work = tempfile.mkdtemp(prefix='uam_').replace('\\', '/')
-        try:
-            cc = host_compiler()
-            print('  building uam for this PC (third_party/uam, once)', flush=True)
+    import build_lock  # (another build at the same time may be making it: build_lock.py)
+    with build_lock.held(os.path.join(TOOLS_CACHE, 'uam.lock')):
+        if not os.path.exists(exe):
+            for old in glob.glob(os.path.join(TOOLS_CACHE, 'uam_*')):
+                if os.path.isfile(old):
+                    try:
+                        os.remove(old)
+                    except OSError:
+                        pass
+            work = tempfile.mkdtemp(prefix='uam_').replace('\\', '/')
+            try:
+                cc = host_compiler()
+                print('  building uam for this PC (third_party/uam, once)', flush=True)
 
-            def one(s):
-                o = f'{work}/' + os.path.relpath(s, ROOT).replace('\\', '_').replace('/', '_') + '.o'
-                std = ['-x', 'c++', '-std=gnu++17'] if s.endswith('.cpp') else ['-x', 'c', '-std=gnu99']
-                r = cc(std + common + ['-c', s, '-o', o], work)
-                return o, (r.stdout if r.returncode or not os.path.exists(o) else None)
-            with concurrent.futures.ThreadPoolExecutor(8) as ex:
-                res = list(ex.map(one, srcs))
-            bad = [e for _, e in res if e]
-            if bad:
-                sys.exit('uam did not build for this PC:\n' + bad[0][-3000:])
-            tmp = f'{work}/uam{EXE}'
-            with open(f'{work}/objs.rsp', 'w') as f:  # (about 170 objects: too long a line for MSYS2's bash)
-                f.write(' '.join(os.path.basename(o) for o, _ in res))
-            r = cc(['@objs.rsp', '-static', '-o', tmp], work)
-            if r.returncode or not os.path.exists(tmp):
-                sys.exit('uam did not link for this PC:\n' + r.stdout[-3000:])
-            shutil.copy2(tmp, exe)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+                def one(s):
+                    o = f'{work}/' + os.path.relpath(s, ROOT).replace('\\', '_').replace('/', '_') + '.o'
+                    std = ['-x', 'c++', '-std=gnu++17'] if s.endswith('.cpp') else ['-x', 'c', '-std=gnu99']
+                    r = cc(std + common + ['-c', s, '-o', o], work)
+                    return o, (r.stdout if r.returncode or not os.path.exists(o) else None)
+                with concurrent.futures.ThreadPoolExecutor(8) as ex:
+                    res = list(ex.map(one, srcs))
+                bad = [e for _, e in res if e]
+                if bad:
+                    sys.exit('uam did not build for this PC:\n' + bad[0][-3000:])
+                tmp = f'{work}/uam{EXE}'
+                with open(f'{work}/objs.rsp', 'w') as f:  # (about 170 objects: too long a line for MSYS2's bash)
+                    f.write(' '.join(os.path.basename(o) for o, _ in res))
+                r = cc(['@objs.rsp', '-static', '-o', tmp], work)
+                if r.returncode or not os.path.exists(tmp):
+                    sys.exit('uam did not link for this PC:\n' + r.stdout[-3000:])
+                shutil.copy2(tmp, exe)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
     r = subprocess.run([exe, '--id'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     if r.returncode or not r.stdout.strip():
         sys.exit(f'{exe} --id failed: {r.stdout[-500:]}')
@@ -315,6 +319,12 @@ def cached_tool(name, args, work):
         with open(f, 'rb') as fh:
             h.update(fh.read())
     os.makedirs(TOOLS_CACHE, exist_ok=True)
+    import build_lock  # (another build at the same time may be making this one: build_lock.py)
+    with build_lock.held(os.path.join(TOOLS_CACHE, name + '.lock')):
+        return cached_tool_locked(name, args, work, h)
+
+
+def cached_tool_locked(name, args, work, h):
     exe = os.path.join(TOOLS_CACHE, f'{name}_{h.hexdigest()[:16]}{EXE}').replace('\\', '/')
     if os.path.exists(exe):
         return exe
@@ -388,7 +398,7 @@ def cmd_pregen(args):
             have = {os.path.basename(n) for n in ftp.nlst()}
             ftp.close()  # (the console's server drops a connection left idle while the shaders compile)
         else:
-            have = set(os.listdir(card_folder(card)))
+            have = set(os.listdir(card_folder(card))) | pack_names(card_folder(card))
         for g in glob.glob(f'{out}/f_*.glsl'):
             if os.path.basename(g)[:-5] + '.dksh' in have:
                 os.remove(g)
@@ -403,15 +413,16 @@ def cmd_pregen(args):
             ftp.connect(host, int(port or 5000), timeout=30)
             ftp.login()
             ftp.cwd('/' + CARD)
-        for d in sorted(glob.glob(f'{out}/*.dksh')):
-            if ftp:
+        if ftp:
+            for d in sorted(glob.glob(f'{out}/*.dksh')):
                 with open(d, 'rb') as f:
                     ftp.storbinary('STOR ' + os.path.basename(d), io.BytesIO(f.read()))
-            else:
-                shutil.copy2(d, os.path.join(card, CARD.replace('/', os.sep)))
-            sent += 1
-        if not ftp:
-            write_pack(os.path.join(card, CARD.replace('/', os.sep)))
+                sent += 1
+        else:
+            # into the card's pack straight from here: a file each filled the card's folder (FAT32: about 16000 names a folder, game K's
+            # 18000 did, and the next game's and the console's own could not be written, 2026-12-08)
+            sent = len(glob.glob(f'{out}/*.dksh'))
+            write_pack(os.path.join(card, CARD.replace('/', os.sep)), more=out)
         print(f'{done} shaders the game had not asked for compiled, {sent} put on the card, {failed} failed')
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -423,7 +434,24 @@ def cmd_pregen(args):
     return 0
 
 
+def pack_names(folder):
+    """the <v|f>_<hash>.dksh names a card's pack.idx holds (a record of 24 bytes: the hash, 1 for a vertex shader, ...)"""
+    import struct
+    try:
+        idx = open(os.path.join(folder, 'pack.idx'), 'rb').read()
+    except OSError:
+        return set()
+    return {'%s_%016x.dksh' % ('v' if v else 'f', h) for h, v in (struct.unpack_from('<QI', idx, o) for o in range(0, len(idx) - 23, 24))}
+
+
 def write_pack(folder, more=None):
+    import build_lock  # (one card pack, every game's: two builds at once take turns, build_lock.py)
+    os.makedirs(TOOLS_CACHE, exist_ok=True)
+    with build_lock.held(os.path.join(TOOLS_CACHE, 'card_pack.lock')):
+        return write_pack_locked(folder, more)
+
+
+def write_pack_locked(folder, more=None):
     """the card's pack.bin and pack.idx, as dkgl.cpp's pack_add writes them (a record of 24 bytes: the hash, 1 for a vertex shader, the
     size, the place): what the pack holds already, the console's own compiles among it (they have no file of their own), and every
     <v|f>_<hash>.dksh in the card's folder and in `more`, a folder of the PC's. The console reads the pack whole at start and makes every
@@ -441,6 +469,7 @@ def write_pack(folder, more=None):
             if len(blob) == size and size >= 0x30 and blob[:4] == b'DKSH':
                 entries[(h, v)] = blob
                 kept += 1
+    in_old = set(entries)  # (what the card's pack already holds: its files are copies, removed below; first, for a full folder)
     added = 0
     for d in [folder] + ([more] if more else []):
         for f in sorted(glob.glob(os.path.join(d, '[vf]_*.dksh'))):
@@ -456,6 +485,26 @@ def write_pack(folder, more=None):
             if key not in entries:
                 added += 1
             entries[key] = blob
+    def drop_loose(keys):
+        n = 0
+        # (and the text the console left for the PC to compile: with its shader in the pack it is never asked for again)
+        for f in glob.glob(os.path.join(folder, '[vf]_*.dksh')) + glob.glob(os.path.join(folder, '[vf]_*.glsl')):
+            name = os.path.basename(f)
+            try:
+                key = (int(name[2:18], 16), 1 if name[0] == 'v' else 0)
+            except ValueError:
+                continue
+            if key in keys:
+                try:
+                    os.remove(f)
+                    n += 1
+                except OSError:
+                    pass
+        return n
+    # the card's own files of shaders the pack holds: the console reads the pack whole at start and opens a shader's file only when the
+    # pack hasn't it, so they are copies. Kept, they filled the folder (FAT32 holds about 16000 names in one), and not even pack.bin.new
+    # could be made beside the old one (2026-12-08): those the old pack has go first, those only the new one has once it is written
+    loose = drop_loose(in_old)
     tmp_bin, tmp_idx = old_bin + '.new', old_idx + '.new'
     at = 0
     with open(tmp_bin, 'wb') as b, open(tmp_idx, 'wb') as x:
@@ -465,7 +514,9 @@ def write_pack(folder, more=None):
             at += len(blob)
     os.replace(tmp_bin, old_bin)
     os.replace(tmp_idx, old_idx)
-    print(f'pack: {len(entries)} shaders ({kept} it had, {added} new), {at >> 10} KB, in {folder}')
+    loose += drop_loose(set(entries))
+    print(f'pack: {len(entries)} shaders ({kept} it had, {added} new), {at >> 10} KB, in {folder}' +
+          (f'; {loose} files of shaders it holds removed from the folder' if loose else ''))
 
 
 def build_vertex_tool(work):
@@ -668,7 +719,7 @@ def write_game_pack(out, folder):
     import struct
     os.makedirs(folder, exist_ok=True)
     entries = []
-    # Opening each .dksh costs ~8 ms on Windows (albw's 11174: 95 s of a build, 2026-12-06), reading them almost nothing: what the last
+    # Opening each .dksh costs ~8 ms on Windows (one game's 11174: 95 s of a build, 2026-12-06), reading them almost nothing: what the last
     # pack read is kept in `out`/packed.bin with each file's size and date (packed.idx), and only a file whose size or date changed is
     # opened again. scandir gives both without opening anything.
     cache_b, cache_x = os.path.join(out, 'packed.bin'), os.path.join(out, 'packed.idx')

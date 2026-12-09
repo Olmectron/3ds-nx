@@ -127,7 +127,7 @@ std::vector<u32> smdh_icon(const std::string &path) {
 }
 
 // The regions a game is for: its SMDH region lockout bits (0 JPN ... 6 TWN), 0 if it has none.
-static u32 smdh_regions(const std::string &path) {
+u32 smdh_regions(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
     std::vector<u8> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (d.size() < 0x2040 || memcmp(d.data(), "SMDH", 4) != 0) return 0;
