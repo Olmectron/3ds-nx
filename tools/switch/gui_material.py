@@ -3218,7 +3218,7 @@ def example_requirements():
             ok('ounce-devkit' + opt, tr('the Switch 2 NRO', 'el NRO de Switch 2'), 'ok'),
             ok('Pillow' + opt, tr("the game's icon", 'el ícono del juego'), 'ok'),
             ('hacBrewPack' + opt, nsp, False, 'C:/3ds-nx/third_party/nxtools/hacbrewpack.exe',
-             [(tr('Download', 'Descargar'), ('none',)), (pick, ('none',)), (tr('Page', 'Página'), ('url', ''))]),
+             [(tr('How to get it', 'Cómo obtenerlo'), ('none',)), (pick, ('none',)), (tr('Page', 'Página'), ('url', ''))]),
             ok('nx-hbloader' + opt, nsp, 'C:/3ds-nx/third_party/nxtools/nx-hbloader'),
             (tr("Your console's prod.keys", 'prod.keys de tu consola') + opt, nsp, False, f'{example_user()}/.3ds-nx/prod.keys',
              [(tr('Get from the console by FTP', 'Traer de la consola por FTP'), ('none',)), (pick, ('none',)), ('Lockpick_RCM', ('url', ''))]),

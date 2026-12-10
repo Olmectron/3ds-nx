@@ -71,7 +71,8 @@ LINKS = {
     'python': 'https://www.python.org/downloads/',
     'devkitpro': 'https://devkitpro.org/wiki/Getting_Started',
     'devkitpro_installer': 'https://github.com/devkitPro/installer/releases/latest',
-    'hacbrewpack': 'https://github.com/The-4n/hacBrewPack/releases',
+    # (its author's account, The-4n, is gone from GitHub: a mirror of the source at its last version, 3.05, commit 745b16ec)
+    'hacbrewpack': 'https://github.com/rlaphoenix/hacBrewPack',
     'hbloader': 'https://github.com/switchbrew/nx-hbloader',
     'lockpick': 'https://github.com/saneki/Lockpick_RCM',
     'ftpd': 'https://github.com/mtheall/ftpd/releases/latest',
@@ -201,7 +202,7 @@ def check_items(s):
                   'ok' if pil else tr('without it, the default icon', 'sin él, el ícono por defecto'),
                   [(tr('Install with pip', 'Instalar con pip'), ('pip', 'pillow'))]))
     items.append(('hacBrewPack' + opt, nsp, os.path.isfile(s['hacbrewpack']), s['hacbrewpack'],
-                  [(download, ('hacbrewpack',)), (pick_file, ('pick_file', 'hacbrewpack')),
+                  [(tr('How to get it', 'Cómo obtenerlo'), ('hacbrewpack',)), (pick_file, ('pick_file', 'hacbrewpack')),
                    (page, ('url', LINKS['hacbrewpack']))]))
     hbl = os.path.isfile(os.path.join(s['hbloader'], 'source', 'main.c'))
     items.append(('nx-hbloader' + opt, nsp, hbl, s['hbloader'],
@@ -301,26 +302,16 @@ def get_devkitpro(log, status=None):
 
 
 def get_hacbrewpack(log, status=None):
-    """returns where hacbrewpack landed, or None"""
-    url, name = latest_asset('The-4n/hacBrewPack', lambda n: n.endswith('.zip') and ('win' in n or 'exe' in n or 'hacbrewpack' in n))
-    if not url:
-        log(tr('No hacBrewPack download for Windows found: opening its page.\n',
-               'No encontré una descarga de hacBrewPack para Windows: se abre su página.\n'))
-        webbrowser.open(LINKS['hacbrewpack'])
-        return None
-    os.makedirs(NXTOOLS, exist_ok=True)
-    z = fetch(url, os.path.join(tempfile.gettempdir(), name), status)
-    with zipfile.ZipFile(z) as zf:
-        exes = [n for n in zf.namelist() if os.path.basename(n).lower() in ('hacbrewpack.exe', 'hacbrewpack')]
-        if not exes:
-            log(tr('The zip has no hacbrewpack.exe: opening its page.\n', 'El zip no trae hacbrewpack.exe: se abre su página.\n'))
-            webbrowser.open(LINKS['hacbrewpack'])
-            return None
-        dest = os.path.join(NXTOOLS, os.path.basename(exes[0]))
-        with zf.open(exes[0]) as src, open(dest, 'wb') as f:
-            shutil.copyfileobj(src, f)
-    log(tr(f'hacBrewPack in {dest}\n', f'hacBrewPack en {dest}\n'))
-    return dest
+    """returns where hacbrewpack landed, or None. Its author's page and its ready-made downloads are gone (2026-12): what is left on
+    GitHub is its source, so this opens that page and says what to do with it."""
+    log(tr("hacBrewPack's own page is gone, and no copy of it offers a ready-made program. Opening a copy of its source "
+           '(version 3.05): build it there with "make" (copy config.mk.template to config.mk first), or use a hacbrewpack you '
+           'already have, then pick it with "Choose file…". It is only needed for the NSP forwarder.\n',
+           'La página de hacBrewPack ya no existe, y ninguna copia ofrece el programa ya hecho. Se abre una copia de su código '
+           '(versión 3.05): compílalo ahí con «make» (copia antes config.mk.template a config.mk), o usa un hacbrewpack que ya '
+           'tengas, y elígelo con «Elegir archivo…». Solo hace falta para el forwarder NSP.\n'))
+    webbrowser.open(LINKS['hacbrewpack'])
+    return None
 
 
 def get_hbloader(log, status=None):

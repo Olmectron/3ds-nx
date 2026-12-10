@@ -70,7 +70,7 @@ None of these projects' code is in 3Dii U:
 
 - **[NUSPacker](https://github.com/Maschell/NUSPacker)** by Maschell (GPL-3.0). The WUP layout `phase0/tools/pack_wup.py`
   writes was learned from it.
-- **[Citra](https://github.com/citra-emu/citra)** and **[Azahar](https://github.com/azahar-emu/azahar)** (GPL-2.0-or-later).
+- **Citra** and **[Azahar](https://github.com/azahar-emu/azahar)** (GPL-2.0-or-later).
   Comments in `third_party/3dsrecomp` compare behaviour with theirs. The builder can read *your own* 3DS system files
   from their user folders.
 - **[3dbrew](https://www.3dbrew.org/)** and **[WiiUBrew](https://wiiubrew.org/)**: hardware and system documentation.
