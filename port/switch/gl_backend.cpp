@@ -1810,7 +1810,13 @@ u32 write_back_overlapping(u32 addr, u32 bytes) {
 // in between: each was the whole target read from the GPU, converted and hashed, 1415 times in 10 s, and the battles at 20 fps where
 // the map ran at 60 (console log, 2026-12-05). Only the 8x8 tiles those bytes are in are read and put in memory; the target stays
 // newer than memory, as the rest of it still is. False: not such a read (the whole write-back, as before).
-u32 wb_peeks;
+// Another game copies 0x100 bytes of its depth buffer out a dozen times after each pass of its races, at a dozen places, with nothing
+// drawn in between. Each was a read of its own: with deko3d the whole depth image made into bytes and the GPU waited for, once a tile,
+// and the whole image brought to 1x first above 1x; a Switch 1 at its stock clocks spent 18 ms of GPU thread a frame where the draws
+// took 6, and the races ran at 30 (console log, 2026-12-09). A target of up to 512x512 is now read whole, once for each state of it
+// (its texture and version), and the tiles of the later reads come from that copy (wb_peek_gpu counts the reads that went to the GPU).
+u32 wb_peeks, wb_peek_gpu;
+u64 wb_peek_ns;
 bool peek_target(u32 addr, u32 bytes) {
     Target *only = nullptr;
     for (auto &t : targets)
@@ -1839,30 +1845,58 @@ bool peek_target(u32 addr, u32 bytes) {
         if (s.tex == t.tex && s.version == t.version && s.first <= first && s.last >= last) return true;
     seen[seen_at++ & 3] = {t.tex, t.version, first, last};
 
-    GLuint src = t.tex;
-    if (res_scale > 1) {
-        src = native_tex(t.depth, t.w, t.h);
-        blit_tex(t.tex, t.w * res_scale, t.h * res_scale, src, t.w, t.h, t.depth, false);
-    }
-    static GLuint rfbo;
-    if (!rfbo) glGenFramebuffers(1, &rfbo);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, rfbo);
-    if (!t.depth) {
-        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
-        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-    } else {
-        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, src, 0);
-        glReadBuffer(GL_NONE);
+    // the whole target as the GPU has it now, at 1x, rows as GL has them (up to 512x512: 1 MB)
+    static struct {
+        GLuint tex;
+        u64 version;
+        u32 w, h;
+        bool depth;
+        std::vector<u32> px;
+    } whole;
+    const bool all = t.w * t.h <= 512u * 512;
+    const bool have = all && whole.tex == t.tex && whole.version == t.version && whole.w == t.w && whole.h == t.h && whole.depth == t.depth;
+    if (!have) {
+        const u64 t0 = now_ns();
+        GLuint src = t.tex;
+        if (res_scale > 1) {
+            src = native_tex(t.depth, t.w, t.h);
+            blit_tex(t.tex, t.w * res_scale, t.h * res_scale, src, t.w, t.h, t.depth, false);
+        }
+        static GLuint rfbo;
+        if (!rfbo) glGenFramebuffers(1, &rfbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, rfbo);
+        if (!t.depth) {
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+        } else {
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, src, 0);
+            glReadBuffer(GL_NONE);
+        }
+        if (all) {
+            whole.px.resize((size_t)t.w * t.h);
+            if (!t.depth) glReadPixels(0, 0, t.w, t.h, GL_RGBA, GL_UNSIGNED_BYTE, whole.px.data());
+            else glReadPixels(0, 0, t.w, t.h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, whole.px.data());
+            whole.tex = t.tex, whole.version = t.version, whole.w = t.w, whole.h = t.h, whole.depth = t.depth;
+            wb_peek_gpu++;
+            wb_peek_ns += now_ns() - t0;
+        }
     }
     const u32 pf = cbuf_to_pixfmt(t.fmt);
     for (u32 i = first; i <= last; i++) {
         // tile i of memory: 8 columns from x0, the 8 rows that end ty0 rows from the top of the 3DS's picture (GL's rows go up)
         const u32 x0 = i % (t.w / 8) * 8, ty0 = i / (t.w / 8) * 8, gy0 = t.h - 8 - ty0;
         u32 px[64];
-        if (!t.depth) glReadPixels(x0, gy0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        else glReadPixels(x0, gy0, 8, 8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, px);
+        if (all) {
+            for (u32 gy = 0; gy < 8; gy++) memcpy(px + gy * 8, &whole.px[(size_t)(gy0 + gy) * t.w + x0], 32);
+        } else {
+            const u64 t0 = now_ns();
+            if (!t.depth) glReadPixels(x0, gy0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            else glReadPixels(x0, gy0, 8, 8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, px);
+            wb_peek_gpu++;
+            wb_peek_ns += now_ns() - t0;
+        }
         for (u32 gy = 0; gy < 8; gy++)
             for (u32 gx = 0; gx < 8; gx++) {
                 const u32 v = px[gy * 8 + gx];
@@ -1885,7 +1919,7 @@ bool peek_target(u32 addr, u32 bytes) {
                 }
             }
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    if (!have) glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     return true;
 }
 
@@ -4159,9 +4193,19 @@ std::vector<Display> displays;
 GLuint disp_fbo, src_fbo;
 u32 deferred_count, materialized_count;
 
-Display *display_at(u32 vaddr) {
-    for (auto &d : displays)
-        if (d.vaddr == vaddr) return &d;
+// The display image the LCD's framebuffer address is in, and how far in: its line and the pixel in that line. A game whose buffers are
+// larger than the screen (256x416 for the 240x400 top screen, one game, 2026-12-09) gives the LCD an address inside the buffer its
+// transfers fill; looked up by the buffer's start alone, that screen was read from guest memory, which no transfer had written: black, or
+// the one picture a resolution change had brought there.
+Display *display_at(u32 vaddr, u32 *line0, u32 *pixel0) {
+    *line0 = *pixel0 = 0;
+    for (auto &d : displays) {
+        if (!d.vaddr || vaddr < d.vaddr || vaddr - d.vaddr >= d.out_size) continue;
+        const u32 off = vaddr - d.vaddr, bpp = pixel_bytes(d.out_fmt), line = d.out_w * bpp;
+        if (off % bpp) continue;
+        *line0 = off / line, *pixel0 = off % line / bpp;
+        return &d;
+    }
     return nullptr;
 }
 
@@ -4215,8 +4259,8 @@ GLuint link(const char *vs, const char *fs);
 u64 depth_colour_passes;  // for the log
 
 // the presenting shaders' block (binding 2): uP and uS
-void present_uniforms(GLint a, GLint b, GLint c, GLint d, GLint scale) {
-    const GLint v[8] = {a, b, c, d, scale, 0, 0, 0};
+void present_uniforms(GLint a, GLint b, GLint c, GLint d, GLint scale, GLint pixel0 = 0, GLint line0 = 0) {
+    const GLint v[8] = {a, b, c, d, scale, pixel0, line0, 0};
     const Upload u = stream(GL_UNIFORM_BUFFER, v, sizeof v, (u32)ubo_align, ubo);
     glBindBufferRange(GL_UNIFORM_BUFFER, 2, u.buf, u.off, sizeof v);
 }
@@ -4505,6 +4549,10 @@ void report_stats() {
         extern double g_tex_hash_ms, g_tex_decode_ms;
         extern u64 g_tex_hash_bytes;
         extern u32 g_tex_decodes;
+        if (wb_peeks)
+            LOG("[gl] reads of a few bytes of a target: %u, %u of them read from the GPU, in %llu ms\n", wb_peeks, wb_peek_gpu,
+                (unsigned long long)(wb_peek_ns / 1000000));
+        wb_peek_gpu = 0, wb_peek_ns = 0;
         LOG("[gl] vertex programs on the GPU: %llu draws, %llu vertices; %llu draws left to the CPU; %zu vertex shaders\n",
             (unsigned long long)hw_draws, (unsigned long long)hw_verts, (unsigned long long)hw_fallbacks, vp_count);
         hw_draws = hw_verts = hw_fallbacks = 0;
@@ -4769,10 +4817,20 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[5], int nr
     glActiveTexture(GL_TEXTURE0);
     // one screen into the viewport that is set
     auto draw_screen = [&](int s) {
-        Display *d = display_at(fb[s].addr_left);
+        u32 line0, pixel0;
+        Display *d = display_at(fb[s].addr_left, &line0, &pixel0);
+        if (d && (line0 || pixel0)) {  // each such place once, for the log
+            static std::vector<u64> told;
+            const u64 key = (u64)fb[s].addr_left << 32 | d->vaddr;
+            if (told.size() < 12 && std::find(told.begin(), told.end(), key) == told.end()) {
+                told.push_back(key);
+                LOG("[gl] screen %d shows from %08x, line %u pixel %u of the %ux%u image at %08x\n", s, fb[s].addr_left, line0, pixel0, d->out_w, d->out_h,
+                    d->vaddr);
+            }
+        }
         if (d && !d->in_memory) {
             glUseProgram(prog_gpu);
-            present_uniforms((GLint)d->out_w, (GLint)d->out_h, d->flip ? 1 : 0, widths[s], (GLint)d->s);
+            present_uniforms((GLint)d->out_w, (GLint)d->out_h, d->flip ? 1 : 0, widths[s], (GLint)d->s, (GLint)pixel0, (GLint)line0);
             glBindTexture(GL_TEXTURE_2D, d->tex);
         } else {
             static std::vector<u32> px;

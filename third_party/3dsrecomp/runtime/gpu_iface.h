@@ -7,6 +7,13 @@
 namespace gpu {
 void init();
 void process_command_list(u32 paddr, u32 size_bytes);
+// while not 0: draws into the colour buffer at this address aren't drawn (gsp.cpp's one eye; the lists' state still applies)
+extern u32 g_skip_draws_color;
+// for gsp.cpp's One eye: the draws into the colour buffer g_count_draws_color (counted whether drawn or left out), and whether a
+// draw's texture lay in g_watch_tex_lo..g_watch_tex_hi (physical addresses; 0: none watched)
+extern u32 g_count_draws_color, g_color_draws, g_watch_tex_lo, g_watch_tex_hi;
+extern bool g_watch_tex_hit;
+extern u64 g_draw_ns;  // time in the draws of the command lists (vtx_draw), for gsp.cpp's report
 void memory_fill(u32 start_paddr, u32 end_paddr, u32 value, u32 control);
 void display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags);
 void invalidate_memory(u32 paddr, u32 size);

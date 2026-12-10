@@ -85,7 +85,7 @@ El menú del juego (L3) escribe este archivo de nuevo al cerrarse. También se p
 ```
 res_handheld = 3       # resolución interna, en veces la del 3DS (1 a 5), en modo portátil
 res_docked = 4         # ... y en dock (4x = 1600x960 la pantalla superior)
-show_fps = 1           # fps en una esquina
+show_fps = 0           # fps en una esquina (ya no se hereda a los juegos: cada juego lo guarda en su propio archivo, apagado de fábrica)
 layout = 0             # 0 lado a lado, 1 superior grande, 2 inferior grande, 3 solo superior, 4 solo inferior, 5 en adelante los propios (layouts.txt)
 renderer = gl          # gl: la GPU del Switch (OpenGL/Mesa); soft: el rasterizador por software
 uber = 1               # un shader nuevo se dibuja al instante con uno general (sin tirón); el suyo se compila en los cuadros siguientes, uno por cuadro, y se guarda para el siguiente inicio
@@ -131,6 +131,14 @@ sys-clk, bajo tu propio riesgo al pasar de los máximos oficiales (CPU 1785, GPU
   recomienda pasar de los máximos oficiales. El `render.txt` de un juego puede fijar la suya (`clock_cpu = 1785`, ...).
 - Advanced > «Show resolution» y «Show clocks and load» ponen lecturas pequeñas bajo los fps mientras juegas: la resolución, y
   CPU, GPU y memoria con su velocidad y su porcentaje de uso (`show_res`, `show_stats` en `sdmc:/3ds-nx/launch/<juego>.txt`).
+
+Advanced tiene además: «Local play» (multijugador local entre consolas con su propio port del mismo juego: inalámbrico local,
+misma red, o apagado; `local_play`), «One eye (3D games)» (la pantalla superior se dibuja una vez por cuadro en juegos que la
+dibujan para cada ojo; `one_eye`) y «Start screen shows» (banner 3D o ícono; `start_view`).
+
+La pantalla antes del juego muestra el banner 3D del juego (`exefs/banner.bin`) con su audio, y gira un poco con el
+giroscopio; A inicia, Y abre las opciones, B regresa al Homebrew Menu. `build_switch.py --start-view icon` hace que un port
+empiece mostrando el ícono; ambos van siempre en la tarjeta.
 
 En el menú: arriba/abajo elige, izquierda/derecha o A cambia, B regresa o cierra; + y − juntos también lo cierran. El juego no
 recibe botones mientras está abierto. Todas las opciones son de cada juego (`sdmc:/3ds-nx/launch/<juego>.txt`); "Restore

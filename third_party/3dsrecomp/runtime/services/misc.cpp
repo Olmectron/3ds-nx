@@ -1493,14 +1493,17 @@ void register_misc() {
     register_service(std::make_shared<Ir>("ir:USER"));
     register_service(std::make_shared<Iru>("ir:u"));
     register_service(std::make_shared<IrRst>("ir:rst"));
-    register_service(std::make_shared<Uds>("nwm::UDS"));
+    if (auto uds = make_uds_link()) register_service(uds);  // (local play with other consoles: uds.cpp)
+    else register_service(std::make_shared<Uds>("nwm::UDS"));
     register_service(std::make_shared<Am>("am:app"));  // was Generic: game M2's Coin Rush read its own request back as thousands of DLC tickets (2026-11-07)
-    register_service(std::make_shared<DlpSrvr>("dlp:SRVR"));
+    const bool dlp_link = register_dlp_link();  // (Download Play as games use it to gather their own players: uds.cpp)
+    if (!dlp_link) register_service(std::make_shared<DlpSrvr>("dlp:SRVR"));
     register_y2r();
     register_cam();
     register_service(std::make_shared<Ssl>("ssl:C"));
     register_service(std::make_shared<Nfc>("nfc:u"));
-    for (const char *n : {"news:u", "soc:U", "http:C", "dlp:FKCL",
+    if (!dlp_link) register_service(std::make_shared<Generic>("dlp:FKCL"));
+    for (const char *n : {"news:u", "soc:U", "http:C",
                           "pxi:dev", "act:u", "nim:aoc", "qtm:u", "csnd:SND"})
         register_service(std::make_shared<Generic>(n));
 }

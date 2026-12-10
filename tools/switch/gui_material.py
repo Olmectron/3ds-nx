@@ -95,10 +95,15 @@ STRINGS = {'en': {
     'renderer_both': 'Both (recommended): choose at start',
     'renderer_both_desc': 'Builds both. Before the game, a screen lets you switch between them.',
     'renderer_both_short': 'Both',
-    'renderer_dk': 'Fastest (deko3d)',
-    'renderer_dk_desc': 'The highest frame rate. Newer: a few games may still show small glitches.',
-    'renderer_gl': 'Most stable (OpenGL)',
-    'renderer_gl_desc': 'Slower, but the most tested.',
+    'renderer_dk': 'deko3d (the best choice)',
+    'renderer_dk_desc': 'The fastest, and the best choice for every game.',
+    'renderer_gl': 'OpenGL',
+    'renderer_gl_desc': "Slower: for a game that has problems or won't start with deko3d.",
+    'start_title': 'Start screen',
+    'start_banner': 'The 3D banner',
+    'start_icon': "The game's icon",
+    'start_desc': ("What the screen before the game shows, as a 3DS's HOME Menu: the game's 3D banner, moving, or its icon on a plate of "
+                   "glass. The banner's jingle plays with either. Both are on the card: the game's menu (Advanced) changes it later."),
     'renderer_s2_note': 'On Switch 2 the game uses OpenGL: deko3d is for the original Switch only.',
     'shaders_title': 'Shaders',
     'shaders_switch': 'Compile shaders on this PC (recommended)',
@@ -284,7 +289,7 @@ STRINGS = {'en': {
     ],
     'help_faq_title': 'Questions',
     'help_faq': [
-        ('Which renderer should I choose?', 'Both: before the game you pick deko3d (more frames per second) or OpenGL (the most tested), and switch if something looks wrong.'),
+        ('Which renderer should I choose?', 'Both: the game starts with deko3d, the fastest and the best choice; OpenGL is there for a game that has problems or does not start with deko3d.'),
         ('Why does it stutter the first time?', 'A shader the game\'s files don\'t show is compiled on the console the first time it appears; then it is kept.'),
         ('Does the game stop at the start?', 'It may be missing the 3DS system files (font, Mii): import them in Home.'),
         ('Does the game close by itself later on?', 'It may have reached code the translation did not find. In Game, press "Crashed on the console?", then Build and send it again.'),
@@ -363,10 +368,16 @@ STRINGS = {'en': {
     'renderer_both': 'Ambos (recomendado): elige al iniciar',
     'renderer_both_desc': 'Compila los dos. Antes del juego, una pantalla deja cambiar entre ellos.',
     'renderer_both_short': 'Ambos',
-    'renderer_dk': 'Más rápido (deko3d)',
-    'renderer_dk_desc': 'La mayor tasa de cuadros. Más nuevo: unos pocos juegos aún pueden mostrar pequeños fallos.',
-    'renderer_gl': 'Más estable (OpenGL)',
-    'renderer_gl_desc': 'Más lento, pero el más probado.',
+    'renderer_dk': 'deko3d (la mejor opción)',
+    'renderer_dk_desc': 'El más rápido, y la mejor opción para todos los juegos.',
+    'renderer_gl': 'OpenGL',
+    'renderer_gl_desc': 'Más lento: para un juego que tenga problemas o no arranque con deko3d.',
+    'start_title': 'Pantalla de inicio',
+    'start_banner': 'El banner 3D',
+    'start_icon': 'El ícono del juego',
+    'start_desc': ('Lo que muestra la pantalla antes del juego, como el menú HOME de un 3DS: el banner 3D del juego, en movimiento, o su '
+                   'ícono sobre una placa de vidrio. El audio del banner suena con cualquiera. Ambos van en la tarjeta: el menú del juego '
+                   '(Avanzado) lo cambia después.'),
     'renderer_s2_note': 'En Switch 2 el juego usa OpenGL: deko3d es solo para la Switch original.',
     'shaders_title': 'Shaders',
     'shaders_switch': 'Compilar shaders en esta PC (recomendado)',
@@ -552,7 +563,7 @@ STRINGS = {'en': {
     ],
     'help_faq_title': 'Preguntas',
     'help_faq': [
-        ('¿Qué renderizador elijo?', 'Ambos: antes del juego eliges deko3d (más cuadros por segundo) u OpenGL (el más probado) y cambias si algo se ve mal.'),
+        ('¿Qué renderizador elijo?', 'Ambos: el juego arranca con deko3d, el más rápido y la mejor opción; OpenGL queda para un juego que tenga problemas o no arranque con deko3d.'),
         ('¿Por qué tironea la primera vez?', 'Un shader que los archivos del juego no muestran se compila en la consola la primera vez que aparece; queda guardado.'),
         ('¿El juego se detiene al empezar?', 'Puede que le falten los archivos de sistema del 3DS (fuente, Mii): impórtalos en Inicio.'),
         ('¿El juego se cierra solo más adelante?', 'Puede haber llegado a código que la traducción no encontró. En Juego pulsa «¿Se cerró en la consola?», luego Compilar y envíalo de nuevo.'),
@@ -1284,6 +1295,12 @@ class App:
         target_card = card(t('target_title'), [self.tg_seg, self.tg_desc], icon=ft.Icons.DEVICES_OTHER_OUTLINED)
         self.renderer_card = card(t('renderer_title'), [self.rd_grid, self.rd_s2], icon=ft.Icons.PALETTE_OUTLINED)
         self.shaders_card = card(t('shaders_title'), [self.sh_switch, self.sh_desc, self.sh_gl], icon=ft.Icons.AUTO_AWESOME_OUTLINED)
+        # what the screen before the game shows until the player chooses (build_switch.py --start-view)
+        self.sv_seg = ft.SegmentedButton(selected={s.get('m_start_view') or 'banner'}, allow_empty_selection=False, show_selected_icon=False,
+                                         segments=[ft.Segment('banner', label=ft.Text(t('start_banner'))),
+                                                   ft.Segment('icon', label=ft.Text(t('start_icon')))],
+                                         on_change=lambda e: self.set('m_start_view', next(iter(e.control.selected))))
+        self.start_card = card(t('start_title'), [self.sv_seg, soft(t('start_desc'), size=12.5)], icon=ft.Icons.VIEW_IN_AR_OUTLINED)
 
         # advanced
         cpu = os.cpu_count() or 4
@@ -1352,7 +1369,7 @@ class App:
             border=ft.border.all(1, ft.Colors.with_opacity(0.6, ft.Colors.TERTIARY)))
         self.refresh_game(update=False)
         self.target_changed(s.get('m_target', 'switch'), update=False)
-        return ft.Column([heading(t('game_title'), t('game_sub')), game_card, extras_card, target_card, self.renderer_card, self.shaders_card,
+        return ft.Column([heading(t('game_title'), t('game_sub')), game_card, extras_card, target_card, self.renderer_card, self.shaders_card, self.start_card,
                           self.ly_game_card, adv_box, actions, self.queue_card, self.ready_card], spacing=18)
 
     def jobs_changed(self, n):
@@ -1601,7 +1618,7 @@ class App:
         backend = 'gl' if target == 'switch2' else (s.get('m_backend') or 'both')
         argv = core.build_argv(game_dir, target, backend, bool(s.get('m_shaders', True)), s.get('m_jobs'), s.get('m_work') or None,
                                s.get('m_gen') or None, s.get('m_opt') or None, s.get('m_title') or None, s.get('m_icon') or None,
-                               None, bool(s.get('m_no_gen')))
+                               None, bool(s.get('m_no_gen')), start_view=s.get('m_start_view') or 'banner')
         steps.append((t('step_build'), 'proc', (argv, None, t('phase_runtime'))))
         return steps
 
@@ -2992,6 +3009,9 @@ class App:
             ft.Row([ft.Text(t('shaders_title'), size=14, width=120),
                     ft.Switch(label=t('shaders_switch'), value=bool(self.s.get('m_shaders', True)),
                               on_change=lambda e: self.default_changed('m_shaders', e.control.value))], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ft.Row([ft.Text(t('start_title'), size=14, width=120),
+                    seg('m_start_view', [('banner', t('start_banner')), ('icon', t('start_icon'))])],
+                   vertical_alignment=ft.CrossAxisAlignment.CENTER),
             note(t('set_saved'), ft.Icons.SAVE_OUTLINED)], icon=ft.Icons.TUNE)
         classic = card(t('set_classic'), [ft.Row([soft(t('set_classic_desc'), size=13, expand=True),
                                                   ft.OutlinedButton(t('set_classic'), icon=ft.Icons.OPEN_IN_NEW, on_click=lambda e: self.open_classic())])],
@@ -3008,6 +3028,8 @@ class App:
             self.backend_changed(value, update=False)
         elif key == 'm_shaders' and hasattr(self, 'sh_switch'):
             self.sh_switch.value = value
+        elif key == 'm_start_view' and hasattr(self, 'sv_seg'):
+            self.sv_seg.selected = {value}
         self.update()
 
     def open_classic(self):

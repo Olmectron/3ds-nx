@@ -15,7 +15,14 @@
 void switch_gpu_worker_started(u32 tid);
 #endif
 
+namespace kernel {
+u64 real_ns();
+}
 namespace gpu {
+u32 g_skip_draws_color;
+u32 g_count_draws_color, g_color_draws, g_watch_tex_lo, g_watch_tex_hi;
+bool g_watch_tex_hit;
+u64 g_draw_ns;
 
 GpuState g;
 bool g_stats = false, g_trace = false;
@@ -515,7 +522,18 @@ void handle_special(u32 id, u32 value) {
 #ifdef __WIIU__
         if (gx2_skip_pass) break;
 #endif
-        vtx_draw(id == R::DRAW_INDEXED);
+        if (g_count_draws_color && (regs[R::COLOR_ADDR] & 0x0fffffff) * 8 == g_count_draws_color) g_color_draws++;
+        if (g_watch_tex_lo && !g_watch_tex_hit)
+            for (u32 unit : {R::TEX0, R::TEX1, R::TEX2}) {
+                const u32 a = (regs[unit + 4] & 0x0fffffff) * 8;
+                if (a >= g_watch_tex_lo && a < g_watch_tex_hi) g_watch_tex_hit = true;
+            }
+        if (g_skip_draws_color && (regs[R::COLOR_ADDR] & 0x0fffffff) * 8 == g_skip_draws_color) break;
+        {
+            const u64 d0 = kernel::real_ns();
+            vtx_draw(id == R::DRAW_INDEXED);
+            g_draw_ns += kernel::real_ns() - d0;
+        }
         break;
     case R::GS + R::SH_BOOL:
         for (int i = 0; i < 16; i++) g.gs.b[i] = (regs[id] >> i) & 1;

@@ -1,4 +1,5 @@
 // Loads an extracted game (exheader + code.bin) into guest memory and sets up the kernel pages.
+#include "localplay.h"
 #include "loader.h"
 
 #include <ctime>
@@ -74,7 +75,10 @@ static void init_shared_page() {
     w8(sp + 0x04, 1);  // running hw: product
     w8(sp + 0x05, 0);  // mcu hw info
     update_shared_page_time();
-    u8 mac[6] = {0x40, 0xF4, 0x07, 0x12, 0x34, 0x56};
+    u8 mac[6];  // (the port's own where it plays with other consoles: uds.cpp's default is the one every game saw before)
+    u64 seed;
+    u16 name[10];
+    localplay::identity(&seed, name, mac);
     memcpy(gptr(sp + 0x60), mac, 6);
     w8(sp + 0x66, 0);   // wifi link level
     w8(sp + 0x67, 7);   // network state: not connected

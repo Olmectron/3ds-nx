@@ -30,7 +30,18 @@ struct Options {
     // save (bit n for slot n)
     int save_slot;
     unsigned slots_used;
+    // The 3DS's local wireless play with other consoles (localplay_switch.cpp): 0 off, 1 the console's own local wireless, 2 consoles
+    // on the same network. Read when the game starts.
+    int local_play;
+    // The top screen drawn once a frame when the game draws it for each eye (gsp.cpp's one eye): 0 as the game does, 1 one eye.
+    int one_eye;
+    // What the screen before the game shows: 0 the game's 3D banner, moving (the game's icon when it has none), 1 the game's icon.
+    // Either way the banner's jingle plays.
+    int start_view;
 };
+// The start_view of a game that never chose: the builder's choice for this game (build_switch.py --start-view; frontend_switch.cpp
+// has it, the one file compiled for each game)
+extern int default_start_view;
 // the options of a game that never changed one: what "Restore default options" sets
 Options defaults();
 enum class Result {
@@ -38,9 +49,9 @@ enum class Result {
     Leave,  // another renderer's NRO was chosen: end, and the Homebrew loader starts it
     Quit,   // B: back to the Homebrew menu without starting
 };
-// game: the game's short name (RECOMP_GAME_NAME), for its file of options. o: in, switch.txt's (for keys the game's file lacks) with the
+// game: the game's short name (RECOMP_GAME_NAME), for its file of options. game_dir: its files' folder (the banner and the icon). o: in, switch.txt's (for keys the game's file lacks) with the
 // game's own precise; out, the game's.
-Result run(const char *game, Options &o, int argc, char **argv);
+Result run(const char *game, const char *game_dir, Options &o, int argc, char **argv);
 // the game's options into its file (the in-game menu's changes). reset_screen: the renderer and "show this screen" back to their
 // defaults too (Restore default options)
 void save_options(const char *game, const Options &o, bool reset_screen = false);

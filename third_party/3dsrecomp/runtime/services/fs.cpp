@@ -872,6 +872,16 @@ static void sync_mii_db(const std::string &dir) {
         put_crc(0xC820, 0xE4BE);
     }
     const std::vector<u8> before(db.begin(), db.begin() + 0xC820);
+    // A Mii this port made from the console's own (frontend_switch.cpp names their maker "3dsnxMii") that the console no longer has
+    // leaves the database: deleted in the console's Mii editor, or a stock Mii once the player has made one (and the stock Miis of
+    // the first build with them, which came with new ids at every start: 12 in the database after two starts, 2026-12-10)
+    for (int i = 0; i < 100; i++) {
+        u8 *s = &db[8 + i * 0x5C];
+        if (memcmp(s + 0x04, "3dsnxMii", 8)) continue;
+        bool still = false;
+        for (const auto &m : miis) still |= !memcmp(s + 0x0C, &m[0x0C], 10);
+        if (!still) memset(s, 0, 0x5C);
+    }
     u32 placed = 0;
     for (size_t k = 0; k < miis.size(); k++) {
         const size_t n = k == 0 ? players : k <= players ? k - 1 : k;  // the player's, then the rest in their order

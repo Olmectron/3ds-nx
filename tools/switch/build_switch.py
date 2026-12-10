@@ -148,7 +148,12 @@ def runtime_flags(game_name=None):
     runtime again (250 files) instead of sharing it"""
     return ([A64 + 'g++' + EXE] + ARCH + DEFS + INC + ['-std=gnu++20', '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing',
                                                        '-include', f'{PORT}/switch/shim.h'] +
-            ([f'-DRECOMP_GAME_NAME="{game_name}"'] if game_name else []))
+            ([f'-DRECOMP_GAME_NAME="{game_name}"', f'-DRECOMP_START_VIEW={1 if START_VIEW == "icon" else 0}'] if game_name else []))
+
+
+# what the screen before the game shows until the player chooses (the in-game menu's Advanced): the game's 3D banner, or its icon
+# (--start-view; port/switch/launch_switch.cpp). The card gets both either way.
+START_VIEW = 'banner'
 
 
 GAME_WORK = None  # where the game's code is compiled: the target's folder, the same for gl and deko3d (main sets it)
@@ -744,6 +749,12 @@ def lay_out_sd(sd, name, nro, game_dir):
     # the runtime reads the title and regions from exefs/icon.bin (loader.cpp); tools/extract_game.py leaves it beside code.bin
     if os.path.exists(f'{game_dir}/icon.bin') and not os.path.exists(f'{gd}/exefs/icon.bin'):
         link_or_copy(f'{game_dir}/icon.bin', f'{gd}/exefs/icon.bin')
+    # and the 3D banner with its jingle, for the screen before the game (launch_switch.cpp): the same
+    if os.path.exists(f'{game_dir}/banner.bin') and not os.path.exists(f'{gd}/exefs/banner.bin'):
+        link_or_copy(f'{game_dir}/banner.bin', f'{gd}/exefs/banner.bin')
+    if not os.path.exists(f'{gd}/exefs/banner.bin'):
+        print("  no banner.bin among the game's files: the screen before the game shows its icon, without the jingle "
+              '(extract the game again to get it)')
     # what a mod gave for the card rather than the build (builder/mods.py: a texture pack under 3ds-nx/textures/<title id>/)
     extra = 0
     for base, _dirs, files in os.walk(f'{game_dir}/card'):
@@ -940,6 +951,9 @@ def main():
                          '(objects in <work>/dk, the NRO <name>-dk.nro), or both: the two NROs, and the screen before the game '
                          'chooses between them. Switch 2: gl, zink and both are one NRO, <name>-switch2.nro, with both of its '
                          'renderers in it (Zink on the GPU, the software rasterizer)')
+    ap.add_argument('--start-view', default='banner', choices=('banner', 'icon'),
+                    help="what the screen before the game shows until the player chooses in the game's menu: the game's 3D banner "
+                         "(the default; its icon when the game has none), or its icon. The banner's jingle plays with either")
     ap.add_argument('--no-gen', action='store_true', help="don't recompile the game to C even if its entries changed")
     ap.add_argument('--full-gen', action='store_true',
                     help="recompile the whole game to C again even when only a few entries are new (those alone are added otherwise)")
@@ -947,8 +961,9 @@ def main():
                     help="deko3d: don't compile the game's shaders on this PC (dk_shaders.py prepare): the console then compiles each the "
                          "first time it appears, a stutter each")
     args = ap.parse_args()
-    global JOBS
+    global JOBS, START_VIEW
     JOBS = args.jobs
+    START_VIEW = args.start_view
     if args.work:
         global WORK
         WORK = os.path.abspath(args.work).replace('\\', '/')

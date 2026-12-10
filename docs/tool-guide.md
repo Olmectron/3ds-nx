@@ -21,8 +21,10 @@ dumps). Optional items are only needed for what their row says. Use the button o
 2. **Short name:** used for the NRO and its folders (lowercase letters, digits, `_`).
 3. **Update, DLC and mods:** found automatically when they sit next to the dump; otherwise **Choose…**. See
    [Mods and texture packs](mods-and-textures.md).
-4. **Console:** Switch or Switch 2. **Renderer** (Switch): *Both* (recommended: one NRO, chosen at start), *deko3d* or
-   *OpenGL*.
+4. **Console:** Switch or Switch 2. **Renderer** (Switch): *Both* (recommended: one NRO; it starts with deko3d, the
+   fastest, and OpenGL is there for a game that has problems with it), *deko3d* or *OpenGL*.
+   **Start screen:** what the screen before the game shows, its *3D banner* or its *icon*. Both go to the card, and the
+   game's own menu changes it later.
 5. **Build.** The steps and the percentage show at the bottom.
 
 The result is a folder ready for the card, with `switch/` and `3ds-nx/`. A second build of the same game, or of another
@@ -46,7 +48,7 @@ memory.
 Choose the connection (see [Sending to the console](sending.md)), **Test connection**, then **Send port**. The
 game appears in the Homebrew Menu. Open it in application mode (hold R while opening a game) for all the memory.
 
-**Saves on the console:** each game has 9 save slots, chosen on the console's launch screen. Here you can back a slot up to
+**Saves on the console:** each game has 9 save slots, chosen in the console's start screen options. Here you can back a slot up to
 this PC, restore a backup, copy one slot into another, or delete one. Replacing or deleting backs the slot up first.
 Close the game on the console before you do: a running game writes its save again.
 

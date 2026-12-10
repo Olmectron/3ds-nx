@@ -111,6 +111,9 @@ static struct {
     bool show_res = false;    // Advanced > Show resolution: what the game is drawn at, under the frame rate
     bool show_stats = false;  // Advanced > Show clocks and load: the CPU, GPU and memory clocks and how busy each is
     int log_level = LOG_NORMAL;  // the log (rt.h): the game's own option, Advanced > Log
+    bool one_eye = true;  // Advanced > One eye: the top screen's second pass left undrawn (gsp.cpp)
+    int start_view = 0;   // Advanced > Start screen: 0 the game's 3D banner, 1 its icon (launch_switch.cpp)
+    int local_play = 1;  // Advanced > Local play: 0 off, 1 local wireless, 2 same network (localplay_switch.cpp); from the next start
     // shader_wait = 0-4: what a draw does while its shader is made (gl_backend.cpp's gl_set_shader_wait, 2026-12-08). 0: as before
     // (uber and async_shaders decide); the rest make it on a background thread, the draw meanwhile 1: left out, 2: with the uber
     // shader or left out, 3: with the uber or a similar state's shader, 4: waited for shader_wait_ms a frame (1-100), then as 3.
@@ -442,6 +445,9 @@ enum MenuItem {
     M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME, M_SHADER_WAIT,
     M_LOG_LEVEL,  // the log: normal, detailed, crashes only (rt.h's rt_log_set_level)
     M_SHOW_RES, M_SHOW_STATS,  // readings under the frame rate while the game plays: the resolution; the clocks and their load
+    M_LOCAL_PLAY,  // the 3DS's local wireless play: off, the console's local wireless, consoles on the same network (next start)
+    M_ONE_EYE,  // a game that draws the top screen for each eye draws it once
+    M_START_VIEW,  // what the screen before the game shows: the 3D banner, or the icon
     M_UP,  // back to the main view
     M_COUNT
 };
@@ -451,7 +457,7 @@ static std::vector<int> k_view_items[] = {
     {M_RES_HANDHELD, M_RES_DOCKED, M_LAYOUT, M_R3_LAYOUTS, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_ADVANCED, M_RESTORE, M_CLOSE_GAME,
      M_BACK},
     {M_UP},  // (menu_layout_rows: a row a layout, once the game's own are read)
-    {M_EFFECTS, M_VSHADERS, M_PRECISE, M_SHADER_WAIT, M_SHOW_RES, M_SHOW_STATS, M_LOG_LEVEL, M_LOGFRAME, M_UP},
+    {M_EFFECTS, M_VSHADERS, M_PRECISE, M_SHADER_WAIT, M_SHOW_RES, M_SHOW_STATS, M_LOG_LEVEL, M_LOGFRAME, M_LOCAL_PLAY, M_ONE_EYE, M_START_VIEW, M_UP},
 };
 // the row an item is on in a view (the row a view goes back to)
 static int view_row(int view, int item) {
@@ -474,6 +480,8 @@ static const std::vector<const char *> k_view_note[] = {
 };
 static int menu_view;     // MenuView
 static int share_mode;    // share::OFF, NETWORK or WIRELESS (the menu's; off at every start)
+static int local_play_started = 1;  // the local play the game started with (the menu's choice is the next start's)
+namespace localplay { void set_mode(int mode); }  // localplay_switch.cpp
 static bool frame_asked;  // Advanced's "Log one frame": asked for, until the menu closes
 static bool restore_asked, restored;  // "Restore default options": A pressed once (A again restores); restored since the menu opened
 static unsigned r3_layouts = 15;      // the layouts R3 goes through, a bit each (the game's own)
@@ -550,7 +558,14 @@ static std::string menu_value(int item) {
         return k[std::clamp(cfg.log_level, 0, 2)];
     }
     case M_SHOW_RES: return cfg.show_res ? "On" : "Off";
+    case M_LOCAL_PLAY: {
+        static const char *const k[] = {"Off (next start)", "Local wireless (next start)", "Same network (next start)"};
+        static const char *const now[] = {"Off", "Local wireless", "Same network"};
+        return cfg.local_play == local_play_started ? now[std::clamp(cfg.local_play, 0, 2)] : k[std::clamp(cfg.local_play, 0, 2)];
+    }
     case M_SHOW_STATS: return cfg.show_stats ? "On" : "Off";
+    case M_ONE_EYE: return cfg.one_eye ? "On" : "Off";
+    case M_START_VIEW: return cfg.start_view ? "Game icon" : "3D banner";
     case M_FPS: return cfg.show_fps ? "On" : "Off";
     case M_LAYOUT: return layouts::at(layout_index).name.c_str();
     case M_R3_LAYOUTS: {
@@ -595,7 +610,7 @@ static const char *menu_label(int item) {
                                      "Shader compile bar", "Game language", "Share screens", "Advanced options", "Restore default options",
                                      "Close the game", "Back to the game",
                                      "GPU effects", "Vertex shaders", "Exact vertex depth", "Log one frame (bug report)",
-                                     "Shader compile", "Log", "Show resolution", "Show clocks and load", "Back"};
+                                     "Shader compile", "Log", "Show resolution", "Show clocks and load", "Local play", "One eye (3D games)", "Start screen shows", "Back"};
     if (item >= M_R3_BASE) return layouts::at(item - M_R3_BASE).name.c_str();
     return k[item];
 }
@@ -934,6 +949,9 @@ static void save_game_options() {
     o.r3_layouts = r3_layouts;
     o.show_res = cfg.show_res, o.show_stats = cfg.show_stats;
     o.log_level = cfg.log_level;
+    o.local_play = cfg.local_play;
+    o.one_eye = cfg.one_eye;
+    o.start_view = cfg.start_view;
     o.language = g_settings.language, o.language_known = true;
     o.save_slot = kernel::g_save_slot;
     launch::save_options(RECOMP_GAME_NAME, o, restored);  // (restored: the renderer and the screen before the game too)
@@ -951,6 +969,9 @@ static void restore_defaults() {
     cfg.gpu_vs = d.gpu_vs;
     cfg.show_res = d.show_res, cfg.show_stats = d.show_stats;
     cfg.log_level = d.log_level, rt_log_set_level(cfg.log_level);
+    cfg.local_play = d.local_play;
+    cfg.one_eye = d.one_eye, kernel::gsp_set_one_eye(cfg.one_eye);
+    cfg.start_view = d.start_view;
     r3_layouts = d.r3_layouts;
     precise_choice = d.precise_choice;
     cfg.shader_wait = shader_wait_file, gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);
@@ -985,6 +1006,9 @@ static bool menu_input(u64 down, bool toggle) {
             rt_log_set_level(cfg.log_level);
             break;
         case M_SHOW_RES: cfg.show_res = !cfg.show_res; break;
+        case M_LOCAL_PLAY: cfg.local_play = (cfg.local_play + 3 + step) % 3; break;
+        case M_ONE_EYE: cfg.one_eye = !cfg.one_eye, kernel::gsp_set_one_eye(cfg.one_eye); break;
+        case M_START_VIEW: cfg.start_view = !cfg.start_view; break;
         case M_SHOW_STATS: cfg.show_stats = !cfg.show_stats; break;
         case M_FPS: cfg.show_fps = !cfg.show_fps; break;
         case M_LAYOUT: layout_index = (layout_index + layouts::count() + step) % layouts::count(); cfg.layout = layout_index; break;
@@ -1808,6 +1832,108 @@ static bool is_dir(const std::string &p) {
     return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+// The Miis made in the console's Mii editor, for the games that ask for Miis: Mii Maker's database, the player's Mii, the Mii Selector
+// (services/misc.cpp, fs.cpp, apt.cpp take them from kernel::g_host_miis; without one, the racing game says "You have no Mii").
+// The console keeps them in its own format with more colours and glasses than a 3DS has; each is written here as 3DS store data
+// (3dbrew's "Mii format"), the colours and glasses through the tables the console's own software uses when it writes a Mii to an
+// amiibo (as open-source Switch emulators list them, core/hle/service/mii/types/raw_data.cpp). The first Mii is the player's.
+// A Mii keeps the same id from one start to the next (made from the console's id for it), so a game finds again the one it saved.
+static const u8 k_mii_skin[10] = {0, 1, 2, 3, 4, 5, 0, 1, 5, 5};
+static const u8 k_mii_hair[100] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 0, 4, 3, 5, 4, 4, 6, 2, 0, 6, 4, 3, 2, 2, 7, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 0, 0, 4, 4, 4, 4, 4, 4, 0, 0, 0, 4, 4, 4, 4, 4, 4, 5, 5, 5,
+    4, 4, 4, 4, 4, 4, 4, 5, 7, 5, 7, 7, 7, 7, 7, 6, 7, 7, 7, 7, 7, 3, 7, 7, 7, 7, 7, 0, 4, 4, 4, 4};
+static const u8 k_mii_eye[100] = {
+    0, 2, 2, 2, 1, 3, 2, 3, 0, 1, 2, 3, 4, 5, 2, 2, 4, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 0, 0, 4, 4, 4, 4, 4, 4, 4, 1, 0, 4, 4, 4, 4, 4, 4, 4, 0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 3, 3, 3, 3, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1};
+static const u8 k_mii_mouth[100] = {
+    4, 4, 4, 4, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4, 1, 4, 4, 4, 0, 1, 2, 3, 4, 4, 2, 3, 3, 4, 4, 4, 4, 1, 4,
+    4, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 4, 4, 4, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 3, 3, 3, 3, 4, 4, 4,
+    4, 3, 3, 3, 3, 3, 3, 4, 4, 3, 3, 3, 3, 3, 3, 4, 3, 3, 3, 3, 3, 4, 0, 3, 3, 3, 3, 4, 3, 3, 3, 3};
+static const u8 k_mii_glass_color[100] = {
+    0, 1, 1, 1, 5, 1, 1, 4, 0, 5, 1, 1, 3, 5, 1, 2, 3, 4, 5, 4, 2, 2, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 5, 5, 5, 5, 5, 5, 0, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5};
+static const u8 k_mii_glass_type[20] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 1, 3, 7, 7, 6, 7, 8, 7, 7};
+
+static std::array<u8, 0x60> mii_as_3ds(const MiiCharInfo &c, int stock) {
+    std::array<u8, 0x60> m{};
+    const auto at = [](const u8 *t, size_t n, u8 i) -> u32 { return t[i < n ? i : 0]; };
+    const auto put16 = [&](size_t o, u32 v) { m[o] = (u8)v, m[o + 1] = (u8)(v >> 8); };
+    const auto put32 = [&](size_t o, u32 v) { put16(o, v), put16(o + 2, v >> 16); };
+    u32 h = 2166136261u;  // (FNV-1a of the console's id for this Mii)
+    for (u8 b : c.create_id.uuid.uuid) h = (h ^ b) * 16777619u;
+    if (stock >= 0) h = 0x0570C000u + (u32)stock;  // (a stock Mii is given a new id each time it is read: its number instead)
+    m[0x00] = 3;
+    m[0x01] = (u8)(1 | (c.unk_x26 & 3) << 4);  // may be copied; the name's character set
+    m[0x03] = 0x30;                            // made on a 3DS, as far as a game can tell (see mii_3ds)
+    memcpy(&m[0x04], "3dsnxMii", 8);           // the console that made it: one made-up id for all of them
+    const u32 id = 0x90000000u | (h & 0x0FFFFFFFu);  // an ordinary Mii (not a special one), then what tells it from the others
+    m[0x0C] = (u8)(id >> 24), m[0x0D] = (u8)(id >> 16), m[0x0E] = (u8)(id >> 8), m[0x0F] = (u8)id;
+    static const u8 mac[6] = {0x40, 0xF4, 0x07, 0x3D, 0x5E, 0x01};
+    memcpy(&m[0x10], mac, 6);
+    put16(0x18, (c.mii_sex & 1) | (u32)(c.mii_color & 15) << 10);  // no birthday; not a favourite
+    for (int i = 0; i < 10 && c.mii_name[i]; i++) put16(0x1A + 2 * i, c.mii_name[i]), put16(0x48 + 2 * i, c.mii_name[i]);  // (its own maker)
+    m[0x2E] = c.mii_height & 0x7F, m[0x2F] = c.mii_width & 0x7F;
+    m[0x30] = (u8)((c.mii_face_shape & 15) << 1 | at(k_mii_skin, 10, c.mii_face_color) << 5);
+    m[0x31] = (u8)((c.mii_wrinkles_style & 15) | (c.mii_makeup_style & 15) << 4);
+    m[0x32] = c.mii_hair_style;
+    m[0x33] = (u8)(at(k_mii_hair, 100, c.mii_hair_color) | (c.mii_has_hair_flipped & 1) << 3);
+    put32(0x34, (c.mii_eye_style & 63) | at(k_mii_eye, 100, c.mii_eye_color) << 6 | (u32)(c.mii_eye_size & 15) << 9 |
+                    (u32)(c.mii_eye_thickness & 7) << 13 | (u32)(c.mii_eye_angle & 31) << 16 | (u32)(c.mii_eye_pos_x & 15) << 21 |
+                    (u32)(c.mii_eye_pos_y & 31) << 25);
+    put32(0x38, (c.mii_eyebrow_style & 31) | at(k_mii_hair, 100, c.mii_eyebrow_color) << 5 | (u32)(c.mii_eyebrow_size & 15) << 8 |
+                    (u32)(c.mii_eyebrow_thickness & 7) << 12 | (u32)(c.mii_eyebrow_angle & 15) << 16 | (u32)(c.mii_eyebrow_pos_x & 15) << 21 |
+                    (u32)(c.mii_eyebrow_pos_y & 31) << 25);
+    put16(0x3C, (c.mii_nose_style & 31) | (u32)(c.mii_nose_size & 15) << 5 | (u32)(c.mii_nose_pos & 31) << 9);
+    put16(0x3E, (c.mii_mouth_style & 63) | at(k_mii_mouth, 100, c.mii_mouth_color) << 6 | (u32)(c.mii_mouth_size & 15) << 9 |
+                    (u32)(c.mii_mouth_thickness & 7) << 13);
+    put16(0x40, (c.mii_mouth_pos & 31) | (u32)(c.mii_mustache_style & 7) << 5);
+    put16(0x42, (c.mii_beard_style & 7) | at(k_mii_hair, 100, c.mii_facial_hair_color) << 3 | (u32)(c.mii_mustache_size & 15) << 6 |
+                    (u32)(c.mii_mustache_pos & 31) << 10);
+    put16(0x44, at(k_mii_glass_type, 20, c.mii_glasses_style) | at(k_mii_glass_color, 100, c.mii_glasses_color) << 4 |
+                    (u32)(c.mii_glasses_size & 15) << 7 | (u32)(c.mii_glasses_pos & 31) << 11);
+    put16(0x46, (c.mii_has_mole & 1) | (u32)(c.mii_mole_size & 15) << 1 | (u32)(c.mii_mole_pos_x & 31) << 5 | (u32)(c.mii_mole_pos_y & 31) << 10);
+    const u16 crc = kernel::mii_crc16(m.data(), 0x5E);
+    m[0x5E] = (u8)(crc >> 8), m[0x5F] = (u8)crc;
+    return m;
+}
+
+// (before the services start) kernel::g_host_miis from the console's Mii editor. Nothing read (no Mii made, or the service not to be
+// had): the games get what they got before, a stand-in Mii and an empty Mii Maker.
+static void read_console_miis() {
+    Result rc = miiInitialize(MiiServiceType_User);
+    if (R_FAILED(rc)) {
+        LOG("[switch] the console's Miis: the Mii service gave %08x; games get the stand-in Mii\n", rc);
+        return;
+    }
+    MiiDatabase db;
+    bool stock = false;
+    if (R_SUCCEEDED(rc = miiOpenDatabase(&db, MiiSpecialKeyCode_Normal))) {
+        static MiiCharInfo infos[100];
+        s32 total = 0;
+        rc = miiDatabaseGet1(&db, MiiSourceFlag_Database, infos, 100, &total);
+        // none made on this console: its stock Miis (the six every console has) rather than no Mii at all
+        if (R_SUCCEEDED(rc) && total <= 0) stock = true, rc = miiDatabaseGet1(&db, MiiSourceFlag_Default, infos, 100, &total);
+        if (R_SUCCEEDED(rc)) {
+            for (s32 i = 0; i < total && i < 100; i++) kernel::g_host_miis.push_back(mii_as_3ds(infos[i], stock ? i : -1));
+            if (total > 0) kernel::g_host_my_mii = 0;
+        }
+        miiDatabaseClose(&db);
+    }
+    miiExit();
+    if (R_FAILED(rc)) LOG("[switch] the console's Miis: reading them gave %08x; games get the stand-in Mii\n", rc);
+    else LOG("[switch] the console's Miis: %u, %s; the first is the player's\n", (unsigned)kernel::g_host_miis.size(),
+             stock ? "its stock ones (none made in its Mii editor)" : "made in its Mii editor");
+}
+
+// what the screen before the game shows when the game's own file doesn't say (launch_switch.h): the builder's choice for this game
+#ifndef RECOMP_START_VIEW
+#define RECOMP_START_VIEW 0
+#endif
+int launch::default_start_view = RECOMP_START_VIEW;
+
 int main(int argc, char **argv) {
     g_argv = argv;
     boot_stage("3ds-nx " RECOMP_GAME_NAME ", built " __DATE__ " " __TIME__, true);
@@ -1869,9 +1995,11 @@ int main(int argc, char **argv) {
         o.languages = kernel::regions_languages(smdh_regions(dir + EXEFS_PREFIX "icon.bin"));
         o.console_language = kernel::g_system_language;
         o.slots_used = slots_used(dir);
-        o.res_handheld = cfg.res_handheld, o.res_docked = cfg.res_docked, o.layout = cfg.layout, o.show_fps = cfg.show_fps, o.soft = !cfg.gl;
+        // (the frame rate is shown only in a game where the player turned it on: switch.txt's show_fps, which older menus wrote for
+        // every game, no longer starts a game with it on)
+        o.res_handheld = cfg.res_handheld, o.res_docked = cfg.res_docked, o.layout = cfg.layout, o.soft = !cfg.gl;
         o.precise = precise_position, o.gpu_effects = cfg.gpu_effects, o.gpu_vs = cfg.gpu_vs, o.shader_bar = cfg.shader_bar;
-        const launch::Result r = launch::run(RECOMP_GAME_NAME, o, argc, argv);
+        const launch::Result r = launch::run(RECOMP_GAME_NAME, dir.c_str(), o, argc, argv);
         boot_stage(r == launch::Result::Start ? "launch screen: start" : r == launch::Result::Leave ? "launch screen: the other renderer" : "launch screen: left");
         if (r == launch::Result::Quit) {
             __nx_applet_exit_mode = 0;  // (back to the Homebrew menu)
@@ -1882,6 +2010,11 @@ int main(int argc, char **argv) {
         cfg.show_res = o.show_res, cfg.show_stats = o.show_stats;
         cfg.log_level = o.log_level;
         rt_log_set_level(cfg.log_level);  // (the lines before this were the normal level's)
+        cfg.local_play = local_play_started = o.local_play;
+        cfg.one_eye = o.one_eye, kernel::gsp_set_one_eye(cfg.one_eye);
+        cfg.start_view = o.start_view;
+        localplay::set_mode(cfg.local_play);  // (before the services start: nwm::UDS is the one with a link, or the one without)
+        read_console_miis();
         if (o.gpu_vs != (cfg.gpu_vs != 0)) cfg.gpu_vs = o.gpu_vs;  // (switch.txt's 2, checked once, stays while the game says GPU)
         r3_layouts = o.r3_layouts;  // (the layout it starts in may be one R3 skips: R3 then goes to the next it has)
         precise_choice = o.precise_choice, precise_game = precise_position;

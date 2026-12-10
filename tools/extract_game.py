@@ -98,6 +98,9 @@ def main():
     if 'icon' in files:
         with open(os.path.join(out_dir, 'icon.bin'), 'wb') as o:
             o.write(files['icon'])
+    if 'banner' in files:  # the 3D banner and its jingle: the screen before the game shows it (port/switch/launch_switch.cpp)
+        with open(os.path.join(out_dir, 'banner.bin'), 'wb') as o:
+            o.write(files['banner'])
 
     # Share the builder's bounds checks and atomic replacement, including when old outputs are hardlinked.
     program = dumps.FileSlice(f, offset, partition_size)

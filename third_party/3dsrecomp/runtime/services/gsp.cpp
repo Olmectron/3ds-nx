@@ -227,6 +227,51 @@ void gsp_frame_boundary() {
 
 volatile bool gx_hold;
 
+// One eye. A game may draw the top screen twice a frame, once for each eye, and send each to its own LCD buffer, even with the 3D
+// slider at 0, where both passes are the same picture (one racing game: 230 draws twice, 30 frames a second on a Switch 1 where one
+// pass leaves time for 60, 2026-12-09). Only the left buffer is ever shown here. So, when asked to (gsp_set_one_eye), once a game has
+// for 8 frames in a row sent the same colour buffer first to an LCD buffer the top screen shows and then to one it never shows, the draws into that
+// buffer between the two are left out, and the second transfer with them. The lists are still read, so the state they set is as the
+// game left it. A frame that doesn't end as expected (the transfer after the undrawn pass isn't the right eye's) stops it for 2 s.
+// Which pass comes first makes no difference: the one left out is the one that ends in the buffer never shown.
+// On for every game unless turned off, so it must not take for a second eye what isn't one:
+// - the two passes must be alike: at least 8 draws in the second, and neither more than twice the other (a copy of the finished
+//   picture for an effect has no draws of its own; a small extra pass has few);
+// - the buffer never shown must not be read as a texture: one draw with a texture in it, and One eye is off until the game ends
+//   (a game that keeps the last picture for a blur or a screen within the screen).
+static struct {
+    bool on;
+    bool after_left;  // the last transfer was to a left-eye buffer
+    bool skipping;    // this pass's draws are being left out
+    u32 src, dims;    // that transfer's input
+    u32 streak;       // frames in a row that fit
+    u64 hold_until;   // (cur_frame) not before, after a frame that didn't fit
+    u64 skipped;
+    u32 left_out, drawn;  // second passes since the last report, and when that was
+    u64 told_at;
+    u32 pair_src;  // the colour buffer whose two passes were last seen
+    u32 mark, first_draws;  // gpu::g_color_draws at the last transfer from src, and the draws of the pass that was shown
+    bool never;  // the buffer never shown was read as a texture: off for this game
+} eye;
+void gsp_set_one_eye(bool on) { eye.on = on; }
+
+// What a transfer's output is to the top screen: 1 the buffer it shows (the left eye's), 2 one it never shows: the right eye's, or one
+// that no LCD address seen so far is in (the game above gives the LCD its left buffer for both eyes while the slider is at 0, and
+// still fills a second one). 0 while too little has been seen to tell. (fb_mutex taken here)
+static int eye_of(u32 out_paddr, u32 out_dims, u32 flags) {
+    const u32 fmt = (flags >> 12) & 7, bpp = fmt == 0 ? 4 : fmt == 1 ? 3 : 2;
+    const u32 size = (out_dims & 0xffff) * (out_dims >> 16) * bpp;
+    static std::vector<u32> shown;  // the left-eye addresses the top LCD has had
+    std::lock_guard<std::mutex> lk(fb_mutex);
+    const auto &l = gsp.lcd[0];
+    for (int i = 0; i < 2; i++)
+        if (l.left[i] && std::find(shown.begin(), shown.end(), l.left[i]) == shown.end() && shown.size() < 32) shown.push_back(l.left[i]);
+    if (shown.empty()) return 0;
+    for (u32 a : shown)
+        if (a >= out_paddr && a - out_paddr < size) return 1;
+    return 2;
+}
+
 // (GPU thread) executes queued GX commands
 void gsp_process_gx() {
     for (;;) {
@@ -251,6 +296,11 @@ void gsp_process_gx() {
             case 4: fprintf(dump_ops, "copy %x %x %x %x %x %x\n", va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5], c[6]); break;
             }
         }
+        // where this thread's time goes, by kind of command (a line every 10 s)
+        static u64 kind_ns[7], after_ns, told_frame;
+        static u32 kind_n[7];
+        const u32 kind = std::min<u32>(c[0] & 0xFF, 6);
+        const u64 k0 = real_ns();
         switch (c[0] & 0xFF) {
         case 0x00:  // RequestDma(src, dst, size)
             gpu::dma_reading(va2pa(c[1]), va2pa(c[2]), c[3]);
@@ -260,7 +310,9 @@ void gsp_process_gx() {
             break;
         case 0x01: {  // SubmitGpuCommandList(addr, size, flags)
             const u64 t0 = kMeasure ? real_ns() : 0;
+            gpu::g_skip_draws_color = eye.skipping ? eye.src : 0;
             gpu::process_command_list(va2pa(c[1]), c[2]);
+            gpu::g_skip_draws_color = 0;
 #ifdef __WIIU__
             gpu::gx2_finish_list();
 #endif
@@ -279,11 +331,66 @@ void gsp_process_gx() {
             else if (s2) irqs.push_back(PSC1);
             break;
         }
-        case 0x03:  // DisplayTransfer
+        case 0x03: {  // DisplayTransfer
             gx_stats.transfers++;
-            gpu::display_transfer(va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5]);
+            const u32 src = va2pa(c[1]), dst = va2pa(c[2]);
+            bool drop = false;
+            if (eye.on && !eye.never && gpu::g_watch_tex_hit) {
+                eye.never = true, eye.after_left = eye.skipping = false;
+                gpu::g_watch_tex_lo = gpu::g_count_draws_color = 0;
+                LOG("[gsp] one eye: the game reads the buffer the top screen never shows as a texture: off for this game\n");
+            }
+            if (eye.on && !eye.never) {
+                const int which = eye_of(dst, c[4], c[5]);
+                const u32 pass_draws = gpu::g_color_draws - eye.mark;  // (of the pass this transfer ends, if it is from eye.src)
+                if (eye.after_left && which == 2 && src == eye.src && c[3] == eye.dims) {
+                    const bool alike = pass_draws >= 8 && pass_draws <= 2 * eye.first_draws && eye.first_draws <= 2 * pass_draws;
+                    if (!alike) {
+                        if (eye.skipping) {
+                            LOG("[gsp] one eye: a pass of %u draws left undrawn after one of %u: not a second eye, off for 2 s\n", pass_draws, eye.first_draws);
+                            eye.hold_until = cur_frame + 120;
+                        }
+                        eye.streak = 0;
+                    } else if (eye.skipping) {
+                        drop = true;
+                        const u32 fmt = (c[5] >> 12) & 7, size = (c[4] & 0xffff) * (c[4] >> 16) * (fmt == 0 ? 4 : fmt == 1 ? 3 : 2);
+                        gpu::g_watch_tex_lo = dst, gpu::g_watch_tex_hi = dst + size;
+                        if (!eye.skipped++) LOG("[gsp] one eye: the top screen's second pass (colour buffer %08x) isn't drawn from here on\n", src);
+                        eye.left_out++;
+                    } else {
+                        eye.streak++;
+                        eye.drawn++;
+                    }
+                    eye.pair_src = src;
+                    gpu::g_count_draws_color = src, eye.mark = gpu::g_color_draws;
+                    if (cur_frame >= eye.told_at + 600 && rt_log_level() >= LOG_DETAILED) {
+                        LOG("[gsp] one eye: second passes left undrawn %u, drawn %u, since the last such line\n", eye.left_out, eye.drawn);
+                        eye.left_out = eye.drawn = 0, eye.told_at = cur_frame;
+                    }
+                    eye.after_left = eye.skipping = false;
+                } else {
+                    if (eye.skipping) {  // the pass left out wasn't the right eye's after all: this frame lacks it
+                        LOG("[gsp] one eye: a pass left undrawn ended in a transfer %08x -> %08x, not the right eye's: off for 2 s\n", src, dst);
+                        eye.hold_until = cur_frame + 120;
+                    }
+                    // (a transfer from another buffer in between is another screen's: the racing game sends the bottom screen's, the
+                    // left eye's and the right eye's, each frame; only the same buffer sent twice with no second eye ends the run)
+                    if (eye.after_left && src == eye.src) eye.streak = 0;
+                    eye.after_left = eye.skipping = false;
+                    if (which == 1) {
+                        // (the draws counted are those into the buffer whose two passes were last seen, or with none seen yet this
+                        // one's; another buffer sent to the top screen in between, as the racing game does now and then, changes nothing)
+                        if (!eye.pair_src) gpu::g_count_draws_color = src, eye.mark = gpu::g_color_draws, eye.first_draws = 0;
+                        else if (src == eye.pair_src) eye.first_draws = pass_draws, eye.mark = gpu::g_color_draws;
+                        eye.after_left = true, eye.src = src, eye.dims = c[3];
+                        eye.skipping = src == eye.pair_src && eye.streak >= 8 && cur_frame >= eye.hold_until;
+                    }
+                }
+            }
+            if (!drop) gpu::display_transfer(src, dst, c[3], c[4], c[5]);
             irqs.push_back(PPF);
             break;
+        }
         case 0x04:  // TextureCopy
             gpu::texture_copy(va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5], c[6]);
             irqs.push_back(PPF);
@@ -306,6 +413,25 @@ void gsp_process_gx() {
         default:
             LOG("[gsp] unknown GX command %08x\n", c[0]);
         }
+        const u64 k1 = real_ns();
+        kind_ns[kind] += k1 - k0, kind_n[kind]++;
+        if (cur_frame >= told_frame + 600 && rt_log_level() >= LOG_DETAILED) {
+            LOG("[gsp] GPU thread, since the last such line (ms, and how many): lists %llu (%u), of that in draws %llu; fills %llu (%u); "
+                "transfers %llu (%u); texture copies %llu (%u); DMA %llu (%u); cache flushes %llu (%u); other %llu (%u); after each, "
+                "the lock and the interrupts %llu\n",
+                (unsigned long long)(kind_ns[1] / 1000000), kind_n[1], (unsigned long long)(gpu::g_draw_ns / 1000000),
+                (unsigned long long)(kind_ns[2] / 1000000), kind_n[2], (unsigned long long)(kind_ns[3] / 1000000), kind_n[3],
+                (unsigned long long)(kind_ns[4] / 1000000), kind_n[4], (unsigned long long)(kind_ns[0] / 1000000), kind_n[0],
+                (unsigned long long)(kind_ns[5] / 1000000), kind_n[5], (unsigned long long)(kind_ns[6] / 1000000), kind_n[6],
+                (unsigned long long)(after_ns / 1000000));
+            for (auto &v : kind_ns) v = 0;
+            for (auto &v : kind_n) v = 0;
+            after_ns = 0, gpu::g_draw_ns = 0, told_frame = cur_frame;
+        }
+        struct After {
+            u64 t0, *sum;
+            ~After() { *sum += real_ns() - t0; }
+        } after_timer{k1, &after_ns};
         Lock lk(kmutex);
         if ((c[0] & 0xFF) == 0x04) {
             // Texture copies complete late: game M1 hangs after the title screen otherwise

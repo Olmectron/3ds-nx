@@ -1,22 +1,27 @@
 # On the console
 
-## Launch screen
+## Start screen
 
-A screen shows before the game:
+Before the game, a screen shows it as a 3DS's HOME Menu does: the game's **3D banner**, moving, with its jingle. The
+banner turns a little as you move the console or the controller. Two buttons sit under it:
+
+- **A, Start:** starts the game.
+- **Y, Options:** opens the options below. B or Y there goes back to the banner.
+- **B:** back to the Homebrew Menu.
 
 | Option | What it does |
 |---|---|
-| **Renderer** | Switch: **deko3d** (fast, talks to the GPU directly) or **OpenGL** (the most tested); both are in the same NRO. Switch 2: **GPU** (OpenGL over Vulkan) or **CPU**. |
-| **Resolution (handheld / docked)** | 1x to 5x the 3DS resolution. |
-| **Layout** | Screens side by side, large top, large bottom, top only, bottom only, or [one of your own](layouts.md). |
-| **Show FPS** | In a corner. |
+| **Renderer** | Switch: **deko3d**, the fastest and the best choice for every game, or **OpenGL**, slower, for a game that has problems or won't start with deko3d; both are in the same NRO. Switch 2: **GPU** (OpenGL over Vulkan) or **CPU**. |
 | **Save slot** | 1 to 9: each slot is a separate save for this game. |
-| **Language** | The game's language, from the ones its region has. |
-| **Show this screen at start** | Turn it off to go straight into the game. |
+| **Resolution (handheld / docked)** | 1x to 5x the 3DS resolution. |
+| **Screen layout** | Screens side by side, large top, large bottom, top only, bottom only, or [one of your own](layouts.md). |
+| **Show FPS** | In a corner. Off unless you turn it on; kept per game. |
+| **Game language** | The game's language, from the ones its region has. |
+| **The start screen shows** | **The 3D banner**, or **the game's icon** on a plate of glass. The jingle plays with either. The tool sets which one a port starts with; a game without a banner shows its icon. |
+| **Show the start screen** | Turn it off to go straight into the game. |
 
-A starts the game, B goes back to the Homebrew Menu. If you hid the screen, **hold B while opening the game** to see it
-again. Choices are kept per game in `sdmc:/3ds-nx/launch/<name>.txt`. If deko3d has trouble with a game, choose OpenGL
-here: no rebuild needed.
+If you hid the screen, **hold B while opening the game** to see it again. Choices are kept per game in
+`sdmc:/3ds-nx/launch/<name>.txt`. If deko3d has trouble with a game, choose OpenGL here: no rebuild needed.
 
 ## Controls
 
@@ -34,7 +39,7 @@ here: no rebuild needed.
 
 ## Saves
 
-Saves are in `sdmc:/3ds-nx/saves/`, per title ID. Each game has 9 save slots, chosen on the launch screen (slot 1 is
+Saves are in `sdmc:/3ds-nx/saves/`, per title ID. Each game has 9 save slots, chosen in the start screen's options (slot 1 is
 the one every save made before slots is in; slots 2 to 9 are `slot2/` to `slot9/` there). The tool's **Console** section
 backs them up, restores, copies and deletes them. Two ports of the same game (for example with and without a code mod)
 share the same saves.
@@ -55,6 +60,27 @@ Every option is kept per game. **Restore default options** (press A twice) puts 
   - **Normal** (the default): start-up, problems, and the game's speed every 10 s.
   - **Detailed**: everything. Use it when reporting a problem.
   - **Crashes only**: start-up, plus the last lines before a crash or a freeze.
+- **Local play**: see [Local play](#local-play) below.
+- **One eye (3D games)**: on by default. A game that draws the top screen once for each eye, though the 3D is off,
+  draws it once: the picture is the same and the game runs faster. It turns itself off in a game where the two
+  passes are not alike. Turn it off if a game's top screen looks wrong.
+- **Start screen shows**: the 3D banner or the game's icon, as on the start screen's options.
+
+## Local play
+
+Games with local wireless multiplayer, Download Play rooms included, can play between consoles that each run their own
+port of the same game. **Advanced options > Local play**:
+
+- **Local wireless** (the default): the consoles find each other by themselves, with no router.
+- **Same network**: consoles on the same Wi-Fi or LAN.
+- **Off**.
+
+It takes effect the next time the game starts. It works between consoles running 3ds-nx ports, not with a real 3DS.
+
+## Miis
+
+Games that ask for the console's Miis get the ones made in **the Switch's own Mii editor** (System Settings > Mii): the
+first one is the player's. A console with no Mii of its own lends its stock ones.
 
 ## amiibo
 
@@ -86,7 +112,7 @@ motion controls and amiibo reader included. Turn it on from the menu (+ and −)
 
 - The game closes by itself while you play: it may have reached code the translation did not find. The tool fixes it:
   see [When something goes wrong](troubleshooting.md#the-game-closes-by-itself-in-the-middle-of-playing).
-- The game freezes or looks wrong: try the other renderer on the launch screen first.
+- The game freezes or looks wrong: try the other renderer in the start screen's options (Y) first.
 - The game's log is `sdmc:/3ds-nx/saves/<TITLE ID>/log.txt` (the previous run's is `log.txt.prev`). It is what to
   attach when reporting a problem. Set **Advanced options > Log** to **Detailed** and do it again first, and check the
   log before sharing it.

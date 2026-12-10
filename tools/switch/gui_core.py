@@ -32,7 +32,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = '0.6.0'  # the tool's release (0.x.y: y for small updates, x for larger ones)
+VERSION = '0.7.0'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
@@ -92,7 +92,7 @@ def default_settings():
         'backend': 'OpenGL',  # the classic window's renderer
         # the Material window's (m_*: kept apart from the classic window's own)
         'm_source': '', 'm_name': '', 'm_update': '', 'm_dlc': '', 'm_mod': '', 'm_mods': [], 'm_dest': '',
-        'm_target': 'switch', 'm_backend': 'both', 'm_shaders': True,
+        'm_target': 'switch', 'm_backend': 'both', 'm_shaders': True, 'm_start_view': 'banner',
         'm_jobs': os.cpu_count() or 4, 'm_gen': '', 'm_opt': '-O2', 'm_title': '', 'm_icon': '', 'm_version': '0.1.0',
         'm_work': '', 'm_no_gen': False, 'm_entries': False, 'm_reextract': False,
         'm_link': 'sd', 'm_sd': '', 'm_ttx_host': '192.168.1.2', 'm_ttx_port': str(TTX_PORT),
@@ -489,7 +489,7 @@ OPTS = ('-O2', '-O3', '-Os', '-O1')
 
 
 def build_argv(game_dir, target='switch', backend='both', shaders=True, jobs=None, work=None, gen=None, opt=None, title=None, icon=None,
-               version=None, no_gen=False, python=None):
+               version=None, no_gen=False, python=None, start_view='banner'):
     """build_switch.py's command line: unbuffered (-u), so its lines arrive as they're printed"""
     if target == 'switch2':
         backend = 'gl'  # (the Switch 2 has no deko3d)
@@ -512,6 +512,8 @@ def build_argv(game_dir, target='switch', backend='both', shaders=True, jobs=Non
         argv += ['--version', version]
     if no_gen:
         argv.append('--no-gen')
+    if start_view == 'icon':  # (what the screen before the game shows: the 3D banner unless told)
+        argv += ['--start-view', 'icon']
     return argv
 
 

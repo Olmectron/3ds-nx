@@ -12,7 +12,7 @@ A 3DS has two screens; the console has one. A layout says where each of the two 
 | **Top only** | The top screen alone, as large as fits |
 | **Bottom only** | The bottom screen alone, as large as fits |
 
-Choose one on the launch screen or in the menu (+ and −). **R3** goes to the next one while you play; the menu's
+Choose one in the start screen's options or in the menu (+ and −). **R3** goes to the next one while you play; the menu's
 **Layouts on R3** chooses which ones take part.
 
 ## Your own

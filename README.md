@@ -16,15 +16,17 @@ emulator: each game becomes a program of its own.
 
 - **One window for everything** (Windows): checks the requirements, reads your dump with its update, DLC and mods,
   builds the port and sends it to the console.
-- **Switch and Switch 2.** Switch: deko3d and OpenGL in one NRO, chosen on a screen before the game. Switch 2: GPU
-  (OpenGL over Vulkan) or CPU.
+- **Switch and Switch 2.** Switch: deko3d (the fastest, the default) and OpenGL in one NRO. Switch 2: GPU (OpenGL
+  over Vulkan) or CPU.
 - **Texture packs** in the Citra/Azahar format, managed from the window, with no rebuild.
 - **Screen layouts:** five in every game, plus your own, drawn in the window and sent with no rebuild.
 - **Code mods** (code.ips/.bps, exheader, RomFS) built into the port.
 - **Shaders ready from the first start**, and shareable between your consoles (deko3d).
 - **Sending to the console** through the SD card in your PC, FTP, Toronja Transfer, or a local folder.
-- **On the console:** a launch screen and an in-game menu per game (resolution, layout, 9 save slots, language), amiibo,
-  motion controls, and the screens shared with a second console through Toronja Link.
+- **On the console:** a start screen with the game's 3D banner and jingle, an in-game menu per game (resolution,
+  layout, 9 save slots, language), amiibo, motion controls, the console's own Miis, and the screens shared with a
+  second console through Toronja Link.
+- **Local multiplayer** between consoles running their own ports, Download Play rooms included.
 
 ## Requirements
 
@@ -67,7 +69,8 @@ Details in [When something goes wrong](docs/troubleshooting.md).
 - [Using the tool](docs/tool-guide.md): every section of the window, step by step
 - [Mods and texture packs](docs/mods-and-textures.md): what needs a rebuild and what doesn't
 - [Screen layouts](docs/layouts.md): the five every game has, and how to make your own
-- [On the console](docs/on-the-console.md): launch screen, in-game menu, controls, amiibo, shaders, screen sharing
+- [On the console](docs/on-the-console.md): start screen, in-game menu, controls, local play, Miis, amiibo, screen
+  sharing
 - [When something goes wrong](docs/troubleshooting.md): a game that closes (missing code), looks wrong or runs slow, and
   how to report it
 - [Sending to the console](docs/sending.md): SD card, FTP, Toronja Transfer, local folder

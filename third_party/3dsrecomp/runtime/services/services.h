@@ -24,6 +24,8 @@ void register_hid();
 void register_dsp();
 void register_misc();
 void register_ro();
+bool register_dlp_link();  // uds.cpp: dlp:SRVR and dlp:FKCL over that link (call after make_uds_link); false with no link
+std::shared_ptr<Service> make_uds_link();  // uds.cpp: nwm::UDS over the host's link to other consoles; null with no link
 bool ro_has_modules();  // whether ldr:ro maps a static or dynamic module where the game says
 
 std::shared_ptr<SharedMem> load_shared_font();
@@ -47,6 +49,7 @@ FramebufferInfo gsp_framebuffer(int screen);  // what the LCD shows (any thread)
 void gsp_vblank();                             // (host thread, lock not held) VBlank interrupts
 u32 gsp_swaps(int screen);                     // (any thread) the VBlanks at which that screen changed buffer, so far
 void gsp_process_gx();                         // (GPU/host thread) run queued GX commands
+void gsp_set_one_eye(bool on);                 // the top screen's second (right eye) pass left undrawn: see gsp.cpp
 extern volatile bool gx_hold;                  // while set, gsp_process_gx leaves the rest of the queue for later
 void gsp_cpu_wrote(u32 vaddr, u32 size);       // a service wrote guest memory the GPU may read
 void gsp_cache_op(u32 vaddr, u32 size, bool cpu_will_read);  // the game flushed or invalidated its cache, by any of the calls that do that
