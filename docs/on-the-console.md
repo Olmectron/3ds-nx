@@ -114,7 +114,8 @@ With Toronja Link, another console can show the game's screens, touch the bottom
 motion controls and amiibo reader included. Turn it on from the menu (+ and −): **Share screens**.
 
 The two consoles find each other on the same network, or by local wireless with no router: for that one, open Toronja
-Link as the same title as the game (the Homebrew Menu over the same game on both consoles).
+Link from the Album's Homebrew Menu, or as the same title as the game (the Homebrew Menu over the same game on both
+consoles).
 
 ![Screen sharing with Toronja Link](images/toronja-link.png)
 
