@@ -32,7 +32,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = '0.7.1'  # the tool's release (0.x.y: y for small updates, x for larger ones)
+VERSION = '0.7.2'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')

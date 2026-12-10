@@ -1830,6 +1830,24 @@ bool peek_target(u32 addr, u32 bytes) {
         if (o->gpu_newer && same_memory(*o, t)) return false;  // (other sizes of it are newer too: all of them, in their order)
     u8 *mem = pptr(t.addr);
     if (!mem || !gl_ready || (t.w & 7) || (t.h & 7)) return false;
+    // The same question write_back_overlapping asks before a whole write-back, which these tiles went round: a target the game stopped
+    // using, whose memory holds the game's own bytes now, is dropped, not put over them. A kart racer draws each kart's shadow into a
+    // 128x128 target from its scene heap; a race later that heap had a small model file where one of them was, and the model's own
+    // picture, 0x184 bytes at the file's end, was read as a texture: four tiles of the old target, 0x200 bytes of zeros, went over the
+    // end of the file and the 0x7c bytes after it, which held the name of the object that read the file. The scene's end called that
+    // name's destructor through a table read as 0: "jump to 00000000 (lr=00529bfc)", four times in an afternoon (console, 2026-12-10).
+    if (t.hash && t.drawn_frame + 120 < g_frame && hash_bytes(mem, t.bytes) != t.hash) {
+        static u32 told;
+        if (told < 16) {
+            told++;
+            LOG("[gl] %s target %08x %ux%u format %u: its tiles not put in memory for a read of %08x+%x: last drawn %llu VBlanks ago, and "
+                "its memory has changed since (the game's own bytes are there now)\n", t.depth ? "depth" : "colour", t.addr, t.w, t.h, t.fmt,
+                addr, bytes, (unsigned long long)(g_frame - t.drawn_frame));
+        }
+        t.gpu_newer = t.synced = false;  // (from memory, if it's ever drawn to again)
+        wb_dropped++;
+        return true;
+    }
     const u32 bpp = t.depth ? depth_bpp(t.fmt) : color_bpp(t.fmt), tile = 64 * bpp;
     const u32 from = addr > t.addr ? addr - t.addr : 0, to = std::min(addr + bytes, t.addr + t.bytes) - t.addr;
     const u32 first = from / tile, last = (to - 1) / tile;
@@ -1920,6 +1938,9 @@ bool peek_target(u32 addr, u32 bytes) {
             }
     }
     if (!have) glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    // (memory as these tiles leave it is what the question above, and write_back_overlapping's, compare with later: without this the
+    // tiles themselves read as the game's bytes, and a target read this way and left alone for 2 s lost its pixels at the next read)
+    t.hash = hash_bytes(mem, t.bytes);
     return true;
 }
 

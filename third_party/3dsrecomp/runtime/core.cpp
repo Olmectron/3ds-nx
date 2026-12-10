@@ -613,6 +613,46 @@ static void dispatch_log_print() {
     }
 }
 
+// What the registers point at, printed with a jump that finds no code: "jump to 00000000" from a virtual call says which object
+// had no function in its table, not whether that object was already destroyed (its table is its base class's by then) or its
+// memory was cleared. A kart racer stopped that way while a scene's heap was taken down, and its log could not tell the two apart
+// (console, 2026-12-10). r4 to r11 can be older than the game's own in code that keeps them in host registers across a call.
+// Only runs when the game is about to stop: nothing of it is on the way of a jump that finds its code.
+static void dump_words(const char *what, u32 addr, u32 words) {
+    addr &= ~3u;
+    if (addr < mem::CODE_BASE || !kernel::guest_readable(addr, words * 4)) return;
+    for (u32 i = 0; i < words; i += 8) {
+        char line[160];
+        int n = snprintf(line, sizeof line, "[crash] %s %08x:", what, addr + i * 4);
+        for (u32 k = i; k < words && k < i + 8; k++) n += snprintf(line + n, sizeof line - n, " %08x", r32(addr + k * 4));
+        LOG("%s\n", line);
+    }
+}
+
+static void crash_dump(CPU *c) {
+    LOG("[crash] r0-r15 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", c->r[0], c->r[1], c->r[2],
+        c->r[3], c->r[4], c->r[5], c->r[6], c->r[7], c->r[8], c->r[9], c->r[10], c->r[11], c->r[12], c->r[13], c->r[14], c->pc);
+    for (int i = 0; i <= 12; i++) {
+        const u32 a = c->r[i] & ~3u;
+        bool seen = false;
+        for (int k = 0; k < i; k++) seen |= (c->r[k] & ~3u) == a;
+        if (seen || a < mem::CODE_BASE || !kernel::guest_readable(a, 64)) continue;
+        char what[40];
+        snprintf(what, sizeof what, "r%d points at", i);
+        // (from 96 bytes before it: the object that owns what a register points at is often the block just before)
+        dump_words(what, kernel::guest_readable(a - 96, 96) ? a - 96 : a, 56);
+        // an object's first word is its table of functions: the table itself, and the object each pointer in r0's first words leads to
+        const u32 first = r32(a);
+        if (first >= mem::CODE_BASE && first != a) {
+            snprintf(what, sizeof what, "r%d's first word points at", i);
+            dump_words(what, first, 8);
+        }
+    }
+    dump_words("the stack", c->r[13], 96);
+    const u32 lr = c->r[14] & ~3u;
+    if (lr >= mem::CODE_BASE + 32) dump_words("the code before lr", lr - 32, 12);
+}
+
 static const GuestEntry *dispatch_miss(CPU *c) {
     u32 addr = c->pc;
     if (auto e = lazy_lookup(addr)) return e;
@@ -626,6 +666,7 @@ static const GuestEntry *dispatch_miss(CPU *c) {
     }
     LOG("[lazy] no code at %08x (lr=%08x)\n", addr, c->r[14]);
     dispatch_log_print();
+    if (addr < mem::CODE_BASE) crash_dump(c);
     if (addr < mem::CODE_BASE)  // a null (or near-null) function pointer: nothing to recompile
         FATAL("jump to %08x (lr=%08x sp=%08x r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x)\n", addr, c->r[14], c->r[13],
               c->r[0], c->r[1], c->r[2], c->r[3], c->r[4]);
