@@ -100,7 +100,7 @@ open source in [Olmectron/toronja](https://github.com/Olmectron/toronja):
 
 | App | What it is for |
 |---|---|
-| **Toronja Link** | The second console of screen sharing (above) |
+| **[Toronja Link](https://github.com/Olmectron/toronja/tree/link-touch/tools/gameshare/receiver-nx)** | The second console of screen sharing (above) |
 | **[Toronja Transfer](https://github.com/Olmectron/toronja/tree/main/tools/transfer-nx)** | Receives the port from the tool over the network, faster than FTP. See [Sending to the console](docs/sending.md) |
 
 ### Also
