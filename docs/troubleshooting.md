@@ -41,6 +41,12 @@ From the command line: `python tools/switch/build_switch.py games/<name> --sd <c
 - Open it in application mode (hold R while opening a game from the HOME menu), not from the album: the album gives
   homebrew very little memory.
 
+## The start screen's banner is not smooth
+
+- The GPU draws the start screen. A start that ended during that screen's first half second leaves the file
+  `sdmc:/3ds-nx/launch/start-screen-gpu.trying` on the card, and from then on the screen is drawn without the GPU, so
+  that a console where the GPU's drawing fails still starts its games. Delete that file to have the GPU draw it again.
+
 ## It looks wrong
 
 - Try the other renderer in the start screen's options (Y).

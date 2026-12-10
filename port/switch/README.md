@@ -134,11 +134,20 @@ sys-clk, bajo tu propio riesgo al pasar de los máximos oficiales (CPU 1785, GPU
 
 Advanced tiene además: «Local play» (multijugador local entre consolas con su propio port del mismo juego: inalámbrico local,
 misma red, o apagado; `local_play`), «One eye (3D games)» (la pantalla superior se dibuja una vez por cuadro en juegos que la
-dibujan para cada ojo; `one_eye`) y «Start screen shows» (banner 3D o ícono; `start_view`).
+dibujan para cada ojo; `one_eye`), «Start screen shows» (banner 3D o ícono; `start_view`) y «New 3DS (C-stick)» (al juego se
+le dice que la consola es un New 3DS, para los que solo leen la segunda palanca ahí; `new_3ds`, desde el siguiente arranque);
+la misma opción está en la pantalla de inicio, sección Controls, donde aplica en ese mismo arranque). Las opciones de la
+pantalla de inicio van en secciones, como la configuración de la consola: General, Graphics, Controls y Start screen.
 
 La pantalla antes del juego muestra el banner 3D del juego (`exefs/banner.bin`) con su audio, y gira un poco con el
 giroscopio; A inicia, Y abre las opciones, B regresa al Homebrew Menu. `build_switch.py --start-view icon` hace que un port
-empiece mostrando el ícono; ambos van siempre en la tarjeta.
+empiece mostrando el ícono; ambos van siempre en la tarjeta. Esa pantalla la dibuja la GPU con deko3d (`banner_dk.cpp`, con
+un dispositivo propio que se cierra antes de que arranque el renderer del juego): la CPU coloca e ilumina los vértices
+(`banner3d.h`) y un fragment shader evalúa los materiales, a 60 cuadros por segundo con 4x MSAA. En Switch 2 lo mismo se
+hace con OpenGL (`banner_gl.cpp`: un contexto EGL propio sobre Zink, con los mismos shaders de `banner_dk_text.h` y los
+vértices y materiales de `banner_gpu.h`). En un build sin deko3d, o si
+la GPU rechaza algo, se dibuja por software (unos 45 cuadros por segundo en un Switch 1). Un arranque que termina durante los
+primeros 30 cuadros deja `sdmc:/3ds-nx/launch/start-screen-gpu.trying`, y mientras exista se usa el dibujo por software.
 
 En el menú: arriba/abajo elige, izquierda/derecha o A cambia, B regresa o cierra; + y − juntos también lo cierran. El juego no
 recibe botones mientras está abierto. Todas las opciones son de cada juego (`sdmc:/3ds-nx/launch/<juego>.txt`); "Restore

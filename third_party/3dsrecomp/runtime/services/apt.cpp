@@ -414,11 +414,29 @@ struct AptService : Service {
             ipc.static_desc(3, 0, std::min<u32>(size, 0x1000));
             break;
         }
-        case 0x0101:  // CheckNew3DSApp
-        case 0x0102:  // CheckNew3DS
+        case 0x0103:  // GetApplicationRunningMode: 2 a New 3DS program on a New 3DS (1 on an old one). One game reads the second stick
+            // (through ir:USER, as a Circle Pad Pro) only when this says 2, whatever 0x0101 says (2026-12-10). With the option off the
+            // answer stays the one every game was tested with.
+            if (!new_3ds()) {
+                unimplemented(ipc);
+                break;
+            }
+            LOG("[apt] the game asks how it runs: as a New 3DS program\n");
             ipc.ok(2);
-            ipc.set(2, 0);
+            ipc.set(2, 2);
             break;
+        case 0x0101:  // GetTargetPlatform (libctru's CheckNew3DSApp)
+        case 0x0102: {  // CheckNew3DS
+            static bool said[2];
+            if (!said[ipc.cmd() & 1]) {
+                said[ipc.cmd() & 1] = true;
+                LOG("[apt] the game asks whether this is a New 3DS (%s): %s\n", ipc.cmd() == 0x0101 ? "for this program" : "the console",
+                    new_3ds() ? "yes" : "no (Advanced options > New 3DS says so)");
+            }
+            ipc.ok(2);
+            ipc.set(2, new_3ds() ? 1 : 0);
+            break;
+        }
         case 0x0046:  // Wrap(out size, in size, nonce offset, nonce size, in buffer, out buffer)
         case 0x0047:  // Unwrap
             wrap(ipc, ipc.cmd() == 0x0046);

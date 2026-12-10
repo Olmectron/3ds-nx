@@ -139,9 +139,9 @@ struct Cfg : Service {
             ipc.ok(2);
             ipc.set(2, 0);
             break;
-        case 0x0005:  // GetSystemModel
+        case 0x0005:  // GetSystemModel: 0 a 3DS, 2 a New 3DS
             ipc.ok(2);
-            ipc.set(2, 0);
+            ipc.set(2, new_3ds() ? 2 : 0);
             break;
         case 0x0006:  // GetModelNintendo2DS (1: not a 2DS)
             ipc.ok(2);

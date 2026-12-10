@@ -364,6 +364,9 @@ def build_runtime(name, jobs):
     return [o for _, o, _ in items]
 
 
+DK_OWN = ('nx_banner_dk_open', 'nx_banner_dk_model', 'nx_banner_dk_frame', 'nx_banner_dk_close')  # banner_dk.cpp's, called by launch_switch.cpp
+
+
 def one_nro_objects(objs, jobs):
     """--backend both on the Switch: the deko3d renderer added to the OpenGL build's objects, so one NRO has both and the screen before
     the game chooses (launch_switch.cpp, RENDERER_BOTH). Only gl_backend.cpp and dkgl.cpp differ between the two builds (-DDKGL), so:
@@ -386,7 +389,8 @@ def one_nro_objects(objs, jobs):
         DEFS = saved
     dk_rt = f'{WORK}/dk/rt'
     os.makedirs(dk_rt, exist_ok=True)
-    items = [(f'{PORT}/switch/{f}', obj_for(dk_rt, f'{PORT}/switch/{f}', ROOT), flags) for f in ('gl_backend.cpp', 'dkgl.cpp')]
+    # (banner_dk.cpp: the start screen drawn by the GPU, a part of the deko3d half with functions of its own, kept global below)
+    items = [(f'{PORT}/switch/{f}', obj_for(dk_rt, f'{PORT}/switch/{f}', ROOT), flags) for f in ('gl_backend.cpp', 'dkgl.cpp', 'banner_dk.cpp')]
     items.append((write_fixed_shaders(f'{dk_rt}/dk_fixed_shaders.cpp'), f'{dk_rt}/dk_fixed_shaders.cpp.o', flags))
     items += uam_items(f'{WORK}/dk/uam') + deko3d_items(f'{WORK}/dk/deko3d')
     compile_all(items, jobs, 'deko3d renderer (for the NRO with both)')
@@ -422,7 +426,7 @@ def one_nro_objects(objs, jobs):
                 sys.exit(f'{os.path.basename(o)} calls {n} itself: the NRO with both renderers needs every OpenGL call in gl_backend.cpp')
     newest = max(os.path.getmtime(o) for o in dk_objs + [gl_obj])
     part, gl_new, thunks_s, thunks_o = f'{one}/dk_part.o', f'{one}/gl_backend_gl.o', f'{one}/renderer_thunks.S', f'{one}/renderer_thunks.o'
-    key = stamp(dk_objs + [gl_obj] + funcs + data)
+    key = stamp(dk_objs + [gl_obj] + funcs + data + list(DK_OWN))
     if not (os.path.exists(thunks_o) and os.path.exists(thunks_o + '.cmd') and open(thunks_o + '.cmd').read() == key
             and os.path.getmtime(thunks_o) >= newest):
         if os.path.exists(thunks_o + '.cmd'):
@@ -435,7 +439,7 @@ def one_nro_objects(objs, jobs):
         with open(f'{one}/dk_rename.txt', 'w', newline='\n') as f:
             f.write(''.join(f'{n} __dk_{n}\n' for n in funcs))
         with open(f'{one}/dk_keep.txt', 'w', newline='\n') as f:
-            f.write(''.join(f'__dk_{n}\n' for n in funcs) + ''.join(f'{n}\n' for n in data))
+            f.write(''.join(f'__dk_{n}\n' for n in funcs) + ''.join(f'{n}\n' for n in data) + ''.join(f'{n}\n' for n in DK_OWN))
         with open(f'{one}/gl_rename.txt', 'w', newline='\n') as f:
             f.write(''.join(f'{n} __gl_{n}\n' for n in funcs))
         oc = A64 + 'objcopy' + EXE

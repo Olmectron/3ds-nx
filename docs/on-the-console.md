@@ -3,22 +3,32 @@
 ## Start screen
 
 Before the game, a screen shows it as a 3DS's HOME Menu does: the game's **3D banner**, moving, with its jingle. The
-banner turns a little as you move the console or the controller. Two buttons sit under it:
+banner turns a little as you move the console or the controller. A bar of buttons runs along the bottom; each takes a
+touch, or the controller's button shown in its corner:
 
-- **A, Start:** starts the game.
-- **Y, Options:** opens the options below. B or Y there goes back to the banner.
-- **B:** back to the Homebrew Menu.
+- **Start (A):** starts the game.
+- **Settings (Y):** opens the options below. Y there goes back to the banner.
+- **The arrow (B):** back to the Homebrew Menu.
 
-| Option | What it does |
-|---|---|
-| **Renderer** | Switch: **deko3d**, the fastest and the best choice for every game, or **OpenGL**, slower, for a game that has problems or won't start with deko3d; both are in the same NRO. Switch 2: **GPU** (OpenGL over Vulkan) or **CPU**. |
-| **Save slot** | 1 to 9: each slot is a separate save for this game. |
-| **Resolution (handheld / docked)** | 1x to 5x the 3DS resolution. |
-| **Screen layout** | Screens side by side, large top, large bottom, top only, bottom only, or [one of your own](layouts.md). |
-| **Show FPS** | In a corner. Off unless you turn it on; kept per game. |
-| **Game language** | The game's language, from the ones its region has. |
-| **The start screen shows** | **The 3D banner**, or **the game's icon** on a plate of glass. The jingle plays with either. The tool sets which one a port starts with; a game without a banner shows its icon. |
-| **Show the start screen** | Turn it off to go straight into the game. |
+The console's GPU draws this screen, at sixty frames a second. If the GPU cannot be used for it, the screen is drawn
+without it and the banner moves a little less smoothly; everything else is the same.
+
+The options are laid out as the console's own settings are: the sections on the left, the chosen section's options on the
+right, and a few lines about the chosen option under them. Up and Down choose, A or Right goes into a section, Left and
+Right change an option, B goes back, and + starts the game from anywhere. By touch: a section, an option (the left or
+right half of its value for the one before or after), **Start the game**, and **Back** at the bottom left.
+
+| Section | Option | What it does |
+|---|---|---|
+| **General** | **Save slot** | 1 to 9: each slot is a separate save for this game. |
+| | **Game language** | The game's language, from the ones its region has. |
+| | **Show FPS** | In a corner. Off unless you turn it on; kept per game. |
+| **Graphics** | **Renderer** | Switch: **deko3d**, the fastest and the best choice for every game, or **OpenGL**, slower, for a game that has problems or won't start with deko3d; both are in the same NRO. Switch 2: **GPU** (OpenGL over Vulkan) or **CPU**. |
+| | **Resolution (handheld / docked)** | 1x to 5x the 3DS resolution. |
+| | **Screen layout** | Screens side by side, large top, large bottom, top only, bottom only, or [one of your own](layouts.md). |
+| **Controls** | **New 3DS mode** | Off by default. On, the game is told the console is a New 3DS. **Turn it on only for a game that needs the second stick or ZL and ZR and does not take them without it** (one that never took the Circle Pad Pro). A game may also turn its other New 3DS extras on, which can change how it looks or runs. |
+| **Start screen** | **This screen shows** | **The 3D banner**, or **the game's icon** on a plate of glass. The jingle plays with either. The tool sets which one a port starts with; a game without a banner shows its icon. |
+| | **Show this screen** | Turn it off to go straight into the game. |
 
 If you hid the screen, **hold B while opening the game** to see it again. Choices are kept per game in
 `sdmc:/3ds-nx/launch/<name>.txt`. If deko3d has trouble with a game, choose OpenGL here: no rebuild needed.
@@ -65,6 +75,7 @@ Every option is kept per game. **Restore default options** (press A twice) puts 
   draws it once: the picture is the same and the game runs faster. It turns itself off in a game where the two
   passes are not alike. Turn it off if a game's top screen looks wrong.
 - **Start screen shows**: the 3D banner or the game's icon, as on the start screen's options.
+- **New 3DS (C-stick)**: the start screen's **New 3DS mode**, changed from here for the game's next start.
 
 ## Local play
 
@@ -91,6 +102,8 @@ first one is the player's. A console with no Mii of its own lends its stock ones
 
 When the game looks for an amiibo, the NFC reader opens by itself: hold the figure to the right Joy-Con's stick or the
 center of the Pro Controller. Without a reader the game simply sees no figure.
+
+![amiibo](images/amiibo.png)
 
 A figure that has never been given an owner and a nickname: when the game asks for that, the console's own amiibo settings
 open. Set it up there, then hold the figure to the reader again in the game.

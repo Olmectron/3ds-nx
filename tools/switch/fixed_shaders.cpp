@@ -10,6 +10,7 @@
 #include <string>
 
 #include "gpu/pica.h"
+#include "banner_dk_text.h"
 #include "shader_text.h"
 #include "shadergen.h"
 
@@ -111,5 +112,9 @@ int main(int argc, char **argv) {
     bad += put(dir, false, shader_text::zdepth_fs, "dkgl: depth into a depth image");
     bad += put(dir, false, shader_text::zstencil_bytes_fs, "dkgl: a stencil bit, from bytes");
     bad += put(dir, false, shader_text::zstencil_fs, "dkgl: a stencil bit, from a stencil image");
+    bad += put(dir, true, banner_text::canvas_vs, "the start screen: its picture, vertex");
+    bad += put(dir, false, banner_text::canvas_fs, "the start screen: its picture");
+    bad += put(dir, true, banner_text::model_vs, "the start screen: the banner, vertex");
+    bad += put(dir, false, banner_text::model_fs, "the start screen: the banner's materials");
     return bad ? 1 : 0;
 }

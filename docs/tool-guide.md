@@ -8,7 +8,8 @@ Open it with **`3ds-nx.bat`**. The sections are on the left; the bottom bar alwa
 ![Home](images/en-home.png)
 
 The list shows what is ready and what is missing: Python, devkitPro (devkitA64), libnx and switch-tools, switch-mesa
-(OpenGL), deko3d, and the optional items (hacBrewPack and `prod.keys` for the NSP forwarder, your 3DS keys for encrypted
+(OpenGL), deko3d and uam (they come with 3ds-nx as sources), a C++ compiler for this PC (g++, which makes the deko3d
+shaders; **Install the Switch packages** adds it to devkitPro's shell), and the optional items (hacBrewPack and `prod.keys` for the NSP forwarder, your 3DS keys for encrypted
 dumps). Optional items are only needed for what their row says. Use the button on a row to fix it, then
 **Check again**.
 

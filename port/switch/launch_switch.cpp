@@ -27,6 +27,8 @@
 #include "rt.h"
 
 #include "banner3d.h"
+#define NX_BANNER_DK_WEAK  // (the GPU's drawing of this screen is only in a build with the deko3d renderer: null elsewhere)
+#include "banner_dk.h"
 #include "launch_switch.h"
 #include "layouts_switch.h"
 
@@ -117,6 +119,44 @@ struct Canvas {
                          ((d >> 16 & 0xff) * (255 - a) + cb * a) / 255 << 16;
             }
         }
+    }
+    // a line with round ends, its edge smoothed (a button's letter: the font's own, enlarged, is too coarse inside a disc)
+    void stroke(float x0, float y0, float x1, float y1, float width, u32 c) {
+        const float half = width / 2, dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;
+        const u32 cr = c & 0xff, cg = c >> 8 & 0xff, cb = c >> 16 & 0xff;
+        for (int j = std::max(clip_top, (int)(std::min(y0, y1) - half - 1)); j <= std::min(clip_bottom - 1, (int)(std::max(y0, y1) + half + 1)); j++)
+            for (int i = std::max(0, (int)(std::min(x0, x1) - half - 1)); i <= std::min(1279, (int)(std::max(x0, x1) + half + 1)); i++) {
+                const float qx = i + 0.5f - x0, qy = j + 0.5f - y0;
+                const float t = len2 > 0 ? std::clamp((qx * dx + qy * dy) / len2, 0.0f, 1.0f) : 0.0f;
+                const float ex = qx - t * dx, ey = qy - t * dy;
+                const float cover = std::clamp(half + 0.5f - std::sqrt(ex * ex + ey * ey), 0.0f, 1.0f);
+                if (cover <= 0) continue;
+                const u32 a = (u32)(cover * 255), d = px[(size_t)j * stride + i];
+                px[(size_t)j * stride + i] = 0xff000000u | ((d & 0xff) * (255 - a) + cr * a) / 255 | ((d >> 8 & 0xff) * (255 - a) + cg * a) / 255 << 8 |
+                                             ((d >> 16 & 0xff) * (255 - a) + cb * a) / 255 << 16;
+            }
+    }
+    // a filled triangle, its edge smoothed (nine samples a pixel)
+    void tri(float ax, float ay, float bx, float by, float cx, float cy, u32 c) {
+        const u32 cr = c & 0xff, cg = c >> 8 & 0xff, cb = c >> 16 & 0xff;
+        const float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (area == 0) return;
+        const int x0 = std::max(0, (int)std::min({ax, bx, cx})), x1 = std::min(1279, (int)std::max({ax, bx, cx}) + 1);
+        const int y0 = std::max(clip_top, (int)std::min({ay, by, cy})), y1 = std::min(clip_bottom - 1, (int)std::max({ay, by, cy}) + 1);
+        for (int j = y0; j <= y1; j++)
+            for (int i = x0; i <= x1; i++) {
+                int in = 0;
+                for (int k = 0; k < 9; k++) {
+                    const float qx = i + (k % 3 + 0.5f) / 3, qy = j + (k / 3 + 0.5f) / 3;
+                    const float e0 = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax), e1 = (cx - bx) * (qy - by) - (cy - by) * (qx - bx),
+                                e2 = (ax - cx) * (qy - cy) - (ay - cy) * (qx - cx);
+                    in += area > 0 ? (e0 >= 0 && e1 >= 0 && e2 >= 0) : (e0 <= 0 && e1 <= 0 && e2 <= 0);
+                }
+                if (!in) continue;
+                const u32 a = (u32)in * 255 / 9, d = px[(size_t)j * stride + i];
+                px[(size_t)j * stride + i] = 0xff000000u | ((d & 0xff) * (255 - a) + cr * a) / 255 | ((d >> 8 & 0xff) * (255 - a) + cg * a) / 255 << 8 |
+                                             ((d >> 16 & 0xff) * (255 - a) + cb * a) / 255 << 16;
+            }
     }
     int text(int x, int y, const char *s, u32 c, int scale = 1) {
         for (; *s; s++, x += 16 * scale) {
@@ -228,6 +268,7 @@ Saved read_saved(const char *game, Options &o) {
                 else if (!strcmp(key, "save_slot")) { if (v >= 1 && v <= 9) o.save_slot = v; }
                 else if (!strcmp(key, "local_play")) { if (v >= 0 && v <= 2) o.local_play = v; }
                 else if (!strcmp(key, "one_eye")) o.one_eye = v != 0;
+                else if (!strcmp(key, "new_3ds")) o.new_3ds = v != 0;
                 else if (!strcmp(key, "start_view")) { if (v == 0 || v == 1) o.start_view = v; }
                 // (depth_clamp and far_margin, tests once: dropped)
             }
@@ -265,6 +306,8 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
                    "# from the game's next start\nlocal_play = %d\n", o.local_play);
         fprintf(f, "# advanced: 1 draws the top screen once a frame in a game that draws it for both eyes (faster; the picture is the same)\n"
                    "one_eye = %d\n", o.one_eye);
+        fprintf(f, "# advanced: 1 tells the game the console is a New 3DS (for a game that reads the second stick only there);\n"
+                   "# from the game's next start\nnew_3ds = %d\n", o.new_3ds);
         fprintf(f, "# advanced: what the screen before the game shows, 0 the game's 3D banner, 1 the game's icon\nstart_view = %d\n", o.start_view);
         if (o.language_known)
             fprintf(f, "# the game's language: -1 the console's; 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese\n"
@@ -272,7 +315,7 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
         fclose(f);
     }
 }
-enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_VIEW, R_SHOW, R_START, R_COUNT };
+enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_NEW3DS, R_VIEW, R_SHOW, R_COUNT };
 const char *k_languages[] = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)",
                              "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
 // what the game is told with no choice of the player's (services/languages.h's pick_language): the console's, if the game has it;
@@ -322,6 +365,9 @@ std::vector<u32> smdh_icon(const std::vector<u8> &smdh) {
 }
 
 struct Front {
+    // The GPU draws the screen (banner_dk.cpp): no thread here draws the banner, this one only places and lights its vertices, and
+    // the screen's own picture is sent again only when it changes (still_drawn: it is as the GPU has it).
+    bool gpu = false, still_drawn = false;
     std::vector<u32> bg;  // the background, drawn once
     std::shared_ptr<banner3d::Model> model;
     std::vector<u32> icon;  // 48x48; empty: the game has none
@@ -384,7 +430,7 @@ struct Front {
         hidGetSixAxisSensorHandles(&six[2], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
         for (auto &h : six) hidStartSixAxisSensor(h);
         t0 = last = armGetSystemTick();
-        if (model) start_threads();
+        if (model && !gpu) start_threads();
         start_sound();
     }
     // The jingle, once: the whole of it handed to the console's audio output at its own rate
@@ -682,32 +728,102 @@ struct Front {
             }
         }
     }
-    // a button: a pill with the console button's letter in a disc, then what it does
-    static void button(Canvas &c, int x, int y, int w, const char *key, const char *label, bool primary) {
-        const int h = 72;
-        c.glass(x + 2, y + 5, w, h, h / 2, 0xff404040u, 40);
-        if (!primary) c.round_rect(x - 2, y - 2, w + 4, h + 4, h / 2 + 2, F_EDGE);
-        c.round_rect(x, y, w, h, h / 2, primary ? F_BLUE : F_WHITE);
-        c.round_rect(x + 12, y + 12, 48, 48, 24, primary ? F_WHITE : F_TEXT);
-        c.text(x + 12 + 8, y + 12 + 8, key, primary ? F_BLUE : F_WHITE, 2);
-        c.text(x + 76 + (w - 76 - 24 - text_w(label, 2)) / 2, y + 20, label, primary ? F_WHITE : F_TEXT, 2);
+    // The buttons: a bar along the bottom, as a 3DS's HOME Menu has under its icons. Back on the left, small; then Settings, and Start
+    // on the right in blue, each with an icon, its name, and in a small disc the pad's button that does the same. They take a touch too.
+    static constexpr int k_bar_y = 628, k_back_w = 150, k_mid = (1280 + k_back_w) / 2;
+    enum { B_NONE = -1, B_BACK, B_OPTIONS, B_START };
+    int pressed = B_NONE;  // the one under a finger
+    static int button_at(int x, int y) {
+        if (y < k_bar_y || y >= 720 || x < 0 || x >= 1280) return B_NONE;
+        return x < k_back_w ? B_BACK : x < k_mid ? B_OPTIONS : B_START;
     }
-    void draw(Canvas &c, const std::string &title, bool icon_view) {
+    // the pad's button for it, small, in a disc: its letter drawn as strokes in the disc's middle (the font's own is too large for it)
+    static void badge(Canvas &c, int x, int y, const char *key, u32 disc, u32 ink) {
+        c.round_rect(x, y, 26, 26, 13, disc);
+        const float cx = x + 13.0f, cy = y + 13.0f, w = 2.2f;
+        switch (key[0]) {
+        case 'A':
+            c.stroke(cx, cy - 6, cx - 4.6f, cy + 6, w, ink), c.stroke(cx, cy - 6, cx + 4.6f, cy + 6, w, ink);
+            c.stroke(cx - 2.7f, cy + 2, cx + 2.7f, cy + 2, w, ink);
+            break;
+        case 'Y':
+            c.stroke(cx - 4.6f, cy - 6, cx, cy + 0.5f, w, ink), c.stroke(cx + 4.6f, cy - 6, cx, cy + 0.5f, w, ink);
+            c.stroke(cx, cy + 0.5f, cx, cy + 6, w, ink);
+            break;
+        case 'B':
+            c.stroke(cx - 3.6f, cy - 6, cx - 3.6f, cy + 6, w, ink);
+            c.stroke(cx - 3.6f, cy - 6, cx + 1, cy - 6, w, ink), c.stroke(cx + 1, cy - 6, cx + 3.4f, cy - 3.1f, w, ink);
+            c.stroke(cx + 3.4f, cy - 3.1f, cx + 1, cy - 0.2f, w, ink), c.stroke(cx - 3.6f, cy - 0.2f, cx + 1.4f, cy - 0.2f, w, ink);
+            c.stroke(cx + 1.4f, cy - 0.2f, cx + 4, cy + 2.9f, w, ink), c.stroke(cx + 4, cy + 2.9f, cx + 1.4f, cy + 6, w, ink);
+            c.stroke(cx - 3.6f, cy + 6, cx + 1.4f, cy + 6, w, ink);
+            break;
+        }
+    }
+    void bar(Canvas &c) const {
+        constexpr u32 k_bed = 0xffd2cecau, k_plate = 0xfff6f4f2u, k_plate_down = 0xffdedad6u, k_shade = 0xffb4b0acu, k_blue_down = 0xffc47420u,
+                      k_blue_shade = 0xffa86018u;
+        c.rect(0, k_bar_y, 1280, 720 - k_bar_y, k_bed);
+        c.rect(0, k_bar_y, 1280, 2, k_shade);
+        const int y = k_bar_y + 10, h = 720 - k_bar_y - 20, cy = y + h / 2;
+        auto plate = [&](int x, int w, int which, bool blue) {
+            const bool down = pressed == which;
+            c.round_rect(x, y + 3, w, h, 16, blue ? k_blue_shade : k_shade);  // its lower edge
+            c.round_rect(x, y + (down ? 2 : 0), w, h, 16, blue ? (down ? k_blue_down : F_BLUE) : (down ? k_plate_down : k_plate));
+            return down ? 2 : 0;
+        };
+        {  // back: an arrow to the left
+            const int d = plate(8, k_back_w - 14, B_BACK, false);
+            c.tri(62, cy + d, 86, cy - 14 + d, 86, cy + 14 + d, F_TEXT);
+            badge(c, 8 + k_back_w - 14 - 8 - 26, y + 7 + d, "B", F_TEXT, F_WHITE);
+        }
+        auto wide = [&](int x, int w, int which, bool blue, const char *label, const char *key) {
+            const int d = plate(x, w, which, blue);
+            const u32 ink = blue ? F_WHITE : F_TEXT;
+            const int total = 34 + 16 + text_w(label, 2), ix = x + (w - total) / 2, iy = cy + d;
+            if (which == B_START) {  // a triangle pointing right: go
+                c.tri(ix + 4, iy - 16, ix + 4, iy + 16, ix + 32, iy, ink);
+            } else {  // three sliders
+                static const int k_knob[3] = {9, 23, 14};
+                for (int k = 0; k < 3; k++) {
+                    const float ly = iy - 11.0f + k * 11.0f;
+                    c.stroke(ix + 1.0f, ly, ix + 33.0f, ly, 3.0f, ink);
+                    c.round_rect(ix + k_knob[k] - 6, (int)ly - 6, 12, 12, 6, ink);
+                    c.round_rect(ix + k_knob[k] - 3, (int)ly - 3, 6, 6, 3, blue ? F_BLUE : k_plate);
+                }
+            }
+            c.text(ix + 34 + 16, iy - 16, label, ink, 2);
+            badge(c, x + w - 10 - 26, y + 7 + d, key, blue ? F_WHITE : F_TEXT, blue ? F_BLUE : F_WHITE);  // in its top right corner
+        };
+        wide(k_back_w, k_mid - k_back_w - 6, B_OPTIONS, false, "Settings", "Y");
+        wide(k_mid, 1280 - k_mid - 8, B_START, true, "Start", "A");
+    }
+    // true: c was drawn anew. false (only with the GPU): it is as it was, and only the banner's vertices (verts) are new
+    bool draw(Canvas &c, const std::string &title, bool icon_view) {
         const u64 now = armGetSystemTick();
         const float t = seconds();
         move(std::min(0.1f, (float)(armTicksToNs(now - last) / 1000) / 1e6f));
         last = now;
+        const bool gpu_banner = gpu && model && !icon_view;
+        if (gpu_banner) {
+            const u64 began = armGetSystemTick();
+            const float sway = model->Animated() ? 0.0f : 0.38f * std::sin(t * 0.9f);
+            banner3d::Render(*model, t, yaw + sway, pitch, nullptr, k_bw, k_bh, 0xffe6e4e4u, 1, 0, &verts);
+            vertex_ticks += armGetSystemTick() - began;
+            frames_drawn++;
+            if (still_drawn) return false;
+        }
+        still_drawn = gpu_banner;
         for (int y = 0; y < 720; y++) memcpy(c.px + (size_t)y * c.stride, bg.data() + (size_t)y * 1280, 1280 * 4);
         const std::string name = plain_name(title, (1280 - 96) / 32);
         c.text((1280 - text_w(name, 2)) / 2, 30, name.c_str(), F_TEXT, 2);
         // (the corner's label only where a long name leaves it room)
         if ((1280 + text_w(name, 2)) / 2 + 24 < 1280 - 56 - text_w("3ds-nx")) c.text(1280 - 56 - text_w("3ds-nx"), 38, "3ds-nx", F_DIM);
-        wanted.store(model && !icon_view);
-        if (model && !icon_view) draw_banner(c, k_bx, k_by, t);
+        wanted.store(model && !icon_view && !gpu);
+        if (gpu_banner) {
+        } else if (model && !icon_view) draw_banner(c, k_bx, k_by, t);
         else draw_icon(c, t);
-        button(c, 640 - 24 - 340, 592, 340, "A", "Start", true);
-        button(c, 640 + 24, 592, 340, "Y", "Options", false);
-        c.text(56, 720 - 32, "B leave", F_DIM);
+        bar(c);
+        return true;
     }
 };
 }  // namespace
@@ -763,149 +879,323 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
     const std::string whole_title = title;  // (the banner's screen has room for more of it, and cuts it itself)
     if (title.size() > 34) title = title.substr(0, 33) + "~";
 
+    // The screen: the GPU's where this build has it (banner_dk.cpp: the banner at the display's sixty frames a second), the display's
+    // plain framebuffer otherwise, everything drawn by this program. A start that ended while the GPU's screen was being set up leaves
+    // its mark on the card, and the next ones use the plain one.
+    static const char *const k_trying = "sdmc:/3ds-nx/launch/start-screen-gpu.trying";
     Framebuffer fb;
-    if (R_FAILED(framebufferCreate(&fb, nwindowGetDefault(), 1280, 720, PIXEL_FORMAT_RGBA_8888, 2))) return Result::Start;
-    framebufferMakeLinear(&fb);
-    int sel = R_START;
-    const int first = choices > 1 ? R_RENDERER : R_SLOT;  // (a renderer row with nothing to choose only says which one this is)
-    const int x = 160, w = 960, row_h = 44, gap = 6, top = 104, line_h = 22;  // (all of it fits at start: the list scrolls only if it must)
-    const int view_top = 96, view_bottom = 720 - 56;  // the rows and the start button scroll between the app bar and the help line
-    int scroll = 0;
-    std::vector<std::string> about[k_count];
-    size_t most_lines = 1;
-    for (int i = 0; i < k_count; i++) about[i] = wrap(k_renderers[i].description, w - 56), most_lines = std::max(most_lines, about[i].size());
-    const int extra = 6 + line_h * (int)most_lines;  // the renderer card's room for its description, the same for every renderer
+    bool gpu = false;
+    u32 gpu_frames = 0;
+    std::vector<u32> gpu_canvas;
+    if (nx_banner_dk_open) {
+        if (FILE *f = fopen(k_trying, "rb")) {
+            fclose(f);
+            LOG("[launch] the start screen's GPU drawing did not get through its first frames the last time (%s is there): drawn in software\n", k_trying);
+        } else {
+            mkdir("sdmc:/3ds-nx", 0777);
+            mkdir("sdmc:/3ds-nx/launch", 0777);
+            if (FILE *m = fopen(k_trying, "wb")) fclose(m);
+            gpu = nx_banner_dk_open(nwindowGetDefault());
+            if (!gpu) remove(k_trying);
+        }
+    }
+    auto plain_screen = [&] {
+        if (R_FAILED(framebufferCreate(&fb, nwindowGetDefault(), 1280, 720, PIXEL_FORMAT_RGBA_8888, 2))) return false;
+        framebufferMakeLinear(&fb);
+        return true;
+    };
+    if (gpu) gpu_canvas.assign(1280 * 720, 0xff000000u);
+    else if (!plain_screen()) return Result::Start;
+    // The options, laid out as a console's settings are: the sections down the left with the start button under them, the chosen
+    // section's rows on the right, a few lines about the chosen row under those, and what the buttons do along the bottom.
+    constexpr u32 S_BG = 0xff2d2d2du, S_LINE = 0xff5a5a5au, S_TEXT = 0xffffffffu, S_DIM = 0xffa8a8a8u, S_HI = 0xffc5ff00u /* (0, 255, 197) */,
+                  S_ROW = 0xff3c3c3cu, S_VALUE = 0xffe3c300u /* (0, 195, 227) */, S_INK = 0xff1a1412u;
+    struct Section {
+        const char *name;
+        std::vector<int> rows;
+    };
+    const std::vector<Section> sections = {
+        {"General", {R_SLOT, R_LANGUAGE, R_FPS}},
+        {"Graphics", {R_RENDERER, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT}},
+        {"Controls", {R_NEW3DS}},
+        {"Start screen", {R_VIEW, R_SHOW}},
+    };
+    const int n_sections = (int)sections.size();
+    int section = 0, item = 0;  // section == n_sections: the start button
+    const int side_x = 48, side_w = 330, row_h = 56, pitch = 68, top = 124, px = 450, pw = 774, start_y = 672 - 24 - 64;
+    bool in_rows = false;       // the rows on the right have the cursor (else the sections)
+    static const char *k_label[R_COUNT] = {"Renderer", "Save slot", "Resolution (handheld)", "Resolution (docked)", "Screen layout", "Show FPS",
+                                          "Game language", "New 3DS mode", "This screen shows", "Show this screen"};
+    auto change = [&](int row, int step) {
+        switch (row) {
+        case R_RENDERER:
+            if (choices > 1) do saved.renderer = (saved.renderer + step + k_count) % k_count;
+                while (!there[saved.renderer]);
+            break;
+        case R_RES_HANDHELD: o.res_handheld = (o.res_handheld + step + 4) % 5 + 1; break;
+        case R_RES_DOCKED: o.res_docked = (o.res_docked + step + 4) % 5 + 1; break;
+        case R_LAYOUT: o.layout = (o.layout + step + layouts::count()) % layouts::count(); break;
+        case R_FPS: o.show_fps = !o.show_fps; break;
+        case R_SLOT: o.save_slot = (o.save_slot - 1 + step + 9) % 9 + 1; break;
+        case R_LANGUAGE: {  // the console's, then each the game has, in turn (the game is told it as it starts: at once)
+            int l = o.language_known ? o.language : -1;
+            for (int k = 0; k < 13; k++) {
+                l += step;
+                if (l < -1) l = 11;
+                if (l > 11) l = -1;
+                if (l == -1 || (o.languages >> l & 1)) break;
+            }
+            o.language = l, o.language_known = true;
+            break;
+        }
+        case R_NEW3DS: o.new_3ds = !o.new_3ds; break;  // (the game is told as it starts: at once)
+        case R_VIEW: o.start_view = !o.start_view; break;
+        case R_SHOW: saved.show = !saved.show; break;
+        }
+    };
+    auto value = [&](int row, char *v, size_t size, u32 &colour) {
+        colour = S_VALUE;
+        switch (row) {
+        case R_RENDERER:
+            snprintf(v, size, choices > 1 ? "< %s >" : "%s", k_renderers[saved.renderer].label);
+            colour = k_renderers[saved.renderer].colour;
+            break;
+        case R_RES_HANDHELD: snprintf(v, size, "< %dx  %dx%d >", o.res_handheld, 400 * o.res_handheld, 240 * o.res_handheld); break;
+        case R_RES_DOCKED: snprintf(v, size, "< %dx  %dx%d >", o.res_docked, 400 * o.res_docked, 240 * o.res_docked); break;
+        case R_LAYOUT: snprintf(v, size, "< %s >", layouts::at(o.layout).name.c_str()); break;
+        case R_FPS: snprintf(v, size, "%s", o.show_fps ? "On" : "Off"); break;
+        case R_SLOT:
+            snprintf(v, size, "< %d >", o.save_slot);
+            if (o.slots_used >> o.save_slot & 1) colour = C_GREEN;
+            break;
+        case R_LANGUAGE:
+            if (o.language_known && o.language >= 0) snprintf(v, size, "< %s >", k_languages[o.language]);
+            else if (o.language_known) snprintf(v, size, "< Console's (%s) >", k_languages[console_pick(o)]);
+            else snprintf(v, size, "< As the game last had it >");
+            break;
+        case R_NEW3DS:
+            snprintf(v, size, "%s", o.new_3ds ? "On" : "Off");
+            if (o.new_3ds) colour = C_ACCENT;
+            break;
+        case R_VIEW: snprintf(v, size, "< %s >", o.start_view ? "The game's icon" : "The 3D banner"); break;
+        case R_SHOW: snprintf(v, size, "%s", saved.show ? "Yes" : "No"); break;
+        }
+    };
+    auto about = [&](int row) -> std::string {
+        switch (row) {
+        case R_RENDERER: return k_renderers[saved.renderer].description;
+        case R_RES_HANDHELD: return "How many times the 3DS's 400x240 the game is drawn at with the console in your hands.";
+        case R_RES_DOCKED: return "How many times the 3DS's 400x240 the game is drawn at with the console in its dock.";
+        case R_LAYOUT: return "Where the 3DS's two screens go on this one. More layouts, and which of them R3 goes through, are in the game's menu "
+                              "(+ and -).";
+        case R_FPS: return "The frame rate, in a corner while the game plays.";
+        case R_SLOT:
+            return std::string("Nine saves of the game, each on its own. Slot ") + (char)('0' + o.save_slot) +
+                   (o.slots_used >> o.save_slot & 1 ? " has a save." : " is empty: the game starts new on it.");
+        case R_LANGUAGE: return "The language the game is told the console is set to.";
+        case R_NEW3DS:
+            return "The game is told the console is a New 3DS. Turn it on only for a game that needs the second stick or the ZL and ZR "
+                   "buttons and does not take them without it. A game may turn other New 3DS extras on too, which can change how it "
+                   "looks or runs: leave it off everywhere else.";
+        case R_VIEW: return "What the screen before the game shows: the game's 3D banner, moving, or its icon.";
+        case R_SHOW: return "No: the game starts at once. Hold B while it starts to see this screen again.";
+        }
+        return "";
+    };
     Result out = Result::Start;
     bool done = false;
     bool front_view = true;  // the banner and its two buttons; false: the options
     Front front;
+    front.gpu = gpu;
     front.load(game_dir);
+    // the GPU's screen given up (it refused something): the plain one from here on
+    auto give_up_gpu = [&] {
+        nx_banner_dk_close();
+        remove(k_trying);
+        gpu = front.gpu = false, front.still_drawn = false;
+        if (!plain_screen()) return false;
+        if (front.model) front.start_threads();
+        return true;
+    };
+    if (gpu && front.model && !nx_banner_dk_model(front.model.get()) && !give_up_gpu()) return Result::Start;
+    // a frame: what to draw on, then that shown (anew: the picture changed; banner: the model's vertices, drawn over it by the GPU)
+    auto begin = [&]() -> Canvas {
+        if (gpu) return Canvas{gpu_canvas.data(), 1280};
+        u32 stride;
+        u32 *px = (u32 *)framebufferBegin(&fb, &stride);
+        return Canvas{px, stride / 4};
+    };
+    auto end = [&](bool anew, const banner3d::Frame *banner) {
+        if (!gpu) {
+            framebufferEnd(&fb);
+            return;
+        }
+        if (nx_banner_dk_frame(anew ? gpu_canvas.data() : nullptr, banner, Front::k_bx, Front::k_by, Front::k_bw, Front::k_bh)) {
+            if (++gpu_frames == 30) remove(k_trying);
+        } else if (!give_up_gpu()) {
+            done = true;
+        }
+    };
+    hidInitializeTouchScreen();
+    bool touching = false;
+    int touch_began = Front::B_NONE, touch_last = Front::B_NONE;
     while (!done && appletMainLoop()) {
         padUpdate(&pad);
-        const u64 down = padGetButtonsDown(&pad);
+        u64 down = padGetButtonsDown(&pad);
         if (front_view) {
+            HidTouchScreenState ts{};
+            const bool now = hidGetTouchScreenStates(&ts, 1) && ts.count > 0;
+            int fired = Front::B_NONE;
+            if (now) {
+                touch_last = Front::button_at((int)ts.touches[0].x, (int)ts.touches[0].y);
+                if (!touching) touch_began = touch_last;
+            } else if (touching) {
+                if (touch_began == touch_last) fired = touch_began;
+                touch_began = touch_last = Front::B_NONE;
+            }
+            touching = now;
+            const int under = now && touch_began == touch_last ? touch_began : Front::B_NONE;
+            if (under != front.pressed) front.pressed = under, front.still_drawn = false;
+            if (fired == Front::B_START) down |= HidNpadButton_A;
+            if (fired == Front::B_OPTIONS) down |= HidNpadButton_Y;
+            if (fired == Front::B_BACK) down |= HidNpadButton_B;
             if (down & (HidNpadButton_A | HidNpadButton_Plus)) done = true;
-            if (down & HidNpadButton_Y) front_view = false, front.wanted.store(false);
+            if (down & HidNpadButton_Y) front_view = false, front.wanted.store(false), front.still_drawn = false;
             if (down & HidNpadButton_B) {  // leave without starting
                 out = Result::Quit;
                 break;
             }
-            u32 stride;
-            Canvas c{(u32 *)framebufferBegin(&fb, &stride), stride / 4};
-            front.draw(c, whole_title, o.start_view != 0);
-            framebufferEnd(&fb);
+            Canvas c = begin();
+            const bool icon_view = o.start_view != 0;
+            const bool anew = front.draw(c, whole_title, icon_view);
+            end(anew, gpu && front.model && !icon_view ? &front.verts : nullptr);
             continue;
         }
-        const int step = down & (HidNpadButton_Left | HidNpadButton_StickLLeft) ? -1
-                         : down & (HidNpadButton_Right | HidNpadButton_StickLRight | HidNpadButton_A) ? 1 : 0;
-        if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) sel = sel == first ? R_START : sel - 1;
-        if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) sel = sel == R_START ? first : sel + 1;
-        if (step) switch (sel) {
-            case R_RENDERER:
-                if (choices > 1) do saved.renderer = (saved.renderer + step + k_count) % k_count;
-                    while (!there[saved.renderer]);
-                break;
-            case R_RES_HANDHELD: o.res_handheld = (o.res_handheld + step + 4) % 5 + 1; break;
-            case R_RES_DOCKED: o.res_docked = (o.res_docked + step + 4) % 5 + 1; break;
-            case R_LAYOUT: o.layout = (o.layout + step + layouts::count()) % layouts::count(); break;
-            case R_FPS: o.show_fps = !o.show_fps; break;
-            case R_SLOT: o.save_slot = (o.save_slot - 1 + step + 9) % 9 + 1; break;
-            case R_LANGUAGE: {  // the console's, then each the game has, in turn (the game is told it as it starts: at once)
-                int l = o.language_known ? o.language : -1;
-                for (int k = 0; k < 13; k++) {
-                    l += step;
-                    if (l < -1) l = 11;
-                    if (l > 11) l = -1;
-                    if (l == -1 || (o.languages >> l & 1)) break;
+        const bool up = down & (HidNpadButton_Up | HidNpadButton_StickLUp), dn = down & (HidNpadButton_Down | HidNpadButton_StickLDown);
+        const bool left = down & (HidNpadButton_Left | HidNpadButton_StickLLeft), right = down & (HidNpadButton_Right | HidNpadButton_StickLRight);
+        bool back = (down & HidNpadButton_Y) != 0;  // to the banner
+        {  // a touch: a section, a row (on its value: the one before or the one after, by the half touched), the start button, Back
+            HidTouchScreenState ts{};
+            const bool now = hidGetTouchScreenStates(&ts, 1) && ts.count > 0;
+            const bool tap = now && !touching;
+            touching = now;
+            const int tx = tap ? (int)ts.touches[0].x : -1, ty = tap ? (int)ts.touches[0].y : -1;
+            if (tap && ty >= 672 && tx < 260) {
+                down |= HidNpadButton_B;
+            } else if (tap && tx >= side_x && tx < side_x + side_w) {
+                if (ty >= start_y && ty < start_y + 64) done = true;
+                for (int i = 0; i < n_sections; i++)
+                    if (ty >= top + i * pitch - 6 && ty < top + i * pitch + row_h + 6) section = i, item = 0, in_rows = false;
+            } else if (tap && section < n_sections && tx >= px && tx < px + pw) {
+                const std::vector<int> &rows = sections[section].rows;
+                for (int k = 0; k < (int)rows.size(); k++) {
+                    if (ty < top + k * pitch - 6 || ty >= top + k * pitch + row_h + 6) continue;
+                    in_rows = true, item = k;
+                    char v[64];
+                    u32 colour;
+                    value(rows[k], v, sizeof v, colour);
+                    const int vw = text_w(v), vx = px + pw - 20 - vw;
+                    if (tx >= vx - 24) change(rows[k], tx < vx + vw / 2 ? -1 : 1);
                 }
-                o.language = l, o.language_known = true;
-                break;
             }
-            case R_VIEW: o.start_view = !o.start_view; break;
-            case R_SHOW: saved.show = !saved.show; break;
-            case R_START: if (down & HidNpadButton_A) done = true; break;
-            }
+        }
         if (down & HidNpadButton_Plus) done = true;
-        if (down & (HidNpadButton_B | HidNpadButton_Y)) {  // back to the banner
-            front_view = true;
+        if (!in_rows) {
+            if (up) section = (section + n_sections) % (n_sections + 1), item = 0;
+            if (dn) section = (section + 1) % (n_sections + 1), item = 0;
+            if (section == n_sections) {
+                if (down & HidNpadButton_A) done = true;
+            } else if ((down & HidNpadButton_A) || right) {
+                in_rows = true, item = 0;
+            }
+            if (down & HidNpadButton_B) back = true;
+        } else {
+            const std::vector<int> &rows = sections[section].rows;
+            const int n = (int)rows.size();
+            if (up) item = (item + n - 1) % n;
+            if (dn) item = (item + 1) % n;
+            if (left) change(rows[item], -1);
+            if (right || (down & HidNpadButton_A)) change(rows[item], 1);
+            if (down & HidNpadButton_B) in_rows = false;
+        }
+        if (back) {  // (the banner's screen is drawn anew: what is on the canvas is this one)
+            front_view = true, front.still_drawn = false;
             continue;
         }
 
-        // the selected row (or the start button) kept in view
+        Canvas c = begin();
+        // the cursor's frame around a box: a ring in the highlight colour
+        auto ring = [&](int bx, int by, int bw, int bh) {
+            c.round_rect(bx - 5, by - 5, bw + 10, bh + 10, 10, S_HI);
+            c.round_rect(bx - 2, by - 2, bw + 4, bh + 4, 7, S_BG);
+        };
+        c.rect(0, 0, 1280, 720, S_BG);
+        c.text(72, 30, title.c_str(), S_TEXT, 2);
+        if (72 + text_w(title, 2) + 24 < 1280 - 72 - text_w("3ds-nx")) c.text(1280 - 72 - text_w("3ds-nx"), 38, "3ds-nx", S_DIM);  // (where a long name leaves room)
+        c.rect(40, 88, 1200, 1, S_LINE);
+        // the sections, and the start button under them
+        for (int i = 0; i < n_sections; i++) {
+            const int y = top + i * pitch;
+            const bool here = i == section;
+            if (here && !in_rows) ring(side_x, y, side_w, row_h);
+            if (here) c.rect(side_x + 10, y + 12, 4, row_h - 24, S_HI);
+            c.text(side_x + 28, y + 20, sections[i].name, here ? S_HI : S_TEXT);
+        }
         {
-            const int sy = sel == R_START ? top + R_START * (row_h + gap) + extra + 16 : top + sel * (row_h + gap) + (sel > R_RENDERER ? extra : 0);
-            const int sh = sel == R_START ? 56 : row_h + (sel == R_RENDERER ? extra : 0);
-            if (sy - scroll < view_top + 8) scroll = std::max(0, sy - view_top - 8);
-            if (sy + sh - scroll > view_bottom - 8) scroll = sy + sh - (view_bottom - 8);
+            const int y = start_y;
+            const bool here = section == n_sections;
+            c.round_rect(side_x, y, side_w, 64, 32, here ? S_HI : S_ROW);
+            const char *start = "Start the game";
+            c.text(side_x + (side_w - text_w(start)) / 2, y + 24, start, here ? S_INK : S_TEXT);
         }
-        u32 stride;
-        Canvas c{(u32 *)framebufferBegin(&fb, &stride), stride / 4};
-        c.rect(0, 0, 1280, 720, C_BG);
-        // the app bar
-        c.rect(0, 0, 1280, 88, C_BAR);
-        c.text(56, 28, title.c_str(), C_TEXT, 2);
-        c.text(1280 - 56 - text_w("3ds-nx"), 36, "3ds-nx", C_DIM);
-        // the rows, a card each
-        static const char *k_label[R_COUNT] = {"Renderer", "Save slot", "Resolution (handheld)", "Resolution (docked)", "Screen layout", "Show FPS",
-                                              "Game language", "The start screen shows", "Show the start screen", ""};
-        c.clip_top = view_top, c.clip_bottom = view_bottom;
-        for (int r = 0; r < R_START; r++) {
-            const int y = top + r * (row_h + gap) + (r > R_RENDERER ? extra : 0) - scroll;
-            c.round_rect(x, y, w, row_h + (r == R_RENDERER ? extra : 0), 12, r == sel ? C_CARD_HI : C_CARD);
-            if (r == sel) c.round_rect(x, y + 10, 6, row_h - 20 + (r == R_RENDERER ? extra : 0), 3, C_PRIMARY);
-            c.text(x + 28, y + 14, k_label[r], r == sel ? C_TEXT : C_DIM);
-            char v[64];
-            u32 vc = C_TEXT;
-            switch (r) {
-            case R_RENDERER: {
-                const Renderer &rr = k_renderers[saved.renderer];
-                snprintf(v, sizeof v, choices > 1 ? "< %s >" : "%s", rr.label);
-                vc = rr.colour;
-                int ly = y + 42;
-                for (const std::string &l : about[saved.renderer]) c.text(x + 28, ly, l.c_str(), C_DIM), ly += line_h;
-                break;
+        c.rect(410, 108, 1, 672 - 24 - 108, S_LINE);
+        // the chosen section's rows
+        if (section < n_sections) {
+            const std::vector<int> &rows = sections[section].rows;
+            for (int k = 0; k < (int)rows.size(); k++) {
+                const int r = rows[k], y = top + k * pitch;
+                const bool here = in_rows && k == item;
+                c.rect(px, y + row_h + 6, pw, 1, S_LINE);
+                if (here) ring(px, y, pw, row_h);
+                c.text(px + 20, y + 20, k_label[r], S_TEXT);
+                if (r == R_SLOT)  // the nine slots, a box each: filled where there is a save, ringed where this one is
+                    for (int i = 1; i <= 9; i++) {
+                        const int bx = px + 200 + (i - 1) * 36, by = y + 14;
+                        const bool used = o.slots_used >> i & 1;
+                        if (i == o.save_slot) c.round_rect(bx - 3, by - 3, 34, 34, 8, S_HI);
+                        c.round_rect(bx, by, 28, 28, 6, used ? C_GREEN : S_ROW);
+                        const char d[2] = {(char)('0' + i), 0};
+                        c.text(bx + 6, by + 6, d, used ? S_INK : S_DIM);
+                    }
+                char v[64];
+                u32 colour;
+                value(r, v, sizeof v, colour);
+                c.text(px + pw - 20 - text_w(v), y + 20, v, colour);
             }
-            case R_RES_HANDHELD: snprintf(v, sizeof v, "< %dx  %dx%d >", o.res_handheld, 400 * o.res_handheld, 240 * o.res_handheld); break;
-            case R_RES_DOCKED: snprintf(v, sizeof v, "< %dx  %dx%d >", o.res_docked, 400 * o.res_docked, 240 * o.res_docked); break;
-            case R_LAYOUT: snprintf(v, sizeof v, "< %s >", layouts::at(o.layout).name.c_str()); break;
-            case R_FPS: snprintf(v, sizeof v, "%s", o.show_fps ? "On" : "Off"); break;
-            case R_SLOT: {  // the nine slots, a box each: filled where there is a save, ringed where this one is
-                snprintf(v, sizeof v, "< %d: %s >", o.save_slot, o.slots_used >> o.save_slot & 1 ? "has a save" : "empty");
-                for (int i = 1; i <= 9; i++) {
-                    const int bx = x + 250 + (i - 1) * 36, by = y + 8;
-                    const bool used = o.slots_used >> i & 1, here = i == o.save_slot;
-                    if (here) c.round_rect(bx - 3, by - 3, 34, 34, 8, C_PRIMARY);
-                    c.round_rect(bx, by, 28, 28, 6, used ? C_GREEN : C_LINE);
-                    char d[2] = {(char)('0' + i), 0};
-                    c.text(bx + 6, by + 6, d, used ? 0xff1a1412u : C_DIM);
-                }
-                vc = o.slots_used >> o.save_slot & 1 ? C_GREEN : C_TEXT;
-                break;
+            // what the chosen row is for (the first row's, while the cursor is on the sections)
+            const int shown = rows[in_rows ? item : 0];
+            int ly = top + (int)rows.size() * pitch + 20;
+            for (const std::string &l : wrap(about(shown).c_str(), pw - 40)) {
+                c.text(px + 20, ly, l.c_str(), shown == R_NEW3DS && o.new_3ds ? C_ACCENT : S_DIM);
+                ly += 24;
             }
-            case R_LANGUAGE:
-                if (o.language_known && o.language >= 0) snprintf(v, sizeof v, "< %s >", k_languages[o.language]);
-                else if (o.language_known) snprintf(v, sizeof v, "< Console's (%s) >", k_languages[console_pick(o)]);
-                else snprintf(v, sizeof v, "< As the game last had it >");
-                break;
-            case R_VIEW: snprintf(v, sizeof v, "< %s >", o.start_view ? "The game's icon" : "The 3D banner"); break;
-            case R_SHOW: snprintf(v, sizeof v, "%s", saved.show ? "Yes" : "No (hold B at start)"); break;
-            }
-            c.text(x + w - 28 - text_w(v), y + 14, v, vc);
+        } else {
+            c.text(px + 20, top + 20, "A or + starts the game with these options.", S_DIM);
         }
-        // the start button
-        const int by = top + R_START * (row_h + gap) + extra + 16 - scroll, bw = 360;
-        c.round_rect((1280 - bw) / 2, by, bw, 56, 28, sel == R_START ? C_PRIMARY : C_CARD);
-        const char *start = "Start the game";
-        c.text((1280 - text_w(start)) / 2, by + 20, start, sel == R_START ? 0xff1a1412u : C_TEXT);
-        c.clip_top = 0, c.clip_bottom = 720;
-        if (scroll > 0) c.text(1280 - 56 - 16, view_top + 4, "^", C_DIM);  // (more above, more below)
-        if (top + R_START * (row_h + gap) + extra + 16 + 56 - scroll > view_bottom) c.text(1280 - 56 - 16, view_bottom - 20, "v", C_DIM);
-        c.rect(0, 720 - 48, 1280, 1, C_LINE);
-        c.text(56, 720 - 32, "Up/Down choose   Left/Right change   + start   B / Y back", C_DIM);
-        framebufferEnd(&fb);
+        c.rect(40, 672, 1200, 1, S_LINE);
+        c.tri(52, 696, 68, 686, 68, 706, S_TEXT);  // (Back: a touch here does it)
+        c.text(80, 720 - 32, "Back", S_TEXT);
+        const char *help = in_rows ? "Left/Right  Change      B  Back      +  Start" : "A  OK      B  Back      +  Start";
+        c.text(1280 - 72 - text_w(help), 720 - 32, help, S_TEXT);
+        end(true, nullptr);
     }
     front.close();
-    framebufferClose(&fb);
+    if (gpu) {
+        nx_banner_dk_close();
+        remove(k_trying);
+    } else {
+        framebufferClose(&fb);
+    }
     if (out == Result::Quit) return out;
     write_saved(game, saved, o);
     apply();
@@ -921,6 +1211,7 @@ Options defaults() {
     o.save_slot = 1, o.slots_used = 0;
     o.local_play = 1;
     o.one_eye = 1;
+    o.new_3ds = 0;
     o.start_view = default_start_view ? 1 : 0;
     return o;
 }

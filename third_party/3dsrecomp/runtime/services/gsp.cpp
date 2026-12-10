@@ -254,6 +254,9 @@ static struct {
     bool never;  // the buffer never shown was read as a texture: off for this game
 } eye;
 void gsp_set_one_eye(bool on) { eye.on = on; }
+static bool g_new_3ds;
+void set_new_3ds(bool on) { g_new_3ds = on; }
+bool new_3ds() { return g_new_3ds; }
 
 // What a transfer's output is to the top screen: 1 the buffer it shows (the left eye's), 2 one it never shows: the right eye's, or one
 // that no LCD address seen so far is in (the game above gives the LCD its left buffer for both eyes while the slider is at 0, and

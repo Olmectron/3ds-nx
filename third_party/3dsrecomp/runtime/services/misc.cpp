@@ -174,7 +174,11 @@ struct Ptm : Service {
             ipc.ok(2);
             ipc.set(2, 0);
             break;
-        case 0x0818:  // ptm:sysm ConfigureNew3DSCPU (libctru osSetSpeedupEnable): an old 3DS ignores it
+        case 0x040A:  // ptm:sysm CheckNew3DS
+            ipc.ok(2);
+            ipc.set(2, new_3ds() ? 1 : 0);
+            break;
+        case 0x0818:  // ptm:sysm ConfigureNew3DSCPU (libctru osSetSpeedupEnable): nothing to speed up here
             ipc.ok();
             break;
         case 0x0001:

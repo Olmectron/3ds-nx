@@ -35,6 +35,9 @@ struct Options {
     int local_play;
     // The top screen drawn once a frame when the game draws it for each eye (gsp.cpp's one eye): 0 as the game does, 1 one eye.
     int one_eye;
+    // The console the game is told it runs on: 0 a 3DS, 1 a New 3DS (a game that only reads the second stick there then does; it may
+    // also turn its New 3DS extras on). Read when the game starts.
+    int new_3ds;
     // What the screen before the game shows: 0 the game's 3D banner, moving (the game's icon when it has none), 1 the game's icon.
     // Either way the banner's jingle plays.
     int start_view;

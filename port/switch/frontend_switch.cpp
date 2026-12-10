@@ -113,6 +113,7 @@ static struct {
     int log_level = LOG_NORMAL;  // the log (rt.h): the game's own option, Advanced > Log
     bool one_eye = true;  // Advanced > One eye: the top screen's second pass left undrawn (gsp.cpp)
     int start_view = 0;   // Advanced > Start screen: 0 the game's 3D banner, 1 its icon (launch_switch.cpp)
+    bool new_3ds = false;  // Advanced > New 3DS: the game is told the console is one (its C-stick and ZL/ZR); from the next start
     int local_play = 1;  // Advanced > Local play: 0 off, 1 local wireless, 2 same network (localplay_switch.cpp); from the next start
     // shader_wait = 0-4: what a draw does while its shader is made (gl_backend.cpp's gl_set_shader_wait, 2026-12-08). 0: as before
     // (uber and async_shaders decide); the rest make it on a background thread, the draw meanwhile 1: left out, 2: with the uber
@@ -448,6 +449,7 @@ enum MenuItem {
     M_LOCAL_PLAY,  // the 3DS's local wireless play: off, the console's local wireless, consoles on the same network (next start)
     M_ONE_EYE,  // a game that draws the top screen for each eye draws it once
     M_START_VIEW,  // what the screen before the game shows: the 3D banner, or the icon
+    M_NEW_3DS,  // the game is told it runs on a New 3DS (next start)
     M_UP,  // back to the main view
     M_COUNT
 };
@@ -457,7 +459,7 @@ static std::vector<int> k_view_items[] = {
     {M_RES_HANDHELD, M_RES_DOCKED, M_LAYOUT, M_R3_LAYOUTS, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_ADVANCED, M_RESTORE, M_CLOSE_GAME,
      M_BACK},
     {M_UP},  // (menu_layout_rows: a row a layout, once the game's own are read)
-    {M_EFFECTS, M_VSHADERS, M_PRECISE, M_SHADER_WAIT, M_SHOW_RES, M_SHOW_STATS, M_LOG_LEVEL, M_LOGFRAME, M_LOCAL_PLAY, M_ONE_EYE, M_START_VIEW, M_UP},
+    {M_EFFECTS, M_VSHADERS, M_PRECISE, M_SHADER_WAIT, M_SHOW_RES, M_SHOW_STATS, M_LOG_LEVEL, M_LOGFRAME, M_LOCAL_PLAY, M_ONE_EYE, M_START_VIEW, M_NEW_3DS, M_UP},
 };
 // the row an item is on in a view (the row a view goes back to)
 static int view_row(int view, int item) {
@@ -480,6 +482,7 @@ static const std::vector<const char *> k_view_note[] = {
 };
 static int menu_view;     // MenuView
 static int share_mode;    // share::OFF, NETWORK or WIRELESS (the menu's; off at every start)
+static bool new_3ds_started;  // what the game was told at its start (the menu's choice is the next start's)
 static int local_play_started = 1;  // the local play the game started with (the menu's choice is the next start's)
 namespace localplay { void set_mode(int mode); }  // localplay_switch.cpp
 static bool frame_asked;  // Advanced's "Log one frame": asked for, until the menu closes
@@ -566,6 +569,7 @@ static std::string menu_value(int item) {
     case M_SHOW_STATS: return cfg.show_stats ? "On" : "Off";
     case M_ONE_EYE: return cfg.one_eye ? "On" : "Off";
     case M_START_VIEW: return cfg.start_view ? "Game icon" : "3D banner";
+    case M_NEW_3DS: return cfg.new_3ds == new_3ds_started ? (cfg.new_3ds ? "On" : "Off") : (cfg.new_3ds ? "On (next start)" : "Off (next start)");
     case M_FPS: return cfg.show_fps ? "On" : "Off";
     case M_LAYOUT: return layouts::at(layout_index).name.c_str();
     case M_R3_LAYOUTS: {
@@ -610,7 +614,7 @@ static const char *menu_label(int item) {
                                      "Shader compile bar", "Game language", "Share screens", "Advanced options", "Restore default options",
                                      "Close the game", "Back to the game",
                                      "GPU effects", "Vertex shaders", "Exact vertex depth", "Log one frame (bug report)",
-                                     "Shader compile", "Log", "Show resolution", "Show clocks and load", "Local play", "One eye (3D games)", "Start screen shows", "Back"};
+                                     "Shader compile", "Log", "Show resolution", "Show clocks and load", "Local play", "One eye (3D games)", "Start screen shows", "New 3DS (C-stick)", "Back"};
     if (item >= M_R3_BASE) return layouts::at(item - M_R3_BASE).name.c_str();
     return k[item];
 }
@@ -951,6 +955,7 @@ static void save_game_options() {
     o.log_level = cfg.log_level;
     o.local_play = cfg.local_play;
     o.one_eye = cfg.one_eye;
+    o.new_3ds = cfg.new_3ds;
     o.start_view = cfg.start_view;
     o.language = g_settings.language, o.language_known = true;
     o.save_slot = kernel::g_save_slot;
@@ -972,6 +977,7 @@ static void restore_defaults() {
     cfg.local_play = d.local_play;
     cfg.one_eye = d.one_eye, kernel::gsp_set_one_eye(cfg.one_eye);
     cfg.start_view = d.start_view;
+    cfg.new_3ds = d.new_3ds != 0;
     r3_layouts = d.r3_layouts;
     precise_choice = d.precise_choice;
     cfg.shader_wait = shader_wait_file, gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);
@@ -1009,6 +1015,7 @@ static bool menu_input(u64 down, bool toggle) {
         case M_LOCAL_PLAY: cfg.local_play = (cfg.local_play + 3 + step) % 3; break;
         case M_ONE_EYE: cfg.one_eye = !cfg.one_eye, kernel::gsp_set_one_eye(cfg.one_eye); break;
         case M_START_VIEW: cfg.start_view = !cfg.start_view; break;
+        case M_NEW_3DS: cfg.new_3ds = !cfg.new_3ds; break;
         case M_SHOW_STATS: cfg.show_stats = !cfg.show_stats; break;
         case M_FPS: cfg.show_fps = !cfg.show_fps; break;
         case M_LAYOUT: layout_index = (layout_index + layouts::count() + step) % layouts::count(); cfg.layout = layout_index; break;
@@ -2013,6 +2020,8 @@ int main(int argc, char **argv) {
         cfg.local_play = local_play_started = o.local_play;
         cfg.one_eye = o.one_eye, kernel::gsp_set_one_eye(cfg.one_eye);
         cfg.start_view = o.start_view;
+        cfg.new_3ds = new_3ds_started = o.new_3ds != 0;
+        kernel::set_new_3ds(cfg.new_3ds);  // (before the game asks)
         localplay::set_mode(cfg.local_play);  // (before the services start: nwm::UDS is the one with a link, or the one without)
         read_console_miis();
         if (o.gpu_vs != (cfg.gpu_vs != 0)) cfg.gpu_vs = o.gpu_vs;  // (switch.txt's 2, checked once, stays while the game says GPU)

@@ -23,10 +23,12 @@ emulator: each game becomes a program of its own.
 - **Code mods** (code.ips/.bps, exheader, RomFS) built into the port.
 - **Shaders ready from the first start**, and shareable between your consoles (deko3d).
 - **Sending to the console** through the SD card in your PC, FTP, Toronja Transfer, or a local folder.
-- **On the console:** a start screen with the game's 3D banner and jingle, an in-game menu per game (resolution,
-  layout, 9 save slots, language), amiibo, motion controls, the console's own Miis, and the screens shared with a
-  second console through Toronja Link.
-- **Local multiplayer** between consoles running their own ports, Download Play rooms included.
+- **On the console:** a start screen with the game's 3D banner and jingle and its settings (save slot, resolution,
+  layout, language, New 3DS mode for games that use the C-stick and ZL/ZR), buttons you can touch, and an in-game menu
+  per game.
+- **What the games can use:** amiibo, local multiplayer between consoles (Download Play rooms included), motion
+  controls, the console's own Miis, and a second console as the other screen through Toronja Link. See
+  [Playing on the console](#playing-on-the-console).
 
 ## Requirements
 
@@ -53,6 +55,61 @@ On the console: a Switch or Switch 2 that runs homebrew.
 
 Texture packs: **Textures** section, see [Mods and texture packs](docs/mods-and-textures.md). Your own screen layouts:
 **Layouts** section, see [Screen layouts](docs/layouts.md).
+
+## Playing on the console
+
+What a port can do once it runs. Each has its section in [On the console](docs/on-the-console.md).
+
+### amiibo
+
+The console's own NFC reader stands in for the 3DS's. When the game looks for an amiibo the reader opens by itself:
+hold the figure to the right Joy-Con's stick or the middle of the Pro Controller. The game reads the figure and writes
+to it as on a 3DS. A figure with no owner or nickname yet is set up in the console's own amiibo settings, which open
+when the game asks.
+
+![amiibo](docs/images/amiibo.png)
+
+### Local multiplayer
+
+Games with local wireless multiplayer, Download Play rooms included, play between consoles that each run their own
+port of the same game. It works between consoles running 3ds-nx ports, not with a real 3DS. Two ways, chosen in the
+in-game menu (**Advanced options > Local play**):
+
+- **Local wireless** (the default): no router. Both consoles must open the game **as the same title**: the same
+  forwarder (the NSP the tool makes) installed on both, or the Homebrew Menu opened over the same game on both.
+- **Same network**: both consoles on the same Wi-Fi or LAN. Any title will do.
+
+![Local multiplayer](docs/images/local-play.png)
+
+### A second console as the other screen (Toronja Link)
+
+[Toronja Link](https://github.com/Olmectron/toronja/tree/link-touch/tools/gameshare/receiver-nx) is a small homebrew
+app for a second Switch or Switch 2. It shows the game's top or bottom screen, and sends back its touches, buttons,
+motion and amiibo reader, so two consoles work as the 3DS's two screens. The second console needs no game. Turn it on
+from the in-game menu (+ and −): **Share screens**.
+
+- **Same network:** nothing else to set up.
+- **Local wireless** (no router): open Toronja Link from the Album's Homebrew Menu, or as the same title as the game.
+
+![Screen sharing with Toronja Link](docs/images/toronja-link.png)
+
+### Companion apps
+
+Both come with each [release](https://github.com/Olmectron/3ds-nx/releases), for the Switch and the Switch 2, and are
+open source in [Olmectron/toronja](https://github.com/Olmectron/toronja):
+
+| App | What it is for |
+|---|---|
+| **Toronja Link** | The second console of screen sharing (above) |
+| **[Toronja Transfer](https://github.com/Olmectron/toronja/tree/main/tools/transfer-nx)** | Receives the port from the tool over the network, faster than FTP. See [Sending to the console](docs/sending.md) |
+
+### Also
+
+- **Motion controls** from the Joy-Con or Pro Controller, for games that use the 3DS's gyroscope.
+- **Miis:** games get the ones made in the Switch's own Mii editor; the first one is the player's.
+- **New 3DS mode** (start screen > Settings > Controls): the right stick as the C-stick, and ZL/ZR, for games made
+  for them. Turn it on only for games that use them.
+- **9 save slots** per game, and the game's language, chosen before it starts.
 
 ## How it works, and its one catch
 

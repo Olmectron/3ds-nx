@@ -32,7 +32,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = '0.7.0'  # the tool's release (0.x.y: y for small updates, x for larger ones)
+VERSION = '0.7.1'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
@@ -54,7 +54,19 @@ def tr(en, es):
     """a message in the window's language: English, or Spanish when LANG is 'es'"""
     return es if LANG == 'es' else en
 
-DKP_PACKAGES = 'switch-dev switch-mesa switch-libdrm_nouveau switch-glad'
+# (switch-dev brings deko3d and uam too, but the build makes its own from third_party/deko3d and third_party/uam. gcc, on Windows: the
+# C++ compiler for this PC that devkitPro's shell doesn't have at first, for the programs that make the deko3d shaders here)
+DKP_PACKAGES = 'switch-dev switch-mesa switch-libdrm_nouveau switch-glad' + (' gcc' if os.name == 'nt' else '')
+
+
+def host_compiler_path(s):
+    """the C++ compiler for this PC that tools/switch/dk_shaders.py would use (its host_compiler), or None"""
+    for cc in ('g++', 'clang++', 'c++'):
+        p = shutil.which(cc)
+        if p and 'devkit' not in p.replace('\\', '/').lower():
+            return p
+    p = os.path.join(s['devkitpro'], 'msys2', 'usr', 'bin', 'g++.exe' if os.name == 'nt' else 'g++')
+    return p if os.path.isfile(p) else None
 LINKS = {
     'python': 'https://www.python.org/downloads/',
     'devkitpro': 'https://devkitpro.org/wiki/Getting_Started',
@@ -160,6 +172,18 @@ def check_items(s):
     libs = ['libEGL.a', 'libglapi.a', 'libdrm_nouveau.a', 'libglad.a']
     miss = [l for l in libs if not os.path.isfile(dkp_path(s, 'portlibs', 'switch', 'lib', l))]
     items.append(('switch-mesa, libdrm_nouveau, glad (OpenGL)', build, not miss, missing + ', '.join(miss) if miss else 'ok', pkg_fix))
+    # deko3d (the Switch's own renderer): its library and its shader compiler come with 3ds-nx as sources, and the shaders are made on
+    # this PC by small programs the build compiles here
+    need = [os.path.join(ROOT, 'third_party', 'deko3d', 'source'), os.path.join(ROOT, 'third_party', 'deko3d', 'include', 'deko3d.h'),
+            os.path.join(ROOT, 'third_party', 'uam', 'sources.txt'), os.path.join(ROOT, 'third_party', 'uam', 'source')]
+    miss = [p for p in need if not os.path.exists(p)]
+    items.append((tr('deko3d and uam (come with 3ds-nx)', 'deko3d y uam (vienen con 3ds-nx)'), tr('the deko3d renderer', 'el renderer deko3d'), not miss,
+                  missing + ', '.join(os.path.relpath(m, ROOT).replace(os.sep, '/') for m in miss) +
+                  tr(': download 3ds-nx again, whole', ': descarga 3ds-nx otra vez, completo') if miss else 'ok', []))
+    cxx = host_compiler_path(s)
+    items.append((tr('C++ compiler for this PC (g++)', 'Compilador de C++ para esta PC (g++)'), tr("deko3d's shaders", 'los shaders de deko3d'),
+                  bool(cxx), cxx or tr("none on the path nor in devkitPro's shell", 'ninguno en el path ni en la consola de devkitPro'),
+                  pkg_fix if WIN else []))
     # the Switch 2's devkit, beside devkitPro's: libounce (libnx's place) and OunceVK (OpenGL)
     need2 = [dkp_path(s, 'libounce', 'lib', 'libnx.a'), dkp_path(s, 'libounce', 'switch2_rules'), dkp_path(s, 'portlibs', 'switch2', 'lib', 'libEGL.a')]
     miss2 = [p for p in need2 if not os.path.isfile(p)]
