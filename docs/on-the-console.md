@@ -75,6 +75,11 @@ port of the same game. **Advanced options > Local play**:
 - **Same network**: consoles on the same Wi-Fi or LAN.
 - **Off**.
 
+With local wireless, both consoles must open the game as the same title: the same forwarder (the NSP the tool makes)
+installed on both, or the Homebrew Menu opened over the same game on both. With **Same network** any title will do.
+
+![Local play between two consoles](images/local-play.png)
+
 It takes effect the next time the game starts. It works between consoles running 3ds-nx ports, not with a real 3DS.
 
 ## Miis
@@ -107,6 +112,11 @@ See [Mods and texture packs](mods-and-textures.md).
 
 With Toronja Link, another console can show the game's screens, touch the bottom one and play with its own controller,
 motion controls and amiibo reader included. Turn it on from the menu (+ and −): **Share screens**.
+
+The two consoles find each other on the same network, or by local wireless with no router: for that one, open Toronja
+Link as the same title as the game (the Homebrew Menu over the same game on both consoles).
+
+![Screen sharing with Toronja Link](images/toronja-link.png)
 
 ## If something goes wrong
 
