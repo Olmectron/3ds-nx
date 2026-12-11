@@ -243,14 +243,30 @@ def uam_tool():
     return UAM
 
 
+def posix_compiler(path):
+    """whether the compiler at path makes programs with the POSIX library the helper programs are written for: any off Windows;
+    on Windows an MSYS2 or Cygwin one (what it says with -dumpmachine), not MinGW's nor MSVC's"""
+    if os.name != 'nt':
+        return True
+    try:
+        r = subprocess.run([path, '-dumpmachine'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(k in r.stdout.lower() for k in ('msys', 'cygwin'))
+
+
 def host_compiler():
     """a C++ compiler for this PC: one on the path, or devkitPro's MSYS2 one. Returns a function (args, cwd) -> CompletedProcess"""
-    for cc in ('g++', 'clang++', 'c++'):
-        p = shutil.which(cc)
-        if p and 'devkit' not in p.replace('\\', '/').lower():
-            return lambda args, cwd: subprocess.run([p] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     bash = f'{DKP}/msys2/usr/bin/bash{EXE}'
-    if os.path.exists(bash):
+    msys = os.path.exists(bash) and os.path.exists(f'{DKP}/msys2/usr/bin/g++{EXE}')
+    # On Windows devkitPro's own comes first, and one on the path counts only if it is of the same kind (MSYS2, Cygwin): a MinGW or
+    # MSVC one has no posix_memalign, and uam stopped at "'posix_memalign' was not declared in this scope" on a PC with MinGW on
+    # its path and devkitPro's g++ installed (a user's report, 2026-12-10).
+    for cc in ('g++', 'clang++', 'c++') if not (os.name == 'nt' and msys) else ():
+        p = shutil.which(cc)
+        if p and 'devkit' not in p.replace('\\', '/').lower() and posix_compiler(p):
+            return lambda args, cwd: subprocess.run([p] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    if msys or os.path.exists(bash):
         def run(args, cwd):
             line = 'g++ ' + ' '.join("'" + a.replace("'", "'\\''") + "'" for a in args)
             return subprocess.run([bash, '-lc', f"cd '{cwd}' && {line}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')

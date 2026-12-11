@@ -32,7 +32,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = '0.7.2'  # the tool's release (0.x.y: y for small updates, x for larger ones)
+VERSION = '0.7.3'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
@@ -61,12 +61,15 @@ DKP_PACKAGES = 'switch-dev switch-mesa switch-libdrm_nouveau switch-glad' + (' g
 
 def host_compiler_path(s):
     """the C++ compiler for this PC that tools/switch/dk_shaders.py would use (its host_compiler), or None"""
+    own = os.path.join(s['devkitpro'], 'msys2', 'usr', 'bin', 'g++.exe' if os.name == 'nt' else 'g++')
+    if os.name == 'nt' and os.path.isfile(own):  # (devkitPro's own first on Windows: a MinGW one on the path can't build uam)
+        return own
+    import dk_shaders
     for cc in ('g++', 'clang++', 'c++'):
         p = shutil.which(cc)
-        if p and 'devkit' not in p.replace('\\', '/').lower():
+        if p and 'devkit' not in p.replace('\\', '/').lower() and dk_shaders.posix_compiler(p):
             return p
-    p = os.path.join(s['devkitpro'], 'msys2', 'usr', 'bin', 'g++.exe' if os.name == 'nt' else 'g++')
-    return p if os.path.isfile(p) else None
+    return own if os.path.isfile(own) else None
 LINKS = {
     'python': 'https://www.python.org/downloads/',
     'devkitpro': 'https://devkitpro.org/wiki/Getting_Started',
@@ -92,9 +95,33 @@ def default_work():
     return (os.environ.get('THREEDS_NX_WORK') or os.path.join(ROOT, 'build_switch')).replace('\\', '/')
 
 
+def find_devkitpro(given=None):
+    """Where devkitPro is. On Windows its installer sets DEVKITPRO to /opt/devkitpro, a path of its own shell (MSYS2) that Windows
+    does not have: taken as it was, every requirement under it read as missing however often devkitPro was installed. A folder
+    that holds no devkitA64 gives way to the first that does: C:/devkitPro, the one devkitPro's programs on the PATH are in, or
+    devkitPro on another drive. With none found, the given one stays (or the default), so the row says where it looked."""
+    given = (given or os.environ.get('DEVKITPRO') or '').replace(os.sep, '/')
+    if not WIN:
+        return given or '/opt/devkitpro'
+    has = lambda d: os.path.isdir(os.path.join(d, 'devkitA64'))
+    if given and not given.startswith('/') and has(given):
+        return given
+    places = ['C:/devkitPro']
+    for d in os.environ.get('PATH', '').split(os.pathsep):  # (the installer adds <devkitPro>/tools/bin and <devkitPro>/msys2/usr/bin)
+        d = d.replace(os.sep, '/').rstrip('/')
+        for tail in ('/tools/bin', '/msys2/usr/bin'):
+            if d.lower().endswith(tail):
+                places.append(d[:-len(tail)])
+    places += [f'{c}:/devkitPro' for c in 'DEFGHIJKLMNOPQRSTUVWXYZ' if os.path.isdir(f'{c}:/devkitPro')]
+    for d in places:
+        if has(d):
+            return d
+    return given if given and not given.startswith('/') else 'C:/devkitPro'
+
+
 def default_settings():
     return {
-        'devkitpro': os.environ.get('DEVKITPRO') or ('C:/devkitPro' if WIN else '/opt/devkitpro'),
+        'devkitpro': find_devkitpro(),
         'work': os.path.join(os.path.expanduser('~'), '3ds-nx-build'),  # the classic window's (short: Windows keeps paths under 260 characters)
         'dump': '', 'name': '',
         'keys': os.path.join(HOME, 'prod.keys'),
@@ -122,6 +149,7 @@ def load_settings():
             s.update(json.load(f))
     except (OSError, ValueError):
         pass
+    s['devkitpro'] = find_devkitpro(s.get('devkitpro'))  # (a saved /opt/devkitpro, or a folder devkitPro is no longer in)
     if not s.get('m_lang_picked'):  # (every save wrote m_lang 'es' with the rest before the window had a language choice: not a choice)
         s['m_lang'] = 'en'
     return s
