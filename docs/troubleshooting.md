@@ -2,6 +2,14 @@
 
 Start here: **back up your saves** (the tool's **Console** section does it), then find your case below.
 
+## The tool doesn't open, or asks for Python again
+
+`3ds-nx.bat` looks for Python 3.10 or newer in this order: the `py` launcher, `python` on the PATH (not the Microsoft
+Store's stand-in, which isn't a Python), then the folders Python installs into (`%LocalAppData%\Programs\Python`,
+`C:\Program Files`, `C:\`). If none is found, or only an older one, it says so and opens python.org.
+
+What it tried is written to **`launcher.log`**, beside `3ds-nx.bat`: send that file with a report.
+
 ## The game closes by itself in the middle of playing
 
 The most likely cause is **missing code**. It is expected now and then, and the tool fixes it for you.

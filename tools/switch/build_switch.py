@@ -292,6 +292,9 @@ def compile_one(src, obj, cmd, not_deps=()):
 def compile_all(items, jobs, what):
     print(f'{what}: {len(items)} files', flush=True)
     failed = []
+    # (about a hundred progress lines a step, whatever its size: every 200 files, as before, was never for a game of 50 to 170 large
+    # files, the longest step, and the window's bar sat at 0% through it)
+    every = max(1, len(items) // 100)
     with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
         futs = {ex.submit(compile_one, *it): it for it in items}
         for i, f in enumerate(concurrent.futures.as_completed(futs), 1):
@@ -299,7 +302,7 @@ def compile_all(items, jobs, what):
             if err:
                 failed.append(err)
                 print(err, flush=True)
-            if i % 200 == 0:
+            if i % every == 0 or i == len(items):
                 print(f'  {i}/{len(items)}', flush=True)
     if failed:
         sys.exit(f'{what}: {len(failed)} files did not compile')

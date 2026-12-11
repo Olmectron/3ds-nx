@@ -148,7 +148,11 @@ STRINGS = {'en': {
     'step_extract': 'Extract', 'step_entries': 'Entries', 'step_cro': 'CRO entries', 'step_build': 'Build', 'step_gl': 'OpenGL',
     'step_dk': 'deko3d', 'step_nsp': 'NSP forwarder', 'step_send': 'Send', 'step_export': 'Export', 'step_import': 'Import',
     'q_first': 'first build (the longest)', 'q_again': 'built before (quicker)',
-    'build_first': 'First build of this game: everything is made, so it takes the longest. Building it again later is quicker.',
+    'build_first': 'First build of this game: everything is made, so it takes the longest (often 20 minutes to over an hour). '
+                   'Building it again later is much quicker.',
+    'build_missing': 'Missing before building: {what}. Install it in Home, press "Check again", then build.',
+    'build_step': 'Step {n} of {total}: {what}', 'build_elapsed': '{t} so far', 'build_eta': 'about {t} left in this step',
+    'build_gen_wait': 'no percentage for this step, but it is working',
     'build_again': 'Built before: only what changed is compiled again, so it takes less than the first time.',
     'build_again_tool': 'Built before, but the tool changed since: its part is compiled again (still less than the first time).',
     'phase_gen': 'Recompiling the game to C', 'phase_runtime': 'Building the runtime', 'phase_game': 'Building the game code',
@@ -427,7 +431,11 @@ STRINGS = {'en': {
     'step_extract': 'Extraer', 'step_entries': 'Entradas', 'step_cro': 'Entradas CRO', 'step_build': 'Compilar', 'step_gl': 'OpenGL',
     'step_dk': 'deko3d', 'step_nsp': 'Forwarder NSP', 'step_send': 'Enviar', 'step_export': 'Exportar', 'step_import': 'Importar',
     'q_first': 'primera compilación (la más larga)', 'q_again': 'ya compilado antes (más rápido)',
-    'build_first': 'Primera compilación de este juego: se hace todo, así que es la que más tarda. Volver a compilarlo después es más rápido.',
+    'build_first': 'Primera compilación de este juego: se hace todo, así que es la que más tarda (a menudo de 20 minutos a más de una hora). '
+                   'Volver a compilarlo después es mucho más rápido.',
+    'build_missing': 'Falta antes de compilar: {what}. Instálalo en Inicio, pulsa «Volver a revisar» y compila.',
+    'build_step': 'Paso {n} de {total}: {what}', 'build_elapsed': 'llevas {t}', 'build_eta': 'faltan unos {t} en este paso',
+    'build_gen_wait': 'este paso no muestra porcentaje, pero está trabajando',
     'build_again': 'Ya se había compilado: solo se vuelve a compilar lo que cambió, así que tarda menos que la primera vez.',
     'build_again_tool': 'Ya se había compilado, pero la herramienta cambió desde entonces: su parte se compila de nuevo (aun así, menos que la primera vez).',
     'phase_gen': 'Recompilando el juego a C', 'phase_runtime': 'Compilando el runtime', 'phase_game': 'Compilando el código del juego',
@@ -999,8 +1007,6 @@ class App:
         self.draw_steps(names, 0)
         self.status_set(what + '…', '', None)
         self.out(f'=== {what}')
-        if not self.log_open:
-            self.toggle_log(True)
         self.update()
 
         def run():
@@ -1687,6 +1693,14 @@ class App:
         if not os.path.isfile(core.dkp_path(self.s, 'devkitA64', 'bin', 'aarch64-none-elf-gcc' + ('.exe' if core.WIN else ''))):
             self.toast(t('build_need_dkp'), error=True)
             return
+        # (what the build needs, checked before it starts: a missing switch-mesa ended a build minutes in with "fatal error:
+        # EGL/egl.h: No such file or directory", which says nothing to most people)
+        target = self.s.get('m_target') or 'switch'
+        missing = [core.requirement_label(name) for name, _for, ok, _d, _f in core.check_items(self.s)
+                   if not ok and not core.is_optional(name) and (target == 'switch2' or 'Switch 2' not in name)]
+        if missing:
+            self.toast(t('build_missing', what=', '.join(missing)), error=True)
+            return
         prog = core.BuildProgress()
         labels = {k: t('phase_' + k) for k in core.BuildProgress.PHASES}
         self.last_shaders = None
@@ -1700,17 +1714,47 @@ class App:
                          else 'build_again')
             return ''
 
+        order = ('gen', 'runtime', 'game', 'link', 'shaders')
+        state = {'phase': None, 'since': time.time(), 'began': time.time(), 'fraction': None, 'pass': None, 'done': False}
+
+        def head_text():
+            ph = state['phase']
+            what = labels.get(ph, head or steps[-1][0]) + ({'gl': ' (OpenGL)', 'deko3d': ' (deko3d)'}.get(state['pass'], ''))
+            return t('build_step', n=order.index(ph) + 1, total=len(order), what=what) if ph in order else what
+
+        def detail_text():  # (whether it's a first build, the time so far, and the time left in the step when the step can tell)
+            now = time.time()
+            parts = [kind_note()] if kind_note() else []
+            parts.append(t('build_elapsed', t=core.clock(now - state['began'])))
+            f, spent = state['fraction'], now - state['since']
+            # (time left only on a first build, where every file is compiled: built again, the files that didn't change go by at once
+            # and the rest at their own pace, so a rate from the count would promise seconds and take minutes)
+            if prog.kind == 'first' and f and 0.03 <= f < 1 and spent >= 15:
+                parts.append(t('build_eta', t=core.clock(spent * (1 - f) / f)))
+            elif state['phase'] == 'gen':
+                parts.append(t('build_gen_wait'))
+            return '  ·  '.join(parts)
+
+        def ticker():  # (every second, so the time moves even in a step that prints nothing for minutes)
+            while True:
+                time.sleep(1)
+                if state['done'] or self.cancel_flag or not self.busy:
+                    return
+                self.status_set(head_text(), detail_text(), False)
+
         def on_line(line):
             got = prog.feed(line)
             if not got:
                 return
             if 'kind' in got:
-                self.status_set(None, kind_note())
+                self.status_set(None, detail_text())
                 return
             if 'phase' not in got:
                 return
-            head = labels[got['phase']] + ({'gl': ' (OpenGL)', 'deko3d': ' (deko3d)'}.get(got.get('pass'), ''))
-            self.status_set(head, kind_note(), got['fraction'])
+            if got['phase'] != state['phase']:
+                state['phase'], state['since'] = got['phase'], time.time()
+            state['fraction'], state['pass'] = got['fraction'], got.get('pass')
+            self.status_set(head_text(), detail_text(), got['fraction'])
             if prog.shaders_done:
                 self.last_shaders = prog.shaders_done
             if got.get('ready'):
@@ -1724,10 +1768,15 @@ class App:
             self.status_set(head or steps[-1][0], '', None)
             self.out('> ' + ' '.join(quote(a) for a in argv))
             self.proc = core.popen(argv, env=core.build_env(self.s))
-            for line in self.proc.stdout:
-                self.out(line)
-                on_line(line)
-            code = self.proc.wait()
+            state['began'] = state['since'] = time.time()
+            threading.Thread(target=ticker, daemon=True).start()
+            try:
+                for line in self.proc.stdout:
+                    self.out(line)
+                    on_line(line)
+                code = self.proc.wait()
+            finally:
+                state['done'] = True
             self.proc = None
             if code and not self.cancel_flag:
                 raise RuntimeError(t('step_error', what=steps[-1][0], code=code))
@@ -1762,6 +1811,7 @@ class App:
                                                      ft.TextButton(t('q_clear'), icon=ft.Icons.CLEAR_ALL, on_click=lambda e: self.queue_clear()),
                                                      self.q_start], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                                  self.q_warn], icon=ft.Icons.QUEUE_OUTLINED, subtitle=t('q_sub'))
+        c.key = 'build_queue'  # (Add to queue scrolls down to it: below the Build button it was out of sight)
         self.queue_refresh(update=False, box=c)
         return c
 
@@ -1788,6 +1838,11 @@ class App:
             self.queue.append(item)
             self.toast(t('q_added', name=name))
         self.queue_refresh()
+        try:  # (the queue is at the bottom of the page: shown, so it's clear where the game went)
+            self.page.update()
+            self.scroller.scroll_to(key='build_queue', duration=500, curve=ft.AnimationCurve.EASE_OUT)
+        except Exception:
+            pass
 
     def queue_remove(self, item):
         if item['state'] != 'run':

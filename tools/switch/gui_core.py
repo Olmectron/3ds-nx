@@ -32,13 +32,40 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = '0.8.0-beta.1'  # the tool's release (0.x.y: y for small updates, x for larger ones)
+VERSION = '0.8.1'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
 SETTINGS = os.path.join(HOME, 'gui.json')
 NXTOOLS = os.path.join(ROOT, 'third_party', 'nxtools')  # hacBrewPack and nx-hbloader when the window downloads them (not in git)
 WIN = os.name == 'nt'
+
+
+def quiet_children():
+    """Windows, a window with no console (3ds-nx.bat starts it with pythonw): every program it starts would open a console window
+    of its own, and a build's Python then one for each gcc it runs (dozens of windows popping up, a user's report of 0.7.1). So
+    every process started from here gets no window (CREATE_NO_WINDOW), unless it asks for a console of its own, and a Python step
+    runs with python.exe instead of pythonw.exe: python.exe then has a hidden console, which gcc and the rest share."""
+    if not WIN:
+        return
+    import ctypes
+    if ctypes.windll.kernel32.GetConsoleWindow():
+        return  # (started from a console: what it starts shares that one)
+    plain = subprocess.Popen.__init__
+
+    def init(self, args, *a, **kw):
+        flags = kw.get('creationflags', 0) or 0
+        if not flags & subprocess.CREATE_NEW_CONSOLE:
+            kw['creationflags'] = flags | subprocess.CREATE_NO_WINDOW
+            if isinstance(args, (list, tuple)) and args and os.path.basename(str(args[0])).lower() == 'pythonw.exe':
+                console = os.path.join(os.path.dirname(str(args[0])), 'python.exe')
+                if os.path.isfile(console):
+                    args = [console] + list(args[1:])
+        plain(self, args, *a, **kw)
+    subprocess.Popen.__init__ = init
+
+
+quiet_children()
 ARCHIVES = os.path.join(ROOT, 'games', 'system_archives')  # the 3DS's shared font, Mii data...: build_switch.py puts them on the card
 BUILD_SWITCH = os.path.join(HERE, 'build_switch.py')
 DUMP_EXTS = ('.3ds', '.cci', '.cia', '.cxi', '.app')
@@ -200,6 +227,7 @@ def check_items(s):
                   missing + ', '.join(os.path.basename(m) for m in miss) if miss else 'ok', pkg_fix))
     libs = ['libEGL.a', 'libglapi.a', 'libdrm_nouveau.a', 'libglad.a']
     miss = [l for l in libs if not os.path.isfile(dkp_path(s, 'portlibs', 'switch', 'lib', l))]
+    miss += [h for h in ('EGL/egl.h', 'GLES3/gl3.h') if not os.path.isfile(dkp_path(s, 'portlibs', 'switch', 'include', *h.split('/')))]
     items.append(('switch-mesa, libdrm_nouveau, glad (OpenGL)', build, not miss, missing + ', '.join(miss) if miss else 'ok', pkg_fix))
     # deko3d (the Switch's own renderer): its library and its shader compiler come with 3ds-nx as sources, and the shaders are made on
     # this PC by small programs the build compiles here
@@ -259,14 +287,30 @@ def requirement_label(name):
     return name.rsplit(' (', 1)[0] if is_optional(name) else name
 
 
+dkp_console = None  # the devkitPro console open_dkp_console opened last, while it runs
+
+
 def open_dkp_console(s, cmd):
     """a command in devkitPro's MSYS2 shell, in a console of its own (pacman may ask; its progress is easier to follow there).
-    Returns a line for the log."""
+    Returns a line for the log.
+    One at a time: each requirement row has the install button, and two pacman at once stop the second with "failed to init
+    transaction (unable to lock database)" (a user's report of 0.7.3). A lock left by a console closed halfway, with no pacman
+    running, is cleared first."""
+    global dkp_console
     bash = dkp_path(s, 'msys2', 'usr', 'bin', 'bash.exe' if WIN else 'bash')
     if WIN and os.path.isfile(bash):
+        if dkp_console is not None and dkp_console.poll() is None:
+            return tr('The devkitPro console is still open: wait for it to finish (it installs everything missing at once), '
+                      'close it, then press "Check again".\n',
+                      'La consola de devkitPro sigue abierta: espera a que termine (instala todo lo que falta de una vez), '
+                      'ciérrala y pulsa «Volver a revisar».\n')
         done = tr('Done. Press Enter to close', 'Listo. Enter para cerrar')
-        subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {cmd}; echo; read -p "{done}"'],
-                         creationflags=subprocess.CREATE_NEW_CONSOLE)
+        cleared = tr('(a lock left by an earlier install, with nothing installing now: cleared)',
+                     '(un bloqueo que dejó una instalación anterior, sin nada instalándose ahora: quitado)')
+        unlock = ("if [ -f /var/lib/pacman/db.lck ] && ! ps -W | grep -qi 'pacman.exe'; then "
+                  f"rm -f /var/lib/pacman/db.lck; echo '{cleared}'; fi; ")
+        dkp_console = subprocess.Popen([bash, '-lc', f'export DEVKITPRO=/opt/devkitpro; {unlock}{cmd}; echo; read -p "{done}"'],
+                                       creationflags=subprocess.CREATE_NEW_CONSOLE)
         return tr(f'A console opened with: {cmd}\nWhen it finishes, press "Check again".\n',
                   f'Se abrió una consola con: {cmd}\nCuando termine, pulsa «Volver a revisar».\n')
     if not WIN:

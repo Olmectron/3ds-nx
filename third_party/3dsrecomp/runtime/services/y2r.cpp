@@ -252,6 +252,13 @@ struct Y2rService : Service {
             memcpy(co, kStandard[standard], sizeof co);
             ipc.ok();
             break;
+        case 0x0021: {  // GetStandardCoefficient: the table for a standard, which a game may pass back through SetCoefficient
+            // Left unanswered, the reply held no table, and a game that fed it back drew its videos as a yellow screen.
+            const s16 *t = kStandard[std::min<u32>(ipc[1], 3)];
+            ipc.ok(5);
+            for (u32 i = 0; i < 4; i++) ipc.set(2 + i, (u16)t[2 * i] | (u32)(u16)t[2 * i + 1] << 16);
+            break;
+        }
         case 0x0022: alpha = ipc[1] & 0xffff; ipc.ok(); break;
         case 0x0023: get(alpha); break;
         case 0x0024:

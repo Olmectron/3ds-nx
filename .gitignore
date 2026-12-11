@@ -77,3 +77,4 @@ build_switch/
 *.keys
 third_party/nxtools/
 !/3ds-nx.bat
+launcher.log

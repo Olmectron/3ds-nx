@@ -1,7 +1,10 @@
 # Using the tool
 
 Open it with **`3ds-nx.bat`**. The sections are on the left; the bottom bar always shows what is running, with
-**Cancel** and **Show log**. The language (English or Spanish) is in **Settings**.
+**Cancel** and **Show log**. During a build it shows the step (**Step 3 of 5**, say), the time so far and, when the step
+can tell, the time left in it, and whether this is the game's **first build** (the longest: often 20 minutes to over an
+hour) or one **again** (only what changed: much quicker). The log, with every detail, opens by itself only if something
+fails. The language (English or Spanish) is in **Settings**.
 
 ## 1. Home: requirements
 
