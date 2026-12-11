@@ -563,6 +563,7 @@ struct DrawJob {
     bool b[16];
     u8 iu[4][4];
     V4 defaults[16];  // fixed vertex attributes at draw time
+    float left[16][4];  // the temporaries as the draws before left them (shader_left)
     std::vector<u32> uniq;   // unique vertex ids to shade
     std::vector<u32> tris;   // slot triples
     std::vector<OutVertex> outv;
@@ -588,6 +589,7 @@ ShaderUnit &unit_for_job(u32 tid, const DrawJob &j) {
         // fresh unit per draw (as before deferral): unwritten registers read as zero
         ShaderUnit &u = junits[tid];
         memset(&u, 0, sizeof(u));
+        memcpy(&u.r[REG_TMP], j.left, sizeof(j.left));
         memcpy(&u.r[REG_UNI], j.f, sizeof(j.f));
         u.r[REG_ONE] = V4{{1, 1, 1, 1}};
         junit_job[tid] = &j;
@@ -604,7 +606,10 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
     u32 k = begin;
     if (shader_program_simd(j.prog)) {
         ShaderUnit4 &u4 = *junits4[tid];
-        if (fresh) shader_unit4_reset(&u4);
+        if (fresh) {
+            shader_unit4_reset(&u4);
+            shader_unit4_temps(&u4, j.left);
+        }
         u32 inmask = 0;
         for (u32 a = 0; a <= j.in_maxi; a++) inmask |= 1u << ((j.in_map >> (4 * a)) & 0xf);
         V4 in4[4][16], out4[4][16];
@@ -897,6 +902,7 @@ void vtx_draw(bool indexed) {
     }
     draw_counter++;
     const u32 *regs = g.regs;
+    shader_left_draw(shader_get_program(g.vs), regs[R::VS + R::SH_ENTRY] & 0xffff, g.vs.f, g.vs.b, g.vs.i);
     Loader L;
     setup_loader(L);
     u32 n = regs[R::NUM_VERTICES];
@@ -1234,6 +1240,7 @@ void vtx_draw(bool indexed) {
     j.in_maxi = regs[R::VS + R::SH_INPUT_CFG] & 0xf;
     j.in_map = (u64)regs[R::VS + R::SH_PERM_LO] | ((u64)regs[R::VS + R::SH_PERM_HI] << 32);
     memcpy(j.f, g.vs.f, sizeof(j.f));
+    memcpy(j.left, shader_left, sizeof(j.left));
     memcpy(j.b, g.vs.b, sizeof(j.b));
     memcpy(j.iu, g.vs.i, sizeof(j.iu));
     memcpy(j.defaults, g.default_attr, sizeof(j.defaults));

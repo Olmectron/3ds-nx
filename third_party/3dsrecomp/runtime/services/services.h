@@ -47,6 +47,7 @@ struct FramebufferInfo {
 };
 FramebufferInfo gsp_framebuffer(int screen);  // what the LCD shows (any thread)
 void gsp_vblank();                             // (host thread, lock not held) VBlank interrupts
+bool ro_code_at(u32 addr);                     // (any thread) is this address in a CRO module's slot (ldr:ro)
 u32 gsp_swaps(int screen);                     // (any thread) the VBlanks at which that screen changed buffer, so far
 void gsp_process_gx();                         // (GPU/host thread) run queued GX commands
 // The console the game is told it runs on: a New 3DS (its own C-stick and ZL/ZR through ir:rst) or, the default, an old one.

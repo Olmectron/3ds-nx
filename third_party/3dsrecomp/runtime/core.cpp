@@ -526,8 +526,22 @@ static const GuestEntry *lookup_cached(u32 addr) {
     if (slot.e && slot.addr == addr) return slot.e;
     rt_lookup_misses++;
     static u32 pretend_missing = getenv("RECOMP_TEST_LAZY") ? (u32)strtoul(getenv("RECOMP_TEST_LAZY"), nullptr, 16) : 0;
-    const GuestEntry *e = addr == pretend_missing ? nullptr : dispatch_lookup(addr);
-    if (!e && !(addr & 1) && addr != pretend_missing) e = dispatch_lookup(addr | 1);  // a Thumb target reached without bit 0
+    // (a test of the interpreter where there is no environment: up to 8 addresses, one a line, in the save folder's
+    // interp_test.txt, are taken for missing)
+    static u32 pretend[8], pretend_n = [] {
+        u32 n = 0;
+        if (FILE *f = fopen((kernel::save_root() + "/interp_test.txt").c_str(), "r")) {
+            char line[64];
+            while (n < 8 && fgets(line, sizeof line, f))
+                if (const u32 a = (u32)strtoul(line, nullptr, 16)) pretend[n++] = a;
+            fclose(f);
+        }
+        return n;
+    }();
+    bool pretended = addr == pretend_missing;
+    for (u32 i = 0; i < pretend_n; i++) pretended |= pretend[i] == addr;
+    const GuestEntry *e = pretended ? nullptr : dispatch_lookup(addr);
+    if (!e && !(addr & 1) && !pretended) e = dispatch_lookup(addr | 1);  // a Thumb target reached without bit 0
     if (!e) e = lazy_lookup(addr);
     slot.addr = addr;
     slot.e = e;
@@ -653,9 +667,99 @@ static void crash_dump(CPU *c) {
     if (lr >= mem::CODE_BASE + 32) dump_words("the code before lr", lr - 32, 12);
 }
 
+// ---- the interpreter (interp.cpp), for code the recompiler never found
+// A game that reached such code stopped there ("no recompiled code at ..."), and the address went to missing_functions.txt for
+// the next build. It still goes there, and to the log, but the game goes on: the function is interpreted, an instruction at a
+// time, and what it calls runs as fast as ever. Only code in the program's text or in a module's slot: a jump into data or to
+// nowhere stops the game as before.
+extern "C" int rt_interp_step(CPU *c, u32 pc, u32 *next, u32 *aux);
+namespace kernel { bool ro_code_at(u32 addr); }  // (services.h's: an address in a CRO module's slot)
+enum { INTERP_OP, INTERP_JUMP, INTERP_CALL, INTERP_BRANCH, INTERP_SVC, INTERP_UNDEFINED };
+static std::mutex interp_m;
+static std::vector<u32> interp_resumes;  // where an interpreted function goes on after a call that came back another way
+static std::atomic<u64> interp_steps{0}, interp_told{1000000};
+
+static bool interpretable(u32 addr) {
+    const u32 a = addr & ~1u;
+    if (a >= g_game.text_addr && a - g_game.text_addr < g_game.text_size) return true;
+    return kernel::ro_code_at(a);
+}
+
+static const GuestEntry *lookup_cached(u32 addr);
+static void interp_run(CPU *c, u32) {
+    const u32 lr0 = c->r[14];
+    u32 pc = c->pc;
+    u64 steps = 0;
+    const auto leave = [&] {
+        const u64 all = interp_steps.fetch_add(steps) + steps;
+        u64 mark = interp_told.load();
+        if (all >= mark && interp_told.compare_exchange_strong(mark, mark * 10))
+            LOG("[interp] %llu instructions interpreted so far (code the build doesn't have: see missing_functions.txt)\n", (unsigned long long)all);
+    };
+    for (;;) {
+        u32 next = 0, aux = 0;
+        const int kind = rt_interp_step(c, pc, &next, &aux);
+        steps++;
+        switch (kind) {
+        case INTERP_OP:
+            pc = next;
+            break;
+        case INTERP_BRANCH:
+        case INTERP_JUMP: {
+            // (a loop gives way to a thread an interrupt readied, as the generated code's loops do)
+            if (kind == INTERP_BRANCH && (next & ~1u) <= (pc & ~1u) && __builtin_expect(rt_preempt_flag, 0)) {
+                c->pc = next;
+                rt_preempt(c);
+            }
+            c->pc = next;
+            if (kind == INTERP_JUMP && next == lr0) return leave();  // the function's return
+            const GuestEntry *e = lookup_cached(next);
+            if ((!e || e->fn == interp_run) && interpretable(next)) {
+                pc = next;  // more of the code that is missing
+                break;
+            }
+            leave();
+            rt_dispatch(c, 0);  // into recompiled code, as its tail (or what the dispatcher makes of the address)
+            return;
+        }
+        case INTERP_CALL:
+            c->pc = next;
+            rt_dispatch(c, 0);
+            if (__builtin_expect(c->pc != aux, 0)) {
+                // (as the generated code: the call went somewhere else. If it comes back here later, that is no new function)
+                std::lock_guard<std::mutex> lk(interp_m);
+                if (std::find(interp_resumes.begin(), interp_resumes.end(), aux) == interp_resumes.end()) interp_resumes.push_back(aux);
+                return leave();
+            }
+            pc = aux;
+            break;
+        case INTERP_SVC:
+            c->pc = next & ~1u;
+            rt_svc(c, aux);
+            pc = next;
+            break;
+        default:
+            leave();
+            rt_undefined(c, pc, aux);
+            return;
+        }
+    }
+}
+
 static const GuestEntry *dispatch_miss(CPU *c) {
     u32 addr = c->pc;
     if (auto e = lazy_lookup(addr)) return e;
+    if (interpretable(addr)) {
+        bool resume;
+        {
+            std::lock_guard<std::mutex> lk(interp_m);
+            resume = std::find(interp_resumes.begin(), interp_resumes.end(), addr) != interp_resumes.end();
+        }
+        if (resume) {
+            std::lock_guard<std::mutex> lk(lazy_m);
+            return &(lazy_map[addr] = GuestEntry{addr, interp_run, 0});
+        }
+    }
     // in the game's own folder (the next build reads it from there), and in the shared one older tools read
     const std::string own = kernel::save_root() + "/missing_functions.txt";
     for (const std::string &path : {own, g_save_base + "/missing_functions.txt"}) {
@@ -672,6 +776,13 @@ static const GuestEntry *dispatch_miss(CPU *c) {
               c->r[0], c->r[1], c->r[2], c->r[3], c->r[4]);
     if (lazy_compile(addr) || ((addr & 1) && lazy_compile(addr & ~1u))) {
         if (auto e = lazy_lookup(addr)) return e;
+    }
+    if (interpretable(addr)) {
+        LOG("[interp] no recompiled code at %08x (lr=%08x): interpreted from now on, slowly; added to %s for the next build\n", addr,
+            c->r[14], own.c_str());
+        rt_log_sync();
+        std::lock_guard<std::mutex> lk(lazy_m);
+        return &(lazy_map[addr] = GuestEntry{addr, interp_run, 0});
     }
     FATAL("no recompiled code at 0x%08x (lr=%08x sp=%08x r0-r12 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x); added to %s\n",
           addr, c->r[14], c->r[13], c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7], c->r[8], c->r[9], c->r[10], c->r[11], c->r[12],

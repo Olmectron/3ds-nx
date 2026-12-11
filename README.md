@@ -114,11 +114,11 @@ open source in [Olmectron/toronja](https://github.com/Olmectron/toronja):
 ## How it works, and its one catch
 
 The game's code is translated on your PC, before it runs. The tool reads the whole program to find every function, and
-finds nearly all of them. Now and then a game reaches code that could only be found while running: it then **closes by
-itself** and notes the address on the SD card (`missing_functions.txt`). Your save is kept.
+finds nearly all of them. Now and then a game reaches code that could only be found while running: it then **keeps
+running**, that code interpreted slowly on the console, and notes the address on the SD card (`missing_functions.txt`).
 
 The fix takes a few minutes and no skill: in **Game**, press **Crashed on the console?**, then **Build** (only what
-changed is compiled) and **Send port** again. Each missing address costs one such round, and most games never need one.
+changed is compiled) and **Send port** again, and that code runs at full speed. Most games never need it.
 Details in [When something goes wrong](docs/troubleshooting.md).
 
 ## Documentation

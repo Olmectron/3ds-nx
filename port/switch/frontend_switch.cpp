@@ -1479,15 +1479,26 @@ static void screen_pixels(const kernel::FramebufferInfo &f, int width, u32 *out)
 }
 
 // nearest-neighbour scaling of a src_w x 240 picture into r
-static void blit(const u32 *src, int src_w, const Rect &r, u32 *fb, u32 fb_stride) {
+// (opacity, per cent: under 100 the screen is mixed with what the picture already has there)
+static void blit(const u32 *src, int src_w, const Rect &r, u32 *fb, u32 fb_stride, int opacity = 100) {
     if (r.w <= 0) return;
     static std::vector<int> xs;
     xs.resize(r.w);
     for (int i = 0; i < r.w; i++) xs[i] = i * src_w / r.w;
+    const u32 a = (u32)opacity * 256 / 100, ia = 256 - a;
     for (int y = 0; y < r.h; y++) {
         const u32 *row = src + (y * 240 / r.h) * src_w;
         u32 *dst = fb + (size_t)(r.y + y) * fb_stride + r.x;
-        for (int x = 0; x < r.w; x++) dst[x] = row[xs[x]];
+        if (opacity >= 100) {
+            for (int x = 0; x < r.w; x++) dst[x] = row[xs[x]];
+        } else {
+            for (int x = 0; x < r.w; x++) {  // (red and blue together, green apart: two multiplies a pixel)
+                const u32 s = row[xs[x]], d = dst[x];
+                const u32 rb = (((s & 0xff00ff) * a + (d & 0xff00ff) * ia) >> 8) & 0xff00ff;
+                const u32 g = (((s & 0x00ff00) * a + (d & 0x00ff00) * ia) >> 8) & 0x00ff00;
+                dst[x] = rb | g | 0xff000000u;
+            }
+        }
     }
 }
 
@@ -1528,13 +1539,17 @@ static void present_thread() {
             last_layout = li;
             clears = 2;  // both buffers
         }
+        const bool cleared = clears != 0;
         if (clears) {
             clears--;
             for (u32 y = 0; y < 720; y++) std::fill(px + y * stride, px + y * stride + 1280, RGBA8_MAXALPHA(0, 0, 0));
         }
         const Layout &lay = layouts::at(li);
-        bool has[2] = {false, false};
-        for (const layouts::Item &it : lay.items) has[it.screen] = true;
+        bool has[2] = {false, false}, mixed = false;
+        for (const layouts::Item &it : lay.items) has[it.screen] = true, mixed |= it.opacity < 100;
+        // (a screen less than opaque is mixed with the picture under it: that must be this frame's, not the buffer's last)
+        if (mixed && !cleared)
+            for (u32 y = 0; y < 720; y++) std::fill(px + y * stride, px + y * stride + 1280, RGBA8_MAXALPHA(0, 0, 0));
         if (has[0]) screen_pixels(kernel::gsp_framebuffer(0), 400, top);
         if (has[1]) {
             screen_pixels(kernel::gsp_framebuffer(1), 320, bottom);
@@ -1546,7 +1561,7 @@ static void present_thread() {
                 }
             }
         }
-        for (const layouts::Item &it : lay.items) blit(it.screen ? bottom : top, it.screen ? 320 : 400, it.r, px, stride);
+        for (const layouts::Item &it : lay.items) blit(it.screen ? bottom : top, it.screen ? 320 : 400, it.r, px, stride, it.opacity);
         overlay_tick();
         if (overlay_visible()) blend_overlay(px, stride);
         framebufferEnd(&fb);
@@ -1557,7 +1572,7 @@ static void present_thread() {
 // The same with the GPU renderer, on the GPU thread: gl_backend.cpp draws each screen from the GPU's image of it, or converts guest
 // memory when the game made the screen itself (screen_pixels)
 namespace gpu {
-void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[5], int nrects, const int *widths,
+void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[6], int nrects, const int *widths,
                 void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *), const int *cross, const u32 *overlay, u32 overlay_version);
 bool metal_active();
 }
@@ -1582,10 +1597,10 @@ static void gl_present_if_due() {
     last_drawn = g_frame;
     const Layout &lay = layouts::at(layout_index);
     const kernel::FramebufferInfo fb[2] = {kernel::gsp_framebuffer(0), kernel::gsp_framebuffer(1)};
-    int rects[layouts::MAX_ITEMS][5], nrects = 0;  // each: the screen, then where it goes
+    int rects[layouts::MAX_ITEMS][6], nrects = 0;  // each: the screen, where it goes, its opacity in per cent
     for (const layouts::Item &it : lay.items)
         if (nrects < layouts::MAX_ITEMS) {
-            const int r[5] = {it.screen, it.r.x, it.r.y, it.r.w, it.r.h};
+            const int r[6] = {it.screen, it.r.x, it.r.y, it.r.w, it.r.h, it.opacity};
             memcpy(rects[nrects++], r, sizeof r);
         }
     const int widths[2] = {400, 320};

@@ -335,6 +335,37 @@ def write_fixed_shaders(out):
     return out
 
 
+def build_kind(game_dir, name):
+    """One line on what this build will do, before it starts (the window shows it, gui_core.BuildProgress): "build: first ..." for a game
+    this work folder hasn't built yet (everything made, the longest), "build: again ..." for one it has (only what changed: shorter), with
+    what made more of it go again: the game's code or the tool changed since that build."""
+    # (by what is compiled, not the NRO: one deleted alone is made again in seconds from the objects still there)
+    work = GAME_WORK or WORK
+    objs = glob.glob(f'{work}/{name}/code/*.o')
+    if not objs:
+        print(f'build: first in {work}: the game is turned into C and compiled in full, with its shaders: the longest a build takes. '
+              f'A later build of it in this folder only does what changed, and takes less.', flush=True)
+        return
+    nro = f'{work}/{name}/{name}.nro'
+    when = os.path.getmtime(nro) if os.path.isfile(nro) else max(os.path.getmtime(o) for o in objs)
+    import time as _time
+    said = _time.strftime('%Y-%m-%d %H:%M', _time.localtime(when))
+    why = []
+    tool = [s for pat in (RT + '/*.cpp', RT + '/*.h', RT + '/*/*.cpp', RT + '/*/*.h', PORT + '/*.h', PORT + '/switch/*', PORT + '/wiiu/*')
+            for s in glob.glob(pat)]
+    if not glob.glob(f'{WORK}/rt/*.o'):
+        why.append("the runtime's compiled files aren't in this folder: it is compiled in full")
+    elif any(os.path.getmtime(s) > when for s in tool):
+        why.append("the tool's runtime changed since then: its part is compiled again")
+    if any(os.path.getmtime(s) > when for s in glob.glob(f'{ROOT}/third_party/3dsrecomp/tools/recomp/*.py')):
+        why.append("the recompiler changed since then: the game is turned into C again, and only the files that came out different are "
+                   "compiled again")
+    elif any(os.path.isfile(f) and os.path.getmtime(f) > when for f in (f'{game_dir}/functions.txt', f'{game_dir}/code.bin')):
+        why.append("the game's code or its list of functions changed since then: what that touches is made again")
+    print(f'build: again (built in {work} on {said}): only what changed is compiled, so it takes less than the first time'
+          + ('; ' + '; '.join(why) if why else ''), flush=True)
+
+
 def build_runtime(name, jobs):
     obj_dir = f'{WORK}/rt'
     os.makedirs(obj_dir, exist_ok=True)
@@ -1008,6 +1039,7 @@ def main():
     for f in ('exheader.bin', 'code.bin'):
         if not os.path.exists(f'{game_dir}/{f}'):
             sys.exit(f'no {f} in {game_dir}: extract the game first (tools/extract_game.py)')
+    build_kind(game_dir, name)
     if not args.no_gen:
         # One game to C at a time among builds running at once (the window's queue): the recompiler already takes every core and
         # gigabytes, and three side by side filled 16 GB and ran ~100 times slower (2026-12-07). gcc's part still runs side by side.

@@ -121,7 +121,24 @@ void shader_run(const ShaderProgram *p, ShaderUnit &u, const bool *b, const u8 (
 // 4-wide SoA execution of four vertices (vertex shaders only). in/out are indexed
 // [lane][register]; only registers in inmask / outmask are transferred. Returns false if the
 // lanes diverged on a condition-code branch (or the program is unsupported): use shader_run().
+// The PICA's temporaries are not cleared between vertices or draws: a program that reads one it never writes gets what the last
+// program left there. (A rhythm game's note trails: their program builds a position whose w it never sets, and counts on the 1 the
+// model program before it leaves in that register; cleared, every vertex came out with w = 0 and nothing was drawn.) What is kept is
+// what can be known without running the program before: a temporary's component whose last write in a program copies a float uniform.
+extern float shader_left[16][4];  // what the draws before this one left in the temporaries (0 where that isn't known)
+void shader_left_draw(const ShaderProgram *p, u32 entry, const V4 *f, const bool *b, const u8 (*iu)[4]);  // at the start of each draw: the last draw's are in, this one's noted
+u64 shader_left_reads(const ShaderProgram *p, u32 entry);  // the components (register * 4 + component) entry's code reads and never writes
+// gen_vs_glsl's text for entry, given what such a program needs: the member uLeft after uInt in its uniform block, which a draw fills
+// from shader_left, and main starting with the temporaries it reads and never writes set from it. Any other program's text is left as
+// it is. (Here and not in gen_vs_glsl: the console and the PC's vertex_shaders both call this after it.)
+void shader_left_glsl(const ShaderProgram *p, u32 entry, std::string &glsl);
+// what such a program's vertex shader key has mixed in (vs_variant_key ^ this): a card keeps a shader's text and its compiled name by key,
+// and those from before uLeft would be taken at the next start in place of the text with it (console, 2026-12-11: the note trails still
+// missing). 0 for every other program, whose keys stay what they were.
+inline u64 shader_left_tag(const ShaderProgram *p, u32 entry) { return shader_left_reads(p, entry) ? 0x9e3779b97f4a7c15ull : 0; }
+// (a GLSL vertex shader of such a program has them as the uniform uLeft, which the draw fills from shader_left: gen_vs_glsl)
 struct ShaderUnit4;
+void shader_unit4_temps(ShaderUnit4 *u, const float (*t)[4]);
 ShaderUnit4 *shader_unit4_new();
 void shader_unit4_reset(ShaderUnit4 *u);
 bool shader_program_simd(const ShaderProgram *p);
@@ -195,6 +212,12 @@ struct TexEntry {
     u64 last_use = 0;
     bool stale = true;
     std::vector<TexImage> lv;
+    std::vector<u8> src;      // the bytes lv was decoded from, kept once they have changed once (texcache_get: only the tiles that differ are decoded)
+    u32 decodes = 0;
+    // after a decode of only the tiles that changed (one level): the rows of tiles that did, and the hash lv had before, so a
+    // GPU backend that holds that earlier picture uploads those rows alone. dirty_from 0: lv was decoded whole
+    std::vector<u16> dirty_rows;
+    u64 dirty_from = 0;
     TexRepl *repl = nullptr;  // a texture pack's picture for it (GPU backends only: lv stays the game's), texpack_find
     u32 repl_gen = 0;         // g_texpack_gen when it was looked up
 };

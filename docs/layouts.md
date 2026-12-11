@@ -31,6 +31,8 @@ In the window's **Layouts** section:
    - **Add top screen** / **Add bottom screen**: a screen can be there more than once (8 in a layout at most). Touch
      works on every bottom screen shown.
    - The X, Y, width and height boxes take exact numbers.
+   - **Opacity** (10 to 100%) for the screen you clicked: below 100%, the screens drawn before it show through. Use
+     **Bring to front** to put it over another.
 3. Tick the layouts that should go with your games (12 at most).
 
 Then:
@@ -55,5 +57,7 @@ top = 240 0 800 480
 bottom = 480 480 320 240
 ```
 
-Each `top` or `bottom` line is `x y width height` in the 1280×720 picture. Names are plain letters, 24 at most. Screens
-are drawn in the order written, so a later one covers an earlier one. Delete the file to go back to the five.
+Each `top` or `bottom` line is `x y width height` in the 1280×720 picture, and may end with a fifth number: the screen's
+opacity in per cent (10 to 100; 100 without it), as in `bottom = 960 480 320 240 60`. Names are plain letters, 24 at most.
+Screens are drawn in the order written, so a later one covers an earlier one (or shows it through, with less than 100%).
+Delete the file to go back to the five. Ports built before this option read the line and ignore the fifth number.

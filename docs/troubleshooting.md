@@ -12,12 +12,15 @@ already knows. That finds nearly everything. What it cannot see is an address th
 An emulator never has this problem because it translates code at the moment it is reached, on the console; a Switch port
 has no translator on board, so code that was never translated cannot run.
 
-**What the game does.** When it reaches such an address it writes it down and closes:
+**What the game does.** When it reaches such an address it writes it down and **keeps running**: that code is run
+instruction by instruction by a small interpreter on the console, much slower than translated code but enough to go on.
 
 - the address goes to `sdmc:/3ds-nx/saves/<title ID>/missing_functions.txt`;
-- the log (`log.txt` in the same folder) ends with `no recompiled code at 0x…`.
+- the log (`log.txt` in the same folder) has `[interp] no recompiled code at … interpreted from now on, slowly`.
 
-Your save is not touched.
+If a spot of the game is slow where it wasn't, or a list of missing functions is on the card, the steps below put that
+code in the port. Only an address that isn't the game's code at all (a jump to nowhere) still closes the game, with
+`no recompiled code at 0x…` at the end of the log. Your save is not touched either way.
 
 **What you do.**
 

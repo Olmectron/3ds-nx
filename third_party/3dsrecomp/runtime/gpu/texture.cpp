@@ -105,19 +105,28 @@ static inline u32 decode_texel(const u8 *tile, u32 x, u32 y, u32 fmt) {
     }
 }
 
-void texture_decode(const u8 *src, u32 w, u32 h, u32 fmt, u32 *out) {
+// was: the bytes the picture in out was decoded from, or null. With it, only the 8x8 tiles whose bytes differ are decoded.
+// Returns how many tiles were.
+static u32 decode_tiles(const u8 *src, const u8 *was, u32 w, u32 h, u32 fmt, u32 *out, std::vector<u16> *rows = nullptr) {
     const u32 tile_bytes = 64 * fmt_bits[fmt & 15] / 8;
     const u32 tw = w / 8, th = h / 8;
+    u32 done = 0;
     for (u32 ty = 0; ty < th; ty++) {
         for (u32 tx = 0; tx < tw; tx++) {
             const u8 *tile = src + (ty * tw + tx) * tile_bytes;
+            if (was && !memcmp(tile, was + (ty * tw + tx) * tile_bytes, tile_bytes)) continue;
+            done++;
+            if (rows && (rows->empty() || rows->back() != ty)) rows->push_back((u16)ty);
             for (u32 y = 0; y < 8; y++) {
                 u32 *row = out + (h - 1 - (ty * 8 + y)) * w + tx * 8;
                 for (u32 x = 0; x < 8; x++) row[x] = decode_texel(tile, x, y, fmt);
             }
         }
     }
+    return done;
 }
+
+void texture_decode(const u8 *src, u32 w, u32 h, u32 fmt, u32 *out) { decode_tiles(src, nullptr, w, h, fmt, out); }
 
 // ---------------------------------------------------------------- cache
 namespace {
@@ -234,21 +243,48 @@ const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
     g_tex_hash_bytes += e.size;
     if (hv != e.hash || e.lv.empty()) {
         const double t0 = now_ms();
-        for (auto &l : e.lv) total_bytes -= l.data.size() * 4;
-        e.lv.resize(levels);
+        // A texture the game keeps writing (a 1024x1024 ETC1 sheet with a few animated tiles, changed nearly every frame: 39 ms to
+        // decode each time, 73% of the GPU thread and the game at 22 frames a second, console 2026-12-10): from its second change
+        // on, the bytes it was decoded from are kept, and only the tiles that differ are decoded.
+        const bool part = e.src.size() == e.size && e.lv.size() == levels;
+        u32 tiles = 0, all_tiles = 0;
+        if (!part) {
+            for (auto &l : e.lv) total_bytes -= l.data.size() * 4;
+            e.lv.resize(levels);
+        }
+        e.dirty_rows.clear();
+        e.dirty_from = part && levels == 1 ? e.hash : 0;
         u32 off = 0;
         for (u32 l = 0; l < levels; l++) {
             TexImage &im = e.lv[l];
-            im.w = w >> l;
-            im.h = h >> l;
-            im.data.resize(im.w * im.h);
-            if (im.w >= 8 && im.h >= 8) texture_decode(p + off, im.w, im.h, fmt, im.data.data());
+            if (!part) {
+                im.w = w >> l;
+                im.h = h >> l;
+                im.data.resize(im.w * im.h);
+                total_bytes += im.data.size() * 4;
+            }
+            if (im.w >= 8 && im.h >= 8) {
+                tiles += decode_tiles(p + off, part ? e.src.data() + off : nullptr, im.w, im.h, fmt, im.data.data(),
+                                      e.dirty_from ? &e.dirty_rows : nullptr);
+                all_tiles += (im.w / 8) * (im.h / 8);
+            }
             off += texture_level_bytes(im.w, im.h, fmt);
-            total_bytes += im.data.size() * 4;
         }
+        if (part) memcpy(e.src.data(), p, e.size);
+        else if (e.decodes) e.src.assign(p, p + e.size);  // (changed once: likely to change again)
+        e.decodes++;
         e.hash = hv;
         g_tex_decode_ms += now_ms() - t0;
         g_tex_decodes++;
+        {
+            static u32 lines;
+            const u32 n = e.decodes;
+            if (n >= 8 && (n & (n - 1)) == 0 && lines < 64) {
+                lines++;
+                LOG("[tex] %08x %ux%u format %u, %u levels (%u bytes): decoded %u times, this time %u of its %u tiles in %.1f ms\n", addr, w, h,
+                    fmt, levels, e.size, n, tiles, all_tiles, now_ms() - t0);
+            }
+        }
         if (g_texpack) texpack_find(e, p);  // (its picture, by the hash the pack names it by)
     } else if (g_texpack && e.repl_gen != g_texpack_gen) {
         texpack_find(e, p);

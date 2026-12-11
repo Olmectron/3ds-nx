@@ -4,6 +4,8 @@
 //     layout = My layout          a new layout starts; its name (ASCII, 24 characters at most)
 //     top = 0 120 800 480         a top screen: x y width height, in 1280x720 pixels
 //     bottom = 800 180 480 360    a bottom screen; either may be there more than once, or not at all
+//     top = 0 0 400 240 60        a fifth number: the screen's opacity in per cent (10 to 100; 100 without it). The screens are
+//                                 drawn in the order they are written, so one less than opaque shows those before it through
 //
 // A screen drawn more than once costs one more textured rectangle each: nothing that shows in the frame rate.
 #pragma once
@@ -23,6 +25,7 @@ struct Rect {
 struct Item {
     int screen;  // 0 top, 1 bottom
     Rect r;
+    int opacity = 100;  // per cent
 };
 struct Layout {
     std::string name;
@@ -86,9 +89,10 @@ inline int load(const std::string &game_dir, std::string *problems = nullptr) {
         } else if ((!strcmp(key, "top") || !strcmp(key, "bottom")) && (int)t.size() > BUILT_IN) {
             Rect r{};
             Layout &l = t.back();
-            if (sscanf(val, "%d %d %d %d", &r.x, &r.y, &r.w, &r.h) == 4 && r.w >= 16 && r.h >= 12 && r.x >= 0 && r.y >= 0 &&
+            int opacity = 100;
+            if (sscanf(val, "%d %d %d %d %d", &r.x, &r.y, &r.w, &r.h, &opacity) >= 4 && r.w >= 16 && r.h >= 12 && r.x >= 0 && r.y >= 0 &&
                 r.x + r.w <= 1280 && r.y + r.h <= 720 && (int)l.items.size() < MAX_ITEMS)
-                l.items.push_back({key[0] == 'b' ? 1 : 0, r});
+                l.items.push_back({key[0] == 'b' ? 1 : 0, r, std::clamp(opacity, 10, 100)});
             else if (problems)
                 *problems += "\"" + l.name + "\": a screen outside the picture or too many, left out; ";
         }

@@ -638,6 +638,216 @@ ShaderUnit4 *shader_unit4_new() {
     return u;
 }
 void shader_unit4_reset(ShaderUnit4 *u) { memset(u, 0, sizeof(*u)); }
+void shader_unit4_temps(ShaderUnit4 *u, const float (*t)[4]) {
+    for (u32 r = 0; r < 16; r++)
+        for (u32 c = 0; c < 4; c++) {
+            const float v[4] = {t[r][c], t[r][c], t[r][c], t[r][c]};
+            memcpy(&u->r[REG_TMP + r][c], v, sizeof v);
+        }
+}
+
+// ---- what a program leaves in the temporaries for the next (pica.h)
+float shader_left[16][4];
+namespace {
+struct LeftInfo {
+    u64 reads = 0;  // read and never written, register * 4 + component
+    struct Set { u8 reg, comp, uni, sel, neg; };
+    std::vector<Set> sets;  // a component's last write, where that is a copy of a float uniform
+    u64 unknown = 0;        // written last by anything else
+};
+float left_next[16][4];
+
+const LeftInfo &left_info(const ShaderProgram *p, u32 entry) {
+    static std::unordered_map<u64, LeftInfo> cache;
+    const u64 key = (p->hash ? p->hash : (u64)(uintptr_t)p) * 31 + entry;  // (a program the PC tools decode has no hash, and is never freed)
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    LeftInfo &li = cache[key];
+    u64 read = 0, written = 0;
+    int last[64];
+    for (int &l : last) l = -1;
+    const u32 n = (u32)p->ins.size();
+    for (u32 i = entry; i < n && p->ins[i].op != OP_END; i++) {
+        const DInst &d = p->ins[i];
+        if (d.op > OP_MAD) continue;
+        s32 m[4];
+        memcpy(m, &d.mask, sizeof m);
+        // every component of a source for the ones that mix them, else those the write takes
+        const bool mixes = d.op == OP_DP3 || d.op == OP_DP4 || d.op == OP_DPH || d.op == OP_DST || d.op == OP_LITP || d.op == OP_CMP ||
+                           d.op == OP_MOVA;
+        const int ns = d.op == OP_MAD ? 3 : 2;
+        for (int k = 0; k < ns; k++) {
+            if (d.src[k] < REG_TMP || d.src[k] >= REG_UNI) continue;
+            for (u32 c = 0; c < 4; c++)
+                if (mixes || m[c]) read |= 1ull << ((d.src[k] - REG_TMP) * 4 + d.sel[k][c]);
+        }
+        if (d.op == OP_CMP || d.op == OP_MOVA || d.dst < REG_TMP || d.dst >= REG_UNI) continue;
+        for (u32 c = 0; c < 4; c++)
+            if (m[c]) {
+                written |= 1ull << ((d.dst - REG_TMP) * 4 + c);
+                last[(d.dst - REG_TMP) * 4 + c] = (int)i;
+            }
+    }
+    li.reads = read & ~written;
+    for (u32 b = 0; b < 64; b++) {
+        if (last[b] < 0) continue;
+        const DInst &d = p->ins[last[b]];
+        u32 neg[4];
+        memcpy(neg, &d.neg[0], sizeof neg);
+        if (d.op == OP_MOV && d.src[0] >= REG_UNI && d.src[0] < REG_OUT && d.rel < 0)
+            li.sets.push_back({(u8)(b >> 2), (u8)(b & 3), (u8)(d.src[0] - REG_UNI), d.sel[0][b & 3], (u8)(neg[b & 3] ? 1 : 0)});
+        else
+            li.unknown |= 1ull << b;
+    }
+    return li;
+}
+}  // namespace
+
+// What a run of entry with these bools and int uniforms leaves in the temporaries, from the program as its GLSL has it (flow the bools
+// decide is resolved there: the code for the other settings, which writes the same registers otherwise, is left out). For each
+// component: never written (it keeps what was there), a copy of one float uniform's component on every path that writes it, or
+// anything else (unknown: 0). (A model program of a rhythm game writes its position's w as a copy of c93.y on each of its three
+// paths, and another setting's skinning code writes it otherwise: read from the code alone, the w came out unknown, console 2026-12-11.)
+namespace {
+struct LeftRun {
+    u8 state[64];  // 0 not written, 1 a uniform's copy, 2 unknown
+    u8 uni[64], sel[64];
+};
+// "f[N]", "(f[N])", "(f[N]).swz" or "f[N].swz": N and the swizzle ("" for none); false for anything else
+bool uniform_copy(const std::string &e, u32 *n, std::string *swz) {
+    size_t i = 0;
+    const bool paren = e.compare(0, 1, "(") == 0;
+    if (paren) i = 1;
+    if (e.compare(i, 2, "f[") != 0) return false;
+    i += 2;
+    u32 v = 0;
+    const size_t d0 = i;
+    while (i < e.size() && isdigit((unsigned char)e[i])) v = v * 10 + (u32)(e[i++] - '0');
+    if (i == d0 || i >= e.size() || e[i] != ']') return false;
+    i++;
+    if (paren) {
+        if (i >= e.size() || e[i] != ')') return false;
+        i++;
+    }
+    swz->clear();
+    if (i < e.size()) {
+        if (e[i] != '.') return false;
+        for (i++; i < e.size(); i++) {
+            if (!strchr("xyzw", e[i])) return false;
+            *swz += e[i];
+        }
+        if (swz->empty() || swz->size() > 4) return false;
+    }
+    *n = v;
+    return v < 96;
+}
+LeftRun left_run(const std::string &s) {
+    LeftRun r;
+    memset(&r, 0, sizeof r);
+    auto word = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == '.' || c == '['; };
+    for (size_t i = 0; i + 3 < s.size(); i++) {
+        if (s[i] != 't' || (i && word(s[i - 1])) || !isdigit((unsigned char)s[i + 1])) continue;
+        size_t j = i + 1;
+        u32 reg = 0;
+        while (j < s.size() && isdigit((unsigned char)s[j])) reg = reg * 10 + (u32)(s[j++] - '0');
+        std::string mask = "xyzw";
+        if (j < s.size() && s[j] == '.') {
+            mask.clear();
+            for (j++; j < s.size() && strchr("xyzw", s[j]); j++) mask += s[j];
+        }
+        if (s.compare(j, 3, " = ") != 0 || reg > 15 || mask.empty()) continue;
+        const size_t semi = s.find(';', j);
+        if (semi == std::string::npos) break;
+        std::string rhs = s.substr(j + 3, semi - j - 3);
+        bool via = false;  // "tR.m = r_.m": the value is the r_ = ... just before
+        if (rhs.compare(0, 3, "r_.") == 0 || rhs == "r_") {
+            const size_t v = s.rfind("vec4 r_ = ", i);
+            const size_t vs = v == std::string::npos ? v : s.find(';', v);
+            if (v == std::string::npos || vs == std::string::npos || vs > i) rhs.clear();
+            else rhs = s.substr(v + 10, vs - v - 10), via = true;
+        }
+        u32 n = 0;
+        std::string swz;
+        const bool copy = !rhs.empty() && uniform_copy(rhs, &n, &swz);
+        for (size_t k = 0; k < mask.size(); k++) {
+            const u32 c = (u32)(strchr("xyzw", mask[k]) - "xyzw");
+            const u32 b = reg * 4 + c;
+            if (!copy) {
+                r.state[b] = 2;
+                continue;
+            }
+            // which source component: by name through r_ (a vec4), else the k-th of a swizzle as long as the mask
+            int sc = (int)c;
+            if (swz.size() == 4) sc = (int)(strchr("xyzw", swz[via ? c : (mask.size() == 4 ? c : k)]) - "xyzw");
+            else if (swz.size() == 1) sc = (int)(strchr("xyzw", swz[0]) - "xyzw");
+            else if (!swz.empty() && swz.size() == mask.size() && !via) sc = (int)(strchr("xyzw", swz[k]) - "xyzw");
+            else if (!swz.empty()) {
+                r.state[b] = 2;
+                continue;
+            }
+            if (r.state[b] == 0) r.state[b] = 1, r.uni[b] = (u8)n, r.sel[b] = (u8)sc;
+            else if (r.state[b] == 1 && (r.uni[b] != n || r.sel[b] != sc)) r.state[b] = 2;
+        }
+        i = semi;
+    }
+    return r;
+}
+}  // namespace
+
+void shader_left_draw(const ShaderProgram *p, u32 entry, const V4 *f, const bool *b, const u8 (*iu)[4]) {
+    memcpy(shader_left, left_next, sizeof shader_left);
+    if (!p || entry >= p->ins.size()) return;
+    // Nothing is worked out until a game draws with a program that reads what another left: most never do, and pay only this.
+    static bool readers;
+    if (!readers && !(readers = shader_left_reads(p, entry) != 0)) return;
+    u32 bm = 0;
+    for (u32 i = 0; i < 16; i++) bm |= (u32)b[i] << i;
+    static std::unordered_map<u64, LeftRun> cache;
+    u64 key = (p->hash ? p->hash : (u64)(uintptr_t)p) * 31 + entry;
+    key = (key ^ bm) * 0x100000001b3ull;
+    for (u32 i = 0; i < 4; i++)
+        for (u32 k = 0; k < 4; k++) key = (key ^ iu[i][k]) * 0x100000001b3ull;
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        if (cache.size() > 4096) cache.clear();  // (each set of bools and int uniforms a program is drawn with: a few in a game)
+        u32 inputs = 0;
+        const std::string text = shader_glsl_spec(p, entry, bm, iu, &inputs);
+        LeftRun r = left_run(text);
+        if (text.empty()) {  // (no GLSL for it: what the code alone says, as before)
+            const LeftInfo &li = left_info(p, entry);
+            memset(&r, 0, sizeof r);
+            for (const LeftInfo::Set &s : li.sets) r.state[s.reg * 4 + s.comp] = 1, r.uni[s.reg * 4 + s.comp] = s.uni, r.sel[s.reg * 4 + s.comp] = s.sel;
+            for (u32 c = 0; c < 64; c++)
+                if ((li.unknown >> c) & 1) r.state[c] = 2;
+        }
+        it = cache.emplace(key, r).first;
+    }
+    const LeftRun &r = it->second;
+    for (u32 c = 0; c < 64; c++) {
+        if (r.state[c] == 1) left_next[c >> 2][c & 3] = f[r.uni[c]].v[r.sel[c]];
+        else if (r.state[c] == 2) left_next[c >> 2][c & 3] = 0;
+    }
+}
+
+void shader_left_glsl(const ShaderProgram *p, u32 entry, std::string &glsl) {
+    const u64 reads = shader_left_reads(p, entry);
+    static const char block[] = "ivec4 uInt[4]; };", start[] = "void main() {\n";
+    const size_t b = glsl.find(block);
+    if (!reads || b == std::string::npos) return;  // (or a block with more after uInt: an outline's, which is left alone)
+    glsl.insert(b + sizeof block - 4, " vec4 uLeft[16];");
+    const size_t m = glsl.find(start);
+    if (m == std::string::npos) return;
+    std::string set;
+    for (u32 c = 0; c < 64; c++)
+        if ((reads >> c) & 1) {
+            char line[64];
+            snprintf(line, sizeof line, "    t%u.%c = uLeft[%u].%c;\n", c >> 2, "xyzw"[c & 3], c >> 2, "xyzw"[c & 3]);
+            set += line;
+        }
+    glsl.insert(m + sizeof start - 1, set);
+}
+
+u64 shader_left_reads(const ShaderProgram *p, u32 entry) { return p && entry < p->ins.size() ? left_info(p, entry).reads : 0; }
 bool shader_program_simd(const ShaderProgram *p) { return p->simd_ok; }
 u64 shader_program_hash(const ShaderProgram *p) { return p->hash; }
 

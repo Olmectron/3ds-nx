@@ -147,6 +147,10 @@ STRINGS = {'en': {
     'q_same': '{name} is already in the queue, waiting: replaced with the options it has now',
     'step_extract': 'Extract', 'step_entries': 'Entries', 'step_cro': 'CRO entries', 'step_build': 'Build', 'step_gl': 'OpenGL',
     'step_dk': 'deko3d', 'step_nsp': 'NSP forwarder', 'step_send': 'Send', 'step_export': 'Export', 'step_import': 'Import',
+    'q_first': 'first build (the longest)', 'q_again': 'built before (quicker)',
+    'build_first': 'First build of this game: everything is made, so it takes the longest. Building it again later is quicker.',
+    'build_again': 'Built before: only what changed is compiled again, so it takes less than the first time.',
+    'build_again_tool': 'Built before, but the tool changed since: its part is compiled again (still less than the first time).',
     'phase_gen': 'Recompiling the game to C', 'phase_runtime': 'Building the runtime', 'phase_game': 'Building the game code',
     'phase_link': 'Making the NRO', 'phase_shaders': 'Compiling the shaders', 'phase_ready': 'Preparing the folder for the SD',
     'phase_extract': 'Extracting the dump', 'phase_entries': 'Finding entries',
@@ -232,6 +236,7 @@ STRINGS = {'en': {
     'ly_row': 'In a row', 'ly_column': 'In a column', 'ly_grid': 'In a grid', 'ly_center_h': 'Centre across', 'ly_center_v': 'Centre down',
     'ly_largest': 'As large as fits', 'ly_keep': 'Keep proportion', 'ly_w': 'Width', 'ly_h': 'Height', 'ly_resize': 'Drag to change the size',
     'ly_pick': 'Click a screen', 'ly_no_screens': 'No screens: add one above.',
+    'ly_opacity': 'Opacity', 'ly_opacity_tip': 'Less than 100%: the screens behind this one show through it. Bring it to the front to put it over another.',
     'ly_many': ('Three screens or more: fine with the GPU renderer. The software renderer draws each one on the CPU, '
                 'so a game that is already slow there can lose a little speed. Touch works on every bottom screen shown.'),
     'ly_max_screens': 'A layout takes {n} screens at most.',
@@ -421,6 +426,10 @@ STRINGS = {'en': {
     'q_same': '{name} ya estaba en la cola esperando: se reemplazó con sus opciones actuales',
     'step_extract': 'Extraer', 'step_entries': 'Entradas', 'step_cro': 'Entradas CRO', 'step_build': 'Compilar', 'step_gl': 'OpenGL',
     'step_dk': 'deko3d', 'step_nsp': 'Forwarder NSP', 'step_send': 'Enviar', 'step_export': 'Exportar', 'step_import': 'Importar',
+    'q_first': 'primera compilación (la más larga)', 'q_again': 'ya compilado antes (más rápido)',
+    'build_first': 'Primera compilación de este juego: se hace todo, así que es la que más tarda. Volver a compilarlo después es más rápido.',
+    'build_again': 'Ya se había compilado: solo se vuelve a compilar lo que cambió, así que tarda menos que la primera vez.',
+    'build_again_tool': 'Ya se había compilado, pero la herramienta cambió desde entonces: su parte se compila de nuevo (aun así, menos que la primera vez).',
     'phase_gen': 'Recompilando el juego a C', 'phase_runtime': 'Compilando el runtime', 'phase_game': 'Compilando el código del juego',
     'phase_link': 'Creando el NRO', 'phase_shaders': 'Compilando los shaders', 'phase_ready': 'Preparando la carpeta para la SD',
     'phase_extract': 'Extrayendo el dump', 'phase_entries': 'Buscando entradas',
@@ -506,6 +515,7 @@ STRINGS = {'en': {
     'ly_row': 'En fila', 'ly_column': 'En columna', 'ly_grid': 'En cuadrícula', 'ly_center_h': 'Centrar a lo ancho', 'ly_center_v': 'Centrar a lo alto',
     'ly_largest': 'Lo más grande que quepa', 'ly_keep': 'Mantener proporción', 'ly_w': 'Ancho', 'ly_h': 'Alto', 'ly_resize': 'Arrastra para cambiar el tamaño',
     'ly_pick': 'Haz clic en una pantalla', 'ly_no_screens': 'Sin pantallas: añade una arriba.',
+    'ly_opacity': 'Opacidad', 'ly_opacity_tip': 'Menos de 100%: las pantallas de atrás se ven a través de esta. Tráela al frente para ponerla sobre otra.',
     'ly_many': ('Tres pantallas o más: sin problema con el renderizador por GPU. El de software dibuja cada una con la CPU, '
                 'así que un juego que ya va lento ahí puede perder un poco de velocidad. El táctil funciona en cada pantalla inferior mostrada.'),
     'ly_max_screens': 'Un layout admite {n} pantallas como máximo.',
@@ -1681,14 +1691,26 @@ class App:
         labels = {k: t('phase_' + k) for k in core.BuildProgress.PHASES}
         self.last_shaders = None
 
+        def kind_note():  # (under the step, for the whole build: whether it's the game's first, the longest, or a quicker one again)
+            if prog.kind == 'first':
+                return t('build_first')
+            if prog.kind == 'again':
+                return t('build_again_tool' if any(w in prog.kind_text for w in ("tool's runtime changed", 'recompiler changed',
+                                                                               "runtime's compiled files aren't"))
+                         else 'build_again')
+            return ''
+
         def on_line(line):
             got = prog.feed(line)
             if not got:
                 return
+            if 'kind' in got:
+                self.status_set(None, kind_note())
+                return
             if 'phase' not in got:
                 return
             head = labels[got['phase']] + ({'gl': ' (OpenGL)', 'deko3d': ' (deko3d)'}.get(got.get('pass'), ''))
-            self.status_set(head, '', got['fraction'])
+            self.status_set(head, kind_note(), got['fraction'])
             if prog.shaders_done:
                 self.last_shaders = prog.shaders_done
             if got.get('ready'):
@@ -1725,9 +1747,9 @@ class App:
     def build_queue_card(self):
         self.q_list = ft.Column([], spacing=6)
         if self.shot and self.shot[0] == 'juego-cola' and not self.queue:  # (--screenshot: made-up games in the queue)
-            self.queue = [{'name': example_short(), 'dir': 'a', 'target': 'switch', 'steps': [], 'state': 'run', 'work': ''},
+            self.queue = [{'name': example_short(), 'dir': 'a', 'target': 'switch', 'steps': [], 'state': 'run', 'work': '', 'kind': 'again'},
                           {'name': 'puzzle_quest', 'dir': 'b', 'target': 'switch2', 'steps': [], 'state': 'wait', 'work': ''},
-                          {'name': 'kart_racer', 'dir': 'c', 'target': 'switch', 'steps': [], 'state': 'ok', 'work': ''}]
+                          {'name': 'kart_racer', 'dir': 'c', 'target': 'switch', 'steps': [], 'state': 'ok', 'work': '', 'kind': 'first'}]
             self.s['m_queue_parallel'] = 2
         n = int(self.s.get('m_queue_parallel') or 1)
         self.q_par = ft.Dropdown(label=t('q_parallel'), value=str(n), dense=True, width=170, text_size=13,
@@ -1790,7 +1812,9 @@ class App:
             pic = (ft.Image(src_base64=q['icon'], width=36, height=36, fit=ft.ImageFit.COVER, border_radius=8) if q.get('icon')
                    else ft.Icon(ft.Icons.VIDEOGAME_ASSET_OUTLINED, size=28, color=ft.Colors.ON_SURFACE_VARIANT))
             rows.append(ft.Row([pic, ft.Column([ft.Text(q['name'], size=14, weight=ft.FontWeight.W_500),
-                                                soft(t('target_switch2') if q['target'] == 'switch2' else t('target_switch'), size=12)],
+                                                soft((t('target_switch2') if q['target'] == 'switch2' else t('target_switch'))
+                                                     + {'first': ' · ' + t('q_first'), 'again': ' · ' + t('q_again')}.get(q.get('kind'), ''),
+                                                     size=12)],
                                                spacing=0, expand=True),
                                 chip(label, icon, fg, bg),
                                 ft.IconButton(ft.Icons.CLOSE, icon_size=18, tooltip=t('extra_remove'), disabled=q['state'] == 'run',
@@ -1846,7 +1870,9 @@ class App:
                         self.queue_procs.append(proc)
                     for line in proc.stdout:
                         self.out(tag + line)
-                        prog.feed(line)
+                        if 'kind' in (prog.feed(line) or {}):
+                            q['kind'] = prog.kind  # (its row says whether it's the game's first build, the longest, or one again)
+                            show()
                     code = proc.wait()
                     with lock:
                         self.queue_procs.remove(proc)
@@ -2430,6 +2456,10 @@ class App:
                                      on_submit=lambda e, k=k: self.ly_field(k, e.control.value))
                      for k, lab in (('x', 'X'), ('y', 'Y'), ('w', t('ly_w')), ('h', t('ly_h')))}
         self.ly_which = ft.Text('', size=13, weight=ft.FontWeight.W_600, width=150)
+        self.ly_op_text = ft.Text('100%', size=13, width=44, font_family=MONO)
+        self.ly_op = ft.Slider(min=self.L.MIN_OPACITY, max=100, divisions=(100 - self.L.MIN_OPACITY) // 5, value=100, width=200,
+                               tooltip=t('ly_opacity_tip'), on_change=lambda e: self.ly_opacity(e.control.value, False),
+                               on_change_end=lambda e: self.ly_opacity(e.control.value, True))
         self.ly_warn = ft.Container(note(t('ly_many'), ft.Icons.WARNING_AMBER_ROUNDED, ft.Colors.ON_TERTIARY_CONTAINER), padding=12, border_radius=12,
                                     bgcolor=ft.Colors.TERTIARY_CONTAINER, visible=False)
         self.ly_full = ft.Container(note(t('ly_full', n=self.L.MAX_SENT), ft.Icons.WARNING_AMBER_ROUNDED, ft.Colors.ERROR), visible=False)
@@ -2448,7 +2478,9 @@ class App:
                             tool(t('ly_center_v'), ft.Icons.ALIGN_VERTICAL_CENTER, lambda: self.ly_center(False, True)),
                             tool(t('ly_largest'), ft.Icons.FIT_SCREEN, self.ly_largest)], spacing=8, wrap=True)
         fields = ft.Row([self.ly_which, self.ly_f['x'], self.ly_f['y'], self.ly_f['w'], self.ly_f['h'],
-                         ft.Switch(label=t('ly_keep'), value=True, on_change=lambda e: setattr(self, 'ly_keep', e.control.value))],
+                         ft.Switch(label=t('ly_keep'), value=True, on_change=lambda e: setattr(self, 'ly_keep', e.control.value)),
+                         ft.Row([ft.Text(t('ly_opacity'), size=13), self.ly_op, self.ly_op_text], spacing=4, tight=True,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                         spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         legend = ft.Row([chip(t('ly_top') + ' 400×240', ft.Icons.SQUARE_ROUNDED, '#FFFFFF', LY_TOP),
                          chip(t('ly_bottom') + ' 320×240', ft.Icons.SQUARE_ROUNDED, '#1A1205', LY_BOTTOM),
@@ -2484,7 +2516,7 @@ class App:
             right=2, bottom=2, mouse_cursor=ft.MouseCursor.RESIZE_UP_LEFT_DOWN_RIGHT, drag_interval=20,
             on_pan_start=lambda e: self.ly_grab(idx), on_pan_update=lambda e: self.ly_resize(idx, e), on_pan_end=lambda e: self.ly_drop())
         body = ft.Container(ft.Stack([ft.Container(label, alignment=ft.alignment.center), handle]),
-                            bgcolor=ft.Colors.with_opacity(0.85, LY_TOP if top else LY_BOTTOM), border_radius=3,
+                            bgcolor=self.ly_fill(it), border_radius=3,
                             border=ft.border.all(3 if sel else 1, '#FFFFFF' if sel else ft.Colors.with_opacity(0.45, '#FFFFFF')))
         g = ft.GestureDetector(body, left=it['x'] * LY_K, top=it['y'] * LY_K, width=it['w'] * LY_K, height=it['h'] * LY_K,
                                mouse_cursor=ft.MouseCursor.MOVE, drag_interval=20, on_tap=lambda e: self.ly_pick(idx),
@@ -2493,8 +2525,26 @@ class App:
         self.ly_ctrls.append((g, body, label))
         return g
 
+    def ly_fill(self, it):
+        """the screen's colour in the editor, as see-through as the game will draw it"""
+        return ft.Colors.with_opacity(0.85 * self.L.opacity_of(it) / 100, LY_TOP if it['screen'] == 'top' else LY_BOTTOM)
+
     def ly_label(self, it):
-        return f"{t('ly_top') if it['screen'] == 'top' else t('ly_bottom')}\n{it['w']}×{it['h']}"
+        op = self.L.opacity_of(it)
+        return f"{t('ly_top') if it['screen'] == 'top' else t('ly_bottom')}\n{it['w']}×{it['h']}" + (f'\n{op}%' if op < 100 else '')
+
+    def ly_opacity(self, value, done):
+        it = self.ly_item()
+        if not it:
+            return
+        it['opacity'] = self.L.opacity_of({'opacity': value})
+        _g, body, label = self.ly_ctrls[self.ly_sel]
+        body.bgcolor = self.ly_fill(it)
+        label.value = self.ly_label(it)
+        self.ly_op_text.value = f"{it['opacity']}%"
+        if done:
+            self.ly_save()
+        self.update()
 
     def ly_draw(self, update=True):
         lay = self.ly_now()
@@ -2542,6 +2592,9 @@ class App:
             f.disabled = it is None
         self.ly_which.value = (t('ly_top') if it['screen'] == 'top' else t('ly_bottom')) + f' #{self.ly_sel + 1}' if it else t('ly_pick')
         self.ly_which.color = (LY_TOP if it['screen'] == 'top' else LY_BOTTOM) if it else None
+        self.ly_op.value = self.L.opacity_of(it) if it else 100
+        self.ly_op.disabled = it is None
+        self.ly_op_text.value = f'{self.L.opacity_of(it)}%' if it else ''
 
     def ly_place(self, idx):
         """one screen's rectangle and numbers on the page again, without building the rest (while it is dragged)"""

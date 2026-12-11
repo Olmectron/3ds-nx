@@ -2103,6 +2103,7 @@ u64 use_counter;
 u64 tex_frame;      // frames presented, for the textures' last use (trim_textures)
 u32 tex_trimmed;    // for the log
 GLuint black_tex;
+u64 tex_part_uploads, tex_part_rows;  // uploads of only the rows that changed, and their rows (texture_for), for the log
 u64 repl_upload_bytes;  // texture packs' pictures uploaded this frame (texture_for; trim_textures starts the count again)
 
 // A texture pack's picture is shown in the game's texture's place once its thread has decoded it (the game's own until then): of its own
@@ -2121,7 +2122,8 @@ GLuint texture_for(const TexEntry *e, u32 *levels_out = nullptr) {
     const u32 levels = r ? (u32)r->lv.size() : (u32)e->lv.size();
     if (levels_out) *levels_out = levels;
     if (t.id && t.hash == e->hash && t.repl == r && t.w == w && t.h == h && t.levels == levels) return t.id;
-    if (!t.id || t.w != w || t.h != h || t.levels != levels) {
+    const bool fresh = !t.id || t.w != w || t.h != h || t.levels != levels;
+    if (fresh) {
         if (t.id) glDeleteTextures(1, &t.id);
         glGenTextures(1, &t.id);
         glBindTexture(GL_TEXTURE_2D, t.id);
@@ -2134,10 +2136,23 @@ GLuint texture_for(const TexEntry *e, u32 *levels_out = nullptr) {
     if (r) {
         for (u32 l = 0; l < levels; l++)
             glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, r->lv[l].w, r->lv[l].h, GL_RGBA, GL_UNSIGNED_BYTE, r->lv[l].data.data());
-    } else {
+    } else if (fresh || !e->dirty_from || e->dirty_from != t.hash || t.repl || levels != 1) {
         for (u32 l = 0; l < levels; l++)
             if (e->lv[l].w && !e->lv[l].data.empty())
                 glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, e->lv[l].w, e->lv[l].h, GL_RGBA, GL_UNSIGNED_BYTE, e->lv[l].data.data());
+    } else {
+        // only the rows of tiles the game changed since the picture this texture holds (texcache_get decoded only those): a game that
+        // animates a few tiles of a 1024x1024 sheet nearly every frame sent its 4 MB each time, a fifth of the GPU thread's time
+        const TexImage &im = e->lv[0];
+        for (size_t i = 0; i < e->dirty_rows.size();) {
+            size_t j = i + 1;
+            while (j < e->dirty_rows.size() && e->dirty_rows[j] == e->dirty_rows[j - 1] + 1) j++;
+            const u32 rows = (u32)(j - i) * 8, y0 = im.h - 8 * (e->dirty_rows[j - 1] + 1);  // (lv's rows go up, the tiles' down)
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, im.w, rows, GL_RGBA, GL_UNSIGNED_BYTE, im.data.data() + (size_t)y0 * im.w);
+            tex_part_rows += rows;
+            i = j;
+        }
+        tex_part_uploads++;
     }
     tex_upload_ns += now_ns() - t0;
     t.hash = e->hash;
@@ -3058,6 +3073,15 @@ const VpShader &vp_shader(const Gx2Draw &d, u64 key) {
     for (u32 i = 0; i < 16; i++)
         if (g.vs.b[i]) bools |= 1u << i;
     std::string glsl = gen_vs_glsl(d.prog, d.entry, bools, g.vs.i, d.slot_src, &v.inputs);
+    shader_left_glsl(d.prog, d.entry, glsl);
+    if (const u64 lr = shader_left_reads(d.prog, d.entry)) {  // (what it reads now, from the draws before: a check on the console)
+        char vals[256];
+        int n = 0;
+        for (u32 c = 0; c < 64 && n < (int)sizeof vals - 32; c++)
+            if ((lr >> c) & 1) n += snprintf(vals + n, sizeof vals - n, " t%u.%c=%g", c >> 2, "xyzw"[c & 3], shader_left[c >> 2][c & 3]);
+        LOG("[gl] vertex program entry %u (%016llx) reads registers it never writes, as the programs before left them:%s\n", d.entry,
+            (unsigned long long)key, vals);
+    }
     if (glsl.empty()) {
         LOG("[gl] no GLSL for vertex program entry %u (%016llx): the CPU shades it\n", d.entry, (unsigned long long)key);
         return v;
@@ -3097,6 +3121,7 @@ struct VsHwUni {
     float f[96][4];
     float draw[4];
     s32 ints[4][4];
+    float left[16][4];  // uLeft, in the shaders that have it: the temporaries as the draws before left them (shader_left)
 };
 
 // gpu_vs = 2: what the GPU makes of a draw's first vertices, beside what the CPU made (d.check_*), through transform feedback: position,
@@ -3263,7 +3288,7 @@ bool gl_target_as_texture(u32 addr, u32 w, u32 h, u32 tex_fmt) {
 bool gl_wants_check(const Gx2Draw &d) {
 #ifdef DKGL
     if (active && vs_compare && vs_compared.size() < 200)  // (the menu's compare: each program's first draw)
-        return !vs_compared.count(vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src));
+        return !vs_compared.count((vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src) ^ shader_left_tag(d.prog, d.entry)));
     if (active && dkgl_test) {  // (the test: a draw with floats of each program once, what the CPU read and made beside what the GPU is given)
         bool floats = false;
         for (u32 a = 0; a < d.num_attr; a++) floats |= !d.attr[a].is_default && d.attr[a].elems && d.attr[a].stride && (d.attr[a].fmt & 3) == 3;
@@ -3272,7 +3297,7 @@ bool gl_wants_check(const Gx2Draw &d) {
     }
 #endif
     if (!active || switch_gpu_vs_mode() != 2) return false;
-    const u64 key = vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src);
+    const u64 key = (vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src) ^ shader_left_tag(d.prog, d.entry));
     auto it = vps.find(key);
     return it == vps.end() || !it->second.checked;
 }
@@ -3299,7 +3324,7 @@ bool gl_draw(const Gx2Draw &d) {
         vk.entry = d.entry;
         memcpy(vk.b, g.vs.b, sizeof vk.b);
         memcpy(vk.slots, d.slot_src, sizeof vk.slots);
-        vk.key = vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src);
+        vk.key = (vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src) ^ shader_left_tag(d.prog, d.entry));
     }
     VpShader &vp = const_cast<VpShader &>(vp_shader(d, vk.key));
     if (vp.glsl.empty()) {
@@ -3568,6 +3593,10 @@ bool gl_draw(const Gx2Draw &d) {
     hw_udata.resize(vs_size + sizeof(PsUni) + PS_EXTRA);
     auto *vu = (VsHwUni *)hw_udata.data();
     memcpy(vu->f, g.vs.f, sizeof vu->f);
+    // (uLeft only for a program that reads it, sent only then: every other draw sends the block as before, no bigger, and as often the
+    // same as the last draw's)
+    const bool left = shader_left_reads(d.prog, d.entry) != 0;
+    if (left) memcpy(vu->left, shader_left, sizeof vu->left);
     vu->draw[0] = ds.depth_scale, vu->draw[1] = ds.depth_offset, vu->draw[2] = vu->draw[3] = 0;
     for (u32 n = 0; n < 4; n++)
         for (u32 k = 0; k < 4; k++) vu->ints[n][k] = (s32)g.vs.i[n][k];
@@ -3575,7 +3604,7 @@ bool gl_draw(const Gx2Draw &d) {
     for (u32 i = 0; i < 16; i++) bools |= (u32)g.vs.b[i] << i;
     vu->ints[0][3] = (s32)bools;
     const u32 ps_size = fragment_uniforms(ds, hw_udata.data() + vs_size, uber);
-    hw_ubo_bind(0, hw_udata.data(), sizeof(VsHwUni), hw_ubo);
+    hw_ubo_bind(0, hw_udata.data(), left ? (u32)sizeof(VsHwUni) : (u32)offsetof(VsHwUni, left), hw_ubo);
     hw_ubo_bind(1, hw_udata.data() + vs_size, ps_size, hw_ubo);
 
     const u64 t2 = now_ns();
@@ -4791,7 +4820,7 @@ void auto_scale_step(u64 swap_dt) {
 // The screens into the window, from the frontend's GPU thread. rects: which screen (0 top, 1 bottom) and where it goes, in a 1280x720
 // window with y down; a layout may leave a screen out or show one more than once, drawn in order. cpu_pixels converts a screen guest
 // memory holds, for an LCD buffer no display image is for.
-void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[5], int nrects, const int *widths,
+void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[6], int nrects, const int *widths,
                 void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *), const int *cross, const u32 *overlay, u32 overlay_version) {
     state_valid = pipe_valid = false;
     if (!active || !ensure_gl()) return;
@@ -4902,7 +4931,16 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[5], int nr
         const int s = rects[i][0] ? 1 : 0, *r = rects[i] + 1;
         if (r[2] <= 0 || !fb[s].valid || !fb[s].addr_left) continue;
         glViewport(r[0], 720 - r[1] - r[3], r[2], r[3]);
+        // (a screen less than opaque, from a layout of the user's: mixed with the screens drawn before it, by a constant)
+        const bool mixed = r[4] < 100;
+        if (mixed) {
+            glEnable(GL_BLEND);
+            glBlendColor(0, 0, 0, r[4] / 100.0f);
+            glBlendFuncSeparate(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA, GL_ZERO, GL_ONE);
+            glBlendEquation(GL_FUNC_ADD);
+        }
         draw_screen(s);
+        if (mixed) glDisable(GL_BLEND);
     }
     if (cross) {  // the pointer: two small red bars, in window pixels
         glEnable(GL_SCISSOR_TEST);
@@ -5000,6 +5038,10 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[5], int nr
         LOG("[gl] fills also cleared in larger targets over them: %u; depth targets made colour for sampling %llu\n", bands_cleared,
             (unsigned long long)depth_colour_passes);
         LOG("[gl] textures deleted unused: %u; waiting for the GPU in the stream ring: %llu ms\n", tex_trimmed, (unsigned long long)(ring_wait_ns / 1000000));
+        if (tex_part_uploads)
+            LOG("[gl] textures the game changed in part: %llu uploads of the changed rows alone, %llu rows in all\n",
+                (unsigned long long)tex_part_uploads, (unsigned long long)tex_part_rows);
+        tex_part_uploads = tex_part_rows = 0;
         tex_trimmed = 0;
         ring_wait_ns = 0;
         depth_colour_passes = 0;

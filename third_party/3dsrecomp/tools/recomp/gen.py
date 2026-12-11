@@ -222,7 +222,9 @@ class Analyzer:
         if i.kind == JMP and not i.ret:
             # `mov lr, pc` / `add lr, pc, #n` then a write to pc: an indirect call
             link = None
-            for back in range(1, 9):  # game M3 sets lr three instructions before the jump, game L and game M6 too
+            # (game M3 sets lr three instructions before the jump, game L and game M6 too; another game eleven before, with
+            # conditional instructions between: missed, the code after the jump was left out and the game stopped at its start)
+            for back in range(1, 17):
                 pa = i.addr - 4 * back
                 p = img.read32(pa)
                 if p is None:

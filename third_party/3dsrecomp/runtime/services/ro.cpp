@@ -31,6 +31,12 @@ extern const u32 guest_has_static_module;
 #endif
 
 namespace kernel {
+bool ro_code_at(u32 addr) {
+    if (!guest_cros) return false;
+    for (u32 i = 0; i < guest_cro_count; i++)
+        if (addr >= guest_cros[i].base && addr - guest_cros[i].base < guest_cros[i].size) return true;
+    return false;
+}
 namespace {
 
 // header fields (offsets from the module start)

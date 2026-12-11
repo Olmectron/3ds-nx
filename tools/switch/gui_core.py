@@ -32,7 +32,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = '0.7.3'  # the tool's release (0.x.y: y for small updates, x for larger ones)
+VERSION = '0.8.0-beta.1'  # the tool's release (0.x.y: y for small updates, x for larger ones)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
@@ -607,6 +607,8 @@ class BuildProgress:
         self.total = 0
         self.ready = None
         self.shaders_done = None
+        self.kind = None  # 'first' or 'again' (build_switch.build_kind), and its line
+        self.kind_text = ''
 
     def feed(self, line):
         t = line.rstrip('\r\n')
@@ -614,6 +616,10 @@ class BuildProgress:
         if m:
             self.pass_ = m.group(1)
             return {'pass': self.pass_}
+        m = re.match(r'^build: (first|again)\b', t)
+        if m:
+            self.kind, self.kind_text = m.group(1), t[len('build: '):]
+            return {'kind': self.kind}
         if t.startswith('recompiling the game to C'):
             return self._set('gen', None)
         m = re.match(r'^(runtime|game code): (\d+) files', t)

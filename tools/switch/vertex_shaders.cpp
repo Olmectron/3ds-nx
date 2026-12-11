@@ -120,7 +120,8 @@ int main(int argc, char **argv) {
                 if (b[i]) bm |= 1u << i;
             if (bm != own && !shader_ends(p, r.entry, bm)) continue;  // (a set under which it never ends: no game draws with it)
             u32 inputs = 0;
-            const std::string gen = gen_vs_glsl(p, r.entry, bm, (const u8 (*)[4])r.iu, r.slots, &inputs);
+            std::string gen = gen_vs_glsl(p, r.entry, bm, (const u8 (*)[4])r.iu, r.slots, &inputs);
+            shader_left_glsl(p, r.entry, gen);  // (as the console does: gl_backend.cpp, vp_shader)
             if (gen.empty()) {
                 failed++;
                 continue;
@@ -128,7 +129,7 @@ int main(int argc, char **argv) {
             std::vector<uint8_t> ints;
             std::string gl_text;
             std::string text = dk_vertex_text(gen, ints, &gl_text);
-            const u64 vkey = vs_variant_key(p, r.entry, b, r.slots);
+            const u64 vkey = vs_variant_key(p, r.entry, b, r.slots) ^ shader_left_tag(p, r.entry);  // (as the console: gl_backend.cpp)
             if (!raw_dir.empty() && !gl_text.empty()) {  // (to check against the card's vs_<key>.glsl, the console's own)
                 char rp[600];
                 snprintf(rp, sizeof rp, "%s/vs_%016llx.glsl", raw_dir.c_str(), (unsigned long long)vkey);

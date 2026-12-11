@@ -19,6 +19,7 @@ SCREEN = {'top': (400, 240), 'bottom': (320, 240)}  # the 3DS's own sizes: 5:3 a
 MAX_SENT = 12      # layouts_switch.h: MAX_LAYOUTS less the five built in
 MAX_SCREENS = 8    # layouts_switch.h: MAX_ITEMS
 MIN_W = 64
+MIN_OPACITY = 10   # per cent: a screen less opaque than this can't be found again in the editor or the game
 BUILT_IN = ('Side by side', 'Large top', 'Large bottom', 'Top only', 'Bottom only')
 
 HOME = os.path.join(os.path.expanduser('~'), '.3ds-nx')
@@ -29,6 +30,14 @@ def clean_name(name):
     """as the console's menu can show it: ASCII, 24 characters at most"""
     out = ''.join(c if 32 <= ord(c) < 127 else '?' for c in (name or '').replace('=', '-').replace('#', ' ')).strip()
     return out[:24].strip() or 'Layout'
+
+
+def opacity_of(item):
+    """a screen's opacity in per cent, 10 to 100 (100 when it has none: every layout made before screens had one)"""
+    try:
+        return max(MIN_OPACITY, min(100, int(round(float(item.get('opacity', 100))))))
+    except (TypeError, ValueError):
+        return 100
 
 
 def height_for(screen, w):
@@ -59,7 +68,7 @@ def new_screen(screen, items=()):
     """a screen to add: a third of the picture wide, a step away from the last one so it isn't hidden behind it"""
     w = 480 if screen == 'top' else 400
     n = len(items)
-    return fit({'screen': screen, 'x': 40 + 36 * (n % 8), 'y': 40 + 36 * (n % 8), 'w': w, 'h': height_for(screen, w)})
+    return fit({'screen': screen, 'x': 40 + 36 * (n % 8), 'y': 40 + 36 * (n % 8), 'w': w, 'h': height_for(screen, w), 'opacity': 100})
 
 
 def center(item, across=True, down=True):
@@ -135,7 +144,7 @@ def snap(item, others, moving=True, near=10):
 
 
 def load():
-    """[{'name', 'send', 'screens': [{'screen', 'x', 'y', 'w', 'h'}]}]"""
+    """[{'name', 'send', 'screens': [{'screen', 'x', 'y', 'w', 'h', 'opacity'}]}]"""
     try:
         with open(PATH, encoding='utf-8') as f:
             data = json.load(f)
@@ -144,7 +153,7 @@ def load():
     out = []
     for lay in data if isinstance(data, list) else []:
         try:
-            screens = [fit({'screen': s['screen'], 'x': s['x'], 'y': s['y'], 'w': s['w'], 'h': s['h']}, keep=False)
+            screens = [fit({'screen': s['screen'], 'x': s['x'], 'y': s['y'], 'w': s['w'], 'h': s['h'], 'opacity': opacity_of(s)}, keep=False)
                        for s in lay['screens'] if s.get('screen') in SCREEN][:MAX_SCREENS]
             out.append({'name': clean_name(lay['name']), 'send': bool(lay.get('send', True)), 'screens': screens})
         except (KeyError, TypeError, ValueError):
@@ -168,12 +177,14 @@ def sent(lays):
 def text(lays):
     """the layouts.txt the console reads (layouts_switch.h)"""
     lines = ['# your own screen layouts, after the five every game has: made in the 3ds-nx window (Layouts)',
-             '# layout = name; then top = x y width height / bottom = x y width height, in 1280x720 pixels']
+             '# layout = name; then top = x y width height / bottom = x y width height, in 1280x720 pixels',
+             '# a fifth number is the screen\'s opacity in per cent (10 to 99): what is behind it, drawn before it, shows through']
     for l in sent(lays):
         lines.append(f'layout = {clean_name(l["name"])}')
         for s in l['screens'][:MAX_SCREENS]:
             s = fit(dict(s), keep=False)
-            lines.append(f'{s["screen"]} = {s["x"]} {s["y"]} {s["w"]} {s["h"]}')
+            op = opacity_of(s)
+            lines.append(f'{s["screen"]} = {s["x"]} {s["y"]} {s["w"]} {s["h"]}' + (f' {op}' if op < 100 else ''))
     return '\n'.join(lines) + '\n'
 
 
@@ -222,7 +233,8 @@ def main():
     lays = load()
     if sys.argv[1] == 'list':
         for l in lays:
-            print(f'{"x" if l["send"] else " "} {l["name"]}: ' + ', '.join(f'{s["screen"]} {s["w"]}x{s["h"]} at {s["x"]},{s["y"]}' for s in l['screens']))
+            print(f'{"x" if l["send"] else " "} {l["name"]}: ' + ', '.join(f'{s["screen"]} {s["w"]}x{s["h"]} at {s["x"]},{s["y"]}' + (f' {opacity_of(s)}%' if opacity_of(s) < 100 else '')
+                                                                     for s in l['screens']))
     elif sys.argv[1] == 'text':
         sys.stdout.write(text(lays))
     else:
